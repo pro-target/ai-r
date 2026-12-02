@@ -357,16 +357,36 @@ def _write_zcode_rollout(
     return path
 
 
+def _clean_detect_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        "AI_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "OPENCODE_SESSION_ID",
+        "AGENT_NAME",
+        "AI_AGENT",
+        "CODING_AGENT",
+        "CODEX_HOME",
+        "CLAUDECODE",
+        "OPENCODE",
+        "ZCODE_APP_VERSION",
+        "IS_SUBAGENT",
+        "ZCODE_SUBAGENT",
+        "CLAUDE_AGENT_TYPE",
+        "AI_SESSION_OUTPUT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 def test_zcode_subagent_not_shadowed_by_older_parent_flag(
     tmp_sessions_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _clean_detect_env(monkeypatch)
     ident_dir = tmp_sessions_dir / "identity"
     zcode_ident = ident_dir / "zcode"
     zcode_ident.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("AI_R_SESSION_IDENTITY_DIR", str(ident_dir))
     monkeypatch.setenv("ZCODE_APP_VERSION", "1.2.3")
-    monkeypatch.delenv("AI_SESSION_ID", raising=False)
-    monkeypatch.delenv("IS_SUBAGENT", raising=False)
 
     parent_sid = "sess_aaaa1111-2222-3333-4444-555555555555"
     child_sid = "sess_subagent_agent_bbbb1111-2222-3333-4444-555555555555"
@@ -396,13 +416,13 @@ def test_zcode_subagent_not_shadowed_by_older_parent_flag(
 def test_zcode_subagent_env_marker_prefers_child_over_fresh_parent_flag(
     tmp_sessions_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _clean_detect_env(monkeypatch)
     ident_dir = tmp_sessions_dir / "identity"
     zcode_ident = ident_dir / "zcode"
     zcode_ident.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("AI_R_SESSION_IDENTITY_DIR", str(ident_dir))
     monkeypatch.setenv("ZCODE_APP_VERSION", "1.2.3")
     monkeypatch.setenv("IS_SUBAGENT", "1")
-    monkeypatch.delenv("AI_SESSION_ID", raising=False)
 
     parent_sid = "sess_cccc1111-2222-3333-4444-555555555555"
     child_sid = "sess_subagent_agent_dddd1111-2222-3333-4444-555555555555"
@@ -425,13 +445,12 @@ def test_zcode_subagent_env_marker_prefers_child_over_fresh_parent_flag(
 def test_zcode_parent_fresher_than_old_child_stays_primary(
     tmp_sessions_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _clean_detect_env(monkeypatch)
     ident_dir = tmp_sessions_dir / "identity"
     zcode_ident = ident_dir / "zcode"
     zcode_ident.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("AI_R_SESSION_IDENTITY_DIR", str(ident_dir))
     monkeypatch.setenv("ZCODE_APP_VERSION", "1.2.3")
-    monkeypatch.delenv("AI_SESSION_ID", raising=False)
-    monkeypatch.delenv("IS_SUBAGENT", raising=False)
 
     parent_sid = "sess_eeee1111-2222-3333-4444-555555555555"
     child_sid = "sess_subagent_agent_ffff1111-2222-3333-4444-555555555555"
