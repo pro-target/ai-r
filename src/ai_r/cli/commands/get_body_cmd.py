@@ -7,7 +7,12 @@ import json
 import sys
 from typing import Any
 
-from ai_r.cli.shared import _add_redact_flag, _exit_with_error, _UUID_PATTERN
+from ai_r.cli.shared import (
+    _AGENT_CHOICES,
+    _UUID_PATTERN,
+    _add_redact_flag,
+    _exit_with_error,
+)
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -28,6 +33,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
             "or plan-feedback ref ``<session-uuid>:pf<N>`` — the same ids "
             "``query``/``find_file_edits``/``plan`` emit."
         ),
+    )
+    gb_p.add_argument(
+        "--agent",
+        choices=_AGENT_CHOICES,
+        default=None,
+        help="Which agent owns the session (default: route automatically).",
     )
     gb_p.add_argument(
         "--shallow",
@@ -116,6 +127,7 @@ def _run_get_body(args: argparse.Namespace) -> int:
         shallow=args.shallow,
         max_chars=args.max_chars,
         redact=args.redact,
+        agent=args.agent,
     )
     if isinstance(body, dict) and body.get("error"):
         return _exit_with_error(

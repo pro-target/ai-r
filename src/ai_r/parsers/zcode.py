@@ -1289,6 +1289,23 @@ def read_session(
     return _read_session_by_uuid(uuid, base_dir, override)
 
 
+def _extract_messages_for_session(session: Session) -> List[Message]:
+    """Read messages for an already-loaded ZCode :class:`Session`."""
+    if session.extra.get("source") == "rollout":
+        return fold_orphan_thinking(
+            _extract_messages_from_rollout(Path(session.path))
+        )
+    conn = _open_db(session.path)
+    if conn is None:
+        return []
+    try:
+        return fold_orphan_thinking(
+            _extract_messages_from_db(conn, session.uuid)
+        )
+    finally:
+        conn.close()
+
+
 def read_messages(
     uuid: str,
     base_dir: Optional[str] = None,
@@ -1304,19 +1321,7 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir, override)
-    if session.extra.get("source") == "rollout":
-        return fold_orphan_thinking(
-            _extract_messages_from_rollout(Path(session.path))
-        )
-    conn = _open_db(session.path)
-    if conn is None:
-        return []
-    try:
-        return fold_orphan_thinking(
-            _extract_messages_from_db(conn, session.uuid)
-        )
-    finally:
-        conn.close()
+    return _extract_messages_for_session(session)
 
 
 def _turn_usage_stats(conn: sqlite3.Connection, sid: str) -> Optional[dict]:

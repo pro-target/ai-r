@@ -18,15 +18,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 from ai_r.parsers import (
     PARSERS,
+    AgentName,
     cached_list_sessions,
     coerce_agent,
     iso,
     target_agents,
+    zcode as _zcode_parser,
 )
 from ai_r.redact import merge_redaction_counts, redact_value
 
@@ -342,6 +345,93 @@ def _input_reference(input_obj: Any) -> tuple[str, int]:
     return sha, len(canonical)
 
 
+def _escape_like(needle: str) -> str:
+    """Escape SQLite ``LIKE`` wildcards (``\\``, ``%``, ``_``) with ``\\``."""
+    return needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _zcode_candidate_sids(
+    path: str, since_dt: Optional[datetime]
+) -> Optional[List[str]]:
+    """Pre-select ZCode ``session_id``s touching ``path`` via read-only SQLite.
+
+    Opens each ZCode DB strictly ``?mode=ro`` (via :func:`zcode._open_db`)
+    and streams candidate ``session_id`` rows from ``part`` joined with
+    ``session`` (never ``fetchall()`` on the table).  Returns ``None`` on
+    unavailable/unreadable SQLite so :func:`find_file_edits` falls back
+    honestly to ``cached_list_sessions``.
+    """
+    db_paths = _zcode_parser._resolve_db_paths()
+    if not db_paths:
+        return None
+
+    like_clauses = ["p.data LIKE ? ESCAPE '\\'"]
+    params: List[Any] = [f"%{_escape_like(path)}%"]
+    json_escaped = json.dumps(path, ensure_ascii=True)[1:-1]
+    if json_escaped != path:
+        like_clauses.append("p.data LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(json_escaped)}%")
+
+    sql = (
+        "SELECT DISTINCT p.session_id "
+        "FROM part p "
+        "JOIN session s ON s.id = p.session_id "
+        f"WHERE ({' OR '.join(like_clauses)}) "
+        "AND p.data LIKE '%tool%'"
+    )
+    if since_dt is not None:
+        since_ms = int(since_dt.timestamp() * 1000)
+        sql += " AND COALESCE(s.time_updated, s.time_created, 0) >= ?"
+        params.append(since_ms)
+
+    candidate_sids: List[str] = []
+    seen_sids: set[str] = set()
+    opened_any = False
+    for db_path in db_paths:
+        conn = _zcode_parser._open_db(db_path)
+        if conn is None:
+            continue
+        opened_any = True
+        try:
+            cursor = conn.execute(sql, params)
+            for (sid,) in cursor:
+                if isinstance(sid, str) and sid and sid not in seen_sids:
+                    seen_sids.add(sid)
+                    candidate_sids.append(sid)
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    if not opened_any:
+        return None
+
+    rollout_root = _zcode_parser._rollout_dir()
+    if rollout_root.is_dir():
+        for rpath in sorted(rollout_root.glob(_zcode_parser._ROLLOUT_GLOB)):
+            if not rpath.is_file():
+                continue
+            try:
+                with rpath.open("r", encoding="utf-8", errors="replace") as fh:
+                    matched = any(
+                        path in line
+                        or (json_escaped != path and json_escaped in line)
+                        for line in fh
+                    )
+            except OSError:
+                continue
+            if not matched:
+                continue
+            stem = rpath.name
+            if stem.startswith("model-io-") and stem.endswith(".jsonl"):
+                rsid = stem[len("model-io-"):-len(".jsonl")]
+                if rsid and rsid not in seen_sids:
+                    seen_sids.add(rsid)
+                    candidate_sids.append(rsid)
+
+    return candidate_sids
+
+
 def previous_user_intent(
     messages: Sequence[Any], index: int
 ) -> Optional[str]:
@@ -452,13 +542,35 @@ def find_file_edits(
 
     for agent_name in targets:
         parser = PARSERS[agent_name]
-        agent_sessions = cached_list_sessions(agent_name, parser)
-        scanned_sessions[agent_name.value.lower()] = agent_sessions
-        for session in agent_sessions:
-            try:
-                messages = parser.read_messages(session.uuid)
-            except (FileNotFoundError, ValueError, OSError):
-                continue
+        candidate_sids: Optional[List[str]] = None
+        if agent_name == AgentName.ZCODE and parser is _zcode_parser:
+            candidate_sids = _zcode_candidate_sids(path, since_dt)
+
+        if candidate_sids is not None:
+            session_entries: List[Tuple[Any, Optional[List[Any]]]] = []
+            for sid in candidate_sids:
+                try:
+                    session = parser.read_session(sid)
+                    messages = _zcode_parser._extract_messages_for_session(session)
+                except (FileNotFoundError, ValueError, OSError):
+                    continue
+                session_entries.append((session, messages))
+            scanned_sessions[agent_name.value.lower()] = (
+                [s for s, _ in session_entries] if candidate_sids else 0
+            )
+        else:
+            agent_sessions = cached_list_sessions(agent_name, parser)
+            scanned_sessions[agent_name.value.lower()] = agent_sessions
+            session_entries = [(s, None) for s in agent_sessions]
+
+        for session, preloaded_messages in session_entries:
+            if preloaded_messages is None:
+                try:
+                    messages = parser.read_messages(session.uuid)
+                except (FileNotFoundError, ValueError, OSError):
+                    continue
+            else:
+                messages = preloaded_messages
             session_iso = iso(session.date)
             session_title = session.title
             session_ts: Optional[datetime] = to_utc_aware(session.date)

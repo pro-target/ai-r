@@ -716,6 +716,34 @@ def test_cli_get_body_invalid_id_exits_2(tmp_sessions_dir: Path) -> None:
     assert "invalid event id" in err.lower()
 
 
+def test_cli_get_body_with_agent_flag(
+    fake_zcode_db: Path, tmp_sessions_dir: Path
+) -> None:
+    """``get-body --agent <name>`` restricts lookup to that agent."""
+    rc, out, err = _run_inproc(
+        ["get-body", "--agent", "zcode", "sess_test-zc-1:0"],
+        env={"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc == 0, err
+    assert out.strip() == "Add zcode support"
+
+    rc_miss, _out_miss, err_miss = _run_inproc(
+        ["get-body", "--agent", "claude", "sess_test-zc-1:0"],
+        env={"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc_miss == 3
+    assert "not_found" in err_miss.lower()
+
+
+def test_cli_get_body_invalid_agent_exits_2(tmp_sessions_dir: Path) -> None:
+    rc, _out, err = _run_inproc(
+        ["get-body", "--agent", "bogus", "sess_test-zc-1:0"],
+        env={"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc == 2
+    assert "invalid choice" in err.lower()
+
+
 def test_cli_read_messages_renders_qa_pairs(
     fake_zcode_db: Path, tmp_sessions_dir: Path
 ) -> None:

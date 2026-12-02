@@ -2889,6 +2889,7 @@ def get_body(
     max_chars: int = 500_000,
     redact: bool = True,
     include_thinking: bool = False,
+    agent: Optional[str] = None,
 ) -> dict[str, Any]:
     """Return the on-demand body for an event / plan ``id``.
 
@@ -2918,6 +2919,10 @@ def get_body(
     byte-identical to the historical shape (no ``thinking`` key).  Fail-soft:
     a turn without reasoning never carries the key.
 
+    ``agent`` (optional): restrict lookup to that single agent
+    (``claude`` / ``codex`` / ``opencode`` / ``antigravity`` / ``pi`` /
+    ``zcode``).  Omitted → route automatically by id prefix and cheap probes.
+
     Returns the body dict, or ``{"error": ..., "message": ...}`` on a bad id.
     """
     if not id or not str(id).strip():
@@ -2930,7 +2935,7 @@ def get_body(
                 )}
     return _get_body_core(
         id, shallow=shallow, max_chars=max_chars, redact=redact,
-        include_thinking=include_thinking,
+        include_thinking=include_thinking, agent=agent,
     )
 
 

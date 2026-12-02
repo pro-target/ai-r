@@ -61,10 +61,10 @@ from ai_r.events.query import (
 )
 from ai_r.events.plan import (
     Plan,
-    get_body,
     plan,
     plan_feedback,
 )
+from ai_r.events._body import get_body
 from ai_r.events.aggregate import aggregate
 from ai_r.events.diff import diff
 from ai_r.events.detect import detect_current

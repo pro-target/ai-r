@@ -610,51 +610,6 @@ def _cap_body_fields(
 _FEEDBACK_ID_RE = re.compile(r"^(?P<sid>.+):pf(?P<ord>\d+)$")
 
 
-def _feedback_body(
-    session_id: str,
-    ordinal: int,
-    *,
-    max_chars: int,
-    redact: bool,
-) -> dict[str, Any]:
-    """Resolve a ``"<session>:pf<N>"`` ref to the FULL raw plan response.
-
-    The default ``plan_feedback`` rows carry only the extracted pairs; this
-    is the on-demand escape hatch to the verbatim response blob (all pairs,
-    boilerplate and surrounding words included).
-    """
-    ref = f"{session_id}:pf{ordinal}"
-    stream = list(iter_events(session=session_id))
-    if not stream:
-        return {"error": "not_found", "id": ref}
-    plan_ids = [e.id for e in stream if e.type == "plan_event"]
-    signals, responses = _session_plan_context(session_id, stream[0].agent)
-    if not (0 <= ordinal < len(responses)):
-        return {"error": "not_found", "id": ref}
-    resp = responses[ordinal]
-    plan_id: Optional[str] = None
-    for i, sig in enumerate(signals):
-        if sig.tool_use_id == resp.tool_use_id and i < len(plan_ids):
-            plan_id = plan_ids[i]
-            break
-    result: dict[str, Any] = {
-        "id": ref,
-        "type": "plan_feedback",
-        "verdict": resp.verdict,
-        "plan_id": plan_id,
-        "text": resp.raw,
-        "pairs": [
-            {"quote": quote, "comment": comment}
-            for quote, comment in resp.pairs
-        ],
-        "ts": resp.ts,
-    }
-    # F2.1 ordering: redact the FULL raw string first, THEN cap — a secret
-    # sliced by the cap edge can never leak its unmasked prefix (defect #3).
-    result = _redact_body_fields(result, redact)
-    return _cap_body_fields(result, max_chars, ("text",))
-
-
 def _resolve_tool_use(event: Any, stream: Sequence[Any]) -> Optional[dict]:
     """Return the raw ``tool_use`` dict that produced a ``tool_call`` event.
 
@@ -766,152 +721,6 @@ def _tool_call_body(
     return _cap_body_fields(out, max_chars, ("body",))
 
 
-def get_body(
-    id: str,
-    shallow: bool = False,
-    *,
-    max_chars: int = _BODY_CHARS_CAP,
-    redact: bool = True,
-    include_thinking: bool = False,
-) -> dict[str, Any]:
-    """Return the on-demand body for an event / plan / plan-feedback id.
-
-    For a ``plan_event`` the body is the full plan text (Claude
-    ``ExitPlanMode`` / ``Write plans/*.md`` markdown, Antigravity
-    ``implementation_plan.md``) and/or Codex ``steps``.  For a ``user_turn``
-    / ``assistant_turn`` the body is the turn text.  For a plan-feedback ref
-    (``"<session>:pf<N>"``, minted by :func:`plan_feedback`) the body is the
-    FULL raw user response the pairs were extracted from.  Bodies are
-    fetched here rather than inlined into :class:`Event`, so a caller pays
-    for them only when needed.
-
-    ``shallow`` (plans only): return just the *final* plan of the id's task,
-    dropping the bodies of any earlier ``draft`` revisions — the S6 scenario
-    where a subagent gets one plan without the noise of superseded drafts.
-
-    ``max_chars`` bounds the returned ``body``/``text``; when it trips the
-    field is sliced with a ``…[truncated]`` marker and ``body_truncated: true``
-    is set.  The default (500_000) is generous — ordinary bodies are never
-    cut; pass ``0`` to disable.
-
-    ``redact`` (default ``True``) masks secrets in the emitted
-    ``text``/``body``/``title``/``steps``/``thinking`` as ``[REDACTED_<TYPE>]``
-    and adds a ``redactions`` type→count dict when any replacement happened
-    (see :mod:`ai_r.redact`); ``False`` returns the raw content.
-
-    ``include_thinking`` (default ``False``, turn/tool bodies only): re-read
-    the model's reasoning (``message.thinking``) from the hosting message and
-    attach it as a SEPARATE ``thinking`` field — kept out of ``text`` so the
-    historical body is unchanged.  Fail-soft: a turn without reasoning carries
-    no ``thinking`` key.  A plan body ignores the flag.
-
-    Returns:
-        ``{"id", "type", "title"?, "body"?, "steps"?, "status"?, "path"?,
-        "shallow", "body_truncated"?}`` for a plan, ``{"id", "type",
-        "text", "thinking"?, "body_truncated"?}`` for a turn (``thinking``
-        present only when ``include_thinking`` and reasoning exists), or
-        ``{"id", "type", "tool", "body", "body_truncated"?}`` for a
-        ``tool_call`` — where ``body`` is the full call ``input`` (the same
-        payload ``find_file_edits`` fingerprints as ``input_sha256``).
-        ``{"error": ...}`` when the id cannot be resolved.
-    """
-    if not id or ":" not in id:
-        return {"error": "invalid_argument", "message": f"invalid id {id!r}"}
-    feedback_match = _FEEDBACK_ID_RE.match(id)
-    if feedback_match:
-        return _feedback_body(
-            feedback_match.group("sid"),
-            int(feedback_match.group("ord")),
-            max_chars=max_chars,
-            redact=redact,
-        )
-    session_id = id.rsplit(":", 1)[0]
-    stream = list(iter_events(session=session_id))
-    event = next((e for e in stream if e.id == id), None)
-    if event is None:
-        return {"error": "not_found", "id": id}
-
-    if event.type.startswith("tool_call"):
-        # Tool-call body: the event only carries the tool NAME as ``text``
-        # (the reference-by-default shape).  Resolve the full call ``input``
-        # on demand here — the same body ``find_file_edits`` fingerprints as
-        # ``input_sha256`` — by re-reading the hosting message and reusing the
-        # shared input extractor (never a second parser).
-        return _tool_call_body(
-            event, stream, max_chars=max_chars, redact=redact
-        )
-
-    if event.type != "plan_event":
-        # Turn/tool body: the text already lives on the event.  Redact the
-        # FULL text first, THEN cap (F2.1 order; defect #3) so a secret sliced
-        # by the cap edge can never leak its unmasked prefix.
-        out: dict[str, Any] = {"id": id, "type": event.type, "text": event.text}
-        # Reasoning (opt-in): re-read the model's thinking on demand and attach
-        # it as a SEPARATE field so ``text`` stays byte-identical to the
-        # historical shape.  Fail-soft: no reasoning → no ``thinking`` key.
-        if include_thinking:
-            thinking = _reread_thinking(event)
-            if thinking:
-                out["thinking"] = thinking
-        cap_fields = ("text", "thinking") if include_thinking else ("text",)
-        out = _redact_body_fields(out, redact)
-        return _cap_body_fields(out, max_chars, cap_fields)
-
-    sig = _resolve_plan_signal(id)
-    title = _plan_ref_value(event.refs, "title") or event.text or ""
-    path = _plan_ref_value(event.refs, "path")
-    result: dict[str, Any] = {
-        "id": id,
-        "type": "plan_event",
-        "title": title,
-        "path": path,
-        "shallow": bool(shallow),
-    }
-    if sig is not None:
-        result["body"] = sig.body
-        if sig.steps:
-            result["steps"] = [dict(s) for s in sig.steps]
-        if sig.status:
-            result["status"] = sig.status
-
-    if shallow:
-        # S6: collapse to the task's FINAL plan only; drop draft bodies.
-        # Resolve the task the id belongs to, find its final plan, and return
-        # that plan's body (never the earlier drafts').
-        task_plans = _assign_plan_kinds(
-            query(type="plan_event", session=session_id, redact=False)
-        )
-        my = next((p for p in task_plans if p.id == id), None)
-        if my is not None:
-            final = next(
-                (p for p in task_plans
-                 if p.task_id == my.task_id and p.kind in ("final", "completed_major")),
-                None,
-            )
-            # Prefer the group's final: if the requested id is itself a draft,
-            # return the final plan's body and mark the drafts as dropped.
-            if final is not None and final.id != id:
-                final_sig = _resolve_plan_signal(final.id)
-                result["id"] = final.id
-                result["title"] = final.title
-                result["path"] = final.path
-                result["body"] = final_sig.body if final_sig else None
-                if final_sig and final_sig.steps:
-                    result["steps"] = [dict(s) for s in final_sig.steps]
-                if final_sig and final_sig.status:
-                    result["status"] = final_sig.status
-            result["dropped_drafts"] = [
-                p.id for p in task_plans
-                if p.task_id == my.task_id and p.kind == "draft"
-                and p.id != result["id"]
-            ]
-    # F2.1 ordering: redact the FULL body (+ title/steps) first, THEN cap the
-    # body — a secret straddling the cap edge can never leak its unmasked
-    # prefix (defect #3), matching the query/incidents/network emission order.
-    result = _redact_body_fields(result, redact)
-    return _cap_body_fields(result, max_chars, ("body",))
-
-
 def _redact_body_fields(result: dict[str, Any], redact: bool) -> dict[str, Any]:
     """Emission-time redaction for a ``get_body`` payload (F2.1), in place.
 
@@ -932,3 +741,7 @@ def _redact_body_fields(result: dict[str, Any], redact: bool) -> dict[str, Any]:
     if redactions:
         result["redactions"] = redactions
     return result
+
+
+# Re-export the fast-routed ``get_body`` for callers importing ``ai_r.events.plan.get_body``.
+from ai_r.events._body import get_body  # noqa: E402, F401
