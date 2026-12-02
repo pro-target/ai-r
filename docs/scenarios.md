@@ -39,7 +39,7 @@ Each scenario resolves to one of:
 
 ## Acceptance summary
 
-110 LLM-executed end-to-end scenarios validating the whole public surface on a real vault. Kept in English as language-neutral, executable test specs.
+112 LLM-executed end-to-end scenarios validating the whole public surface on a real vault. Kept in English as language-neutral, executable test specs.
 
 | Function | # scenarios | Headline pass criteria |
 |---|---|---|
@@ -70,6 +70,7 @@ Each scenario resolves to one of:
 | [CLI error contract](#cli-error-contract) | 1 | A failing `ai-r` CLI invocation exits non-zero with a structured error on stderr (single `ai-r: …` line, or one JSON `internal_error` line for unexpected failures) — never a Python traceback; `AI_R_DEBUG=1` re-raises for debugging. |
 | [unknown-argument fail-loud (cross-cutting)](#unknown-argument-fail-loud-cross-cutting) | 1 | An undeclared tool argument is rejected with `invalid_argument` (naming it, listing the accepted parameters) **before** the tool runs — the transport would otherwise silently drop it and return an unfiltered result; a fully-declared call passes through untouched. |
 | [subagent cost (cross-cutting)](#subagent-cost-subagent-sidecar--exact-child-tokens) | 2 | A spawn is priced by the model it ACTUALLY resolved to: `find_tool_calls` carries `tool_use_id` + a `subagent` sidecar (`model` / `agent_type` / `status` / `duration_ms` / `tool_uses` and, on a completed spawn, `tokens` with `source="exact"`, never an estimate) — a persona pinned to a cheaper tier reports the pinned model, not the parent's; a background spawn (`status="async_launched"`, sidecar written before the run exists) reports a model with NO token block (absence, never a fabricated zero). Opt-in `with_subagent_cost=True` JOINS each spawn to the child's own files (persona, `models`, exact `tokens`, `child_uuid`) so background spawns become named + priced too. `read_session(include_subagents=True)` → `subagent_rollup.children` reports each child's cost on an HONEST `source` ladder (exact where the child's transcript records usage, labeled estimate / `null` where it does not) — never a fabricated exact or zero. |
+| [`proof_mint` / `proof_verify`](#proof-links-proof_mint--proof_verify) | 2 | `proof_mint("<uuid>:<N>")` mints a `proof:<sid>:<sha16>` token over the raw canonical user turn (folding composite `conversation_quotes` / `qa` / `user_refs`); `proof_verify(token, claim=…)` returns `ANCHORED` when backed by a valid L1 HMAC chain in `history.jsonl`, `TRANSCRIPT` without an anchor, `HMAC_INVALID` on tampered chain/key, `MISMATCH` on edited transcript text, `NOT_FOUND` on unknown sessions, and `ROLE:<role>` when matching a non-user message, keeping output bounded (≤600 chars, ≤400 tokens) and redacting secrets after hashing and `claim_match`. |
 
 
 ---
@@ -1285,5 +1286,28 @@ no similarity cut-off (re-order, never drop); tail beyond the pool keeps BM25 or
 - **Steps:** take that parent session's uuid; call `read_session(uuid, limit=1, include_subagents=True)`; read `subagent_rollup.children`.
 - **Expected:** Each child entry carries `uuid`, `agent`, `component_tokens` (estimate, as before) AND a `tokens` block read from the child's OWN transcript on the same three-tier `source` ladder `session_stats(with_tokens)` uses — `"exact"` where the child records usage (the common case, including the background child whose parent-side sidecar had none), a labeled `"estimate"` where the child's transcript records no usage (a truncated / reference-only run), `source=null` without any signal — never a fabricated zero. Each child is also NAMED: `subagent_type` comes from the child's own `agent-*.meta.json` (not from the parent's sidecar, which for a background spawn carries no `agentType` at all), and `models` lists the model(s) the child ran on. `status` is present where the parent-side sidecar recorded one.
 - **Pass criteria:** GO when EVERY child carries a `tokens` block with an HONEST `source` — the background child included is priced from its own transcript, and where usage exists `source="exact"` — and a `subagent_type`, so the result groups cleanly into a persona × model × tokens table. A background child reporting NO cost (the pre-fix behaviour: the parent sidecar's missing usage was the only source), a child whose missing usage is reported as a zero or falsely stamped `"exact"`, or an unnamed child in a vault whose meta files carry `agentType`, is NO-GO.
+
+</details>
+
+## Proof links (`proof_mint` / `proof_verify`)
+
+<details>
+<summary>Show 2 scenarios (PRF-1, PRF-2)</summary>
+
+### PRF-1 — mint and verify a user-turn proof token `[hermetic-ok]`
+- **Function:** `proof_mint`, `proof_verify`
+- **Goal:** Minting from `<uuid>:<N>` produces a compact `proof:<sid>:<sha16>` token that verifies deterministically against the transcript and L1 HMAC anchor chain.
+- **Preconditions:** A session with a `user_turn` event (and optionally an L1 HMAC entry in `$SW_STATE_ROOT/<agent>/<sid>/history.jsonl`). `[hermetic-ok]`.
+- **Steps:** Call `proof_mint(ref="<uuid>:<N>")`, then `proof_verify(token=..., claim=...)`.
+- **Expected:** `proof_mint` returns `{token, event_id, sha256, preview_80, agent, session_id, ts, parts}`; `proof_verify` returns `ANCHORED` (with valid L1 chain) or `TRANSCRIPT` (without anchor), `claim_match=true` on raw text, `text` ≤600 chars, total response ≤400 tokens, and `get_body_hint="get_body <uuid>:<N>"`.
+- **Pass criteria:** GO when roundtrip matches, secrets in emitted text are masked while SHA-256 and `claim_match` evaluate raw text, and composite turns flag `parts.composite_parts=true`.
+
+### PRF-2 — fail-closed verdicts on tampering, non-user roles, and missing sessions `[hermetic-ok]`
+- **Function:** `proof_mint`, `proof_verify`
+- **Goal:** Forged anchors, edited transcripts, assistant turns, and unknown sessions never pass as `ANCHORED` or `TRANSCRIPT`.
+- **Preconditions:** Synthetic session with assistant turn and tampered `history.jsonl` / edited transcript. `[hermetic-ok]`.
+- **Steps:** Call `proof_mint` on an assistant event id; call `proof_verify` on a tampered `history.jsonl`, an edited user turn, a token matching an assistant turn, and a bogus session id.
+- **Expected:** `proof_mint` on assistant returns `{"error": "not_user_turn", "verdict": "ROLE:assistant", ...}`; `proof_verify` returns `HMAC_INVALID`, `MISMATCH`, `ROLE:assistant`, and `NOT_FOUND` respectively.
+- **Pass criteria:** GO when every adverse case resolves to its exact honest verdict and never `ANCHORED`.
 
 </details>

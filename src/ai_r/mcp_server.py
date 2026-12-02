@@ -3224,6 +3224,81 @@ def _extract_snippet(haystack: str, terms: list[str], max_len: int = 200) -> str
     return ""
 
 
+@mcp.tool()
+def proof_mint(
+    ref: str,
+    last_user: bool = False,
+    agent: Optional[str] = None,
+    redact: bool = True,
+) -> dict[str, Any]:
+    """Mint a cryptographic proof link ``proof:<sid>:<sha16>`` for a user turn.
+
+    Args:
+        ref: Canonical event id ``<session-uuid>:<N>`` (or ``<session-uuid>``
+            when ``last_user=True``).
+        last_user: Hook-only mode that resolves the last ``user_turn`` in the
+            session when ``<N>`` is not yet known.
+        agent: Optional agent hint (``claude``/``codex``/``opencode``/``pi``/
+            ``antigravity``/``zcode``).
+        redact: When ``True`` (default), mask secrets in ``preview_80``; the
+            SHA-256 hash and token are always computed on the RAW canonical text.
+
+    Returns:
+        ``{token, event_id, sha256, preview_80, agent, session_id, ts, parts}``,
+        or an error dict (``not_found``, ``not_user_turn``, ``invalid_argument``).
+    """
+    from ai_r.proof import proof_mint as _proof_mint_core
+
+    try:
+        return _proof_mint_core(
+            ref,
+            last_user=last_user,
+            agent=agent,
+            redact=redact,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_argument", "message": str(exc)}
+
+
+@mcp.tool()
+def proof_verify(
+    token: str,
+    claim: Optional[str] = None,
+    agent: Optional[str] = None,
+    redact: bool = True,
+    max_text_chars: int = 600,
+) -> dict[str, Any]:
+    """Verify a ``proof:<sid>:<sha16>`` token against transcript and L1 HMAC.
+
+    Args:
+        token: Proof token ``proof:<sid>:<16-hex>``.
+        claim: Optional quote/claim checked against the RAW canonical text
+            before redaction.
+        agent: Optional agent hint.
+        redact: When ``True`` (default), mask secrets in ``text``; SHA-256 and
+            ``claim_match`` still evaluate against RAW text.
+        max_text_chars: Character cap on ``text`` (default and ceiling 600).
+
+    Returns:
+        Verification payload with ``verdict`` (``ANCHORED``, ``HMAC_INVALID``,
+        ``TRANSCRIPT``, ``ROLE:<role>``, ``MISMATCH``, ``NOT_FOUND``),
+        ``event_id``, ``ts``, ``age_sec``, ``sha256``, bounded ``text``,
+        ``parts``, ``claim_match``, and ``get_body_hint``.
+    """
+    from ai_r.proof import proof_verify as _proof_verify_core
+
+    try:
+        return _proof_verify_core(
+            token,
+            claim=claim,
+            agent=agent,
+            redact=redact,
+            max_text_chars=max_text_chars,
+        )
+    except ValueError as exc:
+        return {"error": "invalid_argument", "message": str(exc)}
+
+
 def main() -> int:
     """Entry point for the ``ai-r-mcp`` console script.
 

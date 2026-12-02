@@ -44,13 +44,14 @@ Thin wrapper over the parsers. Exits with distinct codes:
 - `3` — `FileNotFoundError` (session missing)
 
 ### `ai-r-mcp` (MCP server)
-Stdio JSON-RPC. Eighteen tools in three groups:
+Stdio JSON-RPC. Twenty tools in four groups:
 - 7 classic tools: `list_sessions`, `read_session`, `search_sessions`,
   `find_file_edits`, `find_tool_calls`, `session_stats`, `session_diff`.
 - 5 event-core verbs: `query`, `get_body`, `aggregate`, `diff`,
   `detect_current`.
 - 6 presets: `plan`, `incidents`, `network`, `quotes`, `audit_brief`,
   `locate`.
+- 2 proof-link tools: `proof_mint`, `proof_verify`.
 
 `list_sessions` and
 `read_session` are paginated (`limit`/`offset`, `limit=0` = uncapped)

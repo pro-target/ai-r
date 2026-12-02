@@ -78,6 +78,7 @@ from ._common import (
     fold_orphan_thinking,
     iter_jsonl_records,
 )
+from ..user_refs import make_user_ref
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -537,6 +538,20 @@ def _tool_usage_by_call_id(
     return out
 
 
+def _user_ref_from_file_part(part: dict) -> Optional[dict]:
+    """Map a user-attached ``file`` part in ZCode to a ``user_ref`` (or None)."""
+    url = part.get("url")
+    if isinstance(url, str) and url.startswith("zcode-artifact://"):
+        return None
+    mime = part.get("mime")
+    filename = part.get("filename")
+    kind = "image" if isinstance(mime, str) and mime.startswith("image/") else "file"
+    target = filename if isinstance(filename, str) and filename else None
+    if target is None and isinstance(url, str) and url and not url.startswith("data:"):
+        target = url
+    return make_user_ref(kind, target, "structured")
+
+
 def _build_message(
     message_data: Optional[dict],
     parts: List[Tuple[dict, Optional[int]]],
@@ -564,6 +579,7 @@ def _build_message(
     tool_use: List[dict] = []
     tool_result: List[dict] = []
     qa: List[dict] = []
+    user_refs: List[dict] = []
 
     for part, ptime in parts:
         ts_for_entry: Optional[datetime] = (
@@ -630,9 +646,11 @@ def _build_message(
             # ``qa`` on this same assistant message.
             if name == "AskUserQuestion":
                 qa.extend(_qa_from_ask_part(state))
+        elif ptype == "file" and role == "user":
+            uref = _user_ref_from_file_part(part)
+            if uref is not None:
+                user_refs.append(uref)
         # step-start / step-finish / timeline / unknown → skip
-        # (``file``/``patch`` parts are NOT observed in the ZCode store
-        # as of 2026-09 — no user-ref signal exists to map; honest skip.)
 
     tokens = (
         _normalize_tokens(message_data.get("tokens"))
@@ -654,6 +672,7 @@ def _build_message(
             if role == "assistant"
             else None
         ),
+        user_refs=tuple(user_refs),
         extra=_input_intent_extras(message_data),
     )
 

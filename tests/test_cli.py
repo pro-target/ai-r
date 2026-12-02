@@ -49,6 +49,9 @@ def _run_cli(
     full_env = os.environ.copy()
     full_env.pop("AI_R_HOME", None)
     full_env.pop("OPENCODE_DB", None)
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    prev_pp = full_env.get("PYTHONPATH", "")
+    full_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev_pp}" if prev_pp else src_dir
     if env:
         full_env.update(env)
     return subprocess.run(
@@ -1821,3 +1824,24 @@ def test_cli_list_global_sort_mixed_timezone_offsets(
     assert rc == 0, err
     payload = json.loads(out)
     assert [row["uuid"] for row in payload] == ["ag-tz-newer", "claude-tz-older"]
+
+
+def test_cli_proof_mint_verify_roundtrip(tmp_sessions_dir: Path) -> None:
+    _make_claude_session(
+        tmp_sessions_dir, "cli-proof-1", "2026-08-11T10:00:00Z", title="cli proof msg"
+    )
+    env = {"AI_R_HOME": str(tmp_sessions_dir)}
+    rc, out, err = _run_inproc(
+        ["proof", "mint", "cli-proof-1:0", "--agent", "claude", "--json"], env=env
+    )
+    assert rc == 0, err
+    token = json.loads(out)["token"]
+
+    rc2, out2, err2 = _run_inproc(
+        ["proof", "verify", token, "--agent", "claude", "--claim", "cli proof", "--json"],
+        env=env,
+    )
+    assert rc2 == 0, err2
+    verified = json.loads(out2)
+    assert verified["verdict"] == "TRANSCRIPT"
+    assert verified["claim_match"] is True
