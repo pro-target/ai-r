@@ -67,6 +67,13 @@ _TITLE_MAX_LEN = 100
 _USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL
 )
+_CMD_EXIT_CODE_RE = re.compile(r"Command exited with code (-?\d+)\.")
+_NON_HUMAN_WRAPPERS = (
+    "<local-command-",
+    "<task-notification>",
+    "<command-name>",
+    "<system-reminder>",
+)
 _HEADING_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 _FRAC_SECS_RE = re.compile(r"(\.\d{6})\d+")
 _MARKDOWN_CANDIDATES: tuple[str, ...] = (
@@ -1158,7 +1165,10 @@ def _serialise_tool_args(args: Any) -> str:
 
 
 def _extract_tool_result_entry(
-    record: dict, *, tool_use_id: Optional[str] = None
+    record: dict,
+    *,
+    tool_use_id: Optional[str] = None,
+    tool_name: Optional[str] = None,
 ) -> dict:
     """Build one normalised ``tool_result`` dict from a ``MODEL/GENERIC`` record."""
     status = record.get("status")
@@ -1179,6 +1189,14 @@ def _extract_tool_result_entry(
         content_str = _serialise_tool_args(raw_content)
     else:
         content_str = ""
+
+    if not is_error and (
+        record.get("type") == "RUN_COMMAND"
+        or (tool_name or "").lower() == "run_command"
+    ):
+        exit_match = _CMD_EXIT_CODE_RE.search(content_str)
+        if exit_match and int(exit_match.group(1)) != 0:
+            is_error = True
 
     entry: Dict[str, Any] = {
         "content": content_str,
@@ -1356,6 +1374,19 @@ def _antigravity_message_from_record(
             text = err_raw.strip()
 
     if role == "user":
+        extra_meta: Dict[str, Any] = {}
+        stripped = text.lstrip()
+        ur_match = (
+            _USER_REQUEST_RE.match(stripped)
+            if stripped.startswith("<USER_REQUEST>")
+            else None
+        )
+        if ur_match is not None:
+            inner = ur_match.group(1).strip()
+            if inner and not inner.startswith("[") and not any(
+                m in inner for m in _NON_HUMAN_WRAPPERS
+            ):
+                extra_meta["origin"] = "human"
         return Message(
             role="user",
             text=text,
@@ -1363,6 +1394,7 @@ def _antigravity_message_from_record(
             tool_result=(),
             timestamp=ts,
             user_refs=_extract_media_user_refs(record),
+            extra=extra_meta,
         )
 
     raw_thinking = record.get("thinking")
@@ -1395,7 +1427,7 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
     messages: List[Message] = []
 
     active_assistant_idx: Optional[int] = None
-    pending_call_ids: deque[str] = deque()
+    pending_calls: deque[Tuple[str, str]] = deque()
     active_tool_results: List[dict] = []
 
     def _flush_active() -> None:
@@ -1407,7 +1439,7 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
                 tool_result=target.tool_result + tuple(active_tool_results),
             )
         active_assistant_idx = None
-        pending_call_ids.clear()
+        pending_calls.clear()
         active_tool_results = []
 
     for rec_idx, record in enumerate(records):
@@ -1421,10 +1453,12 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
             and isinstance(rtype, str)
             and rtype in _TOOL_RESULT_TYPES
         ):
-            if active_assistant_idx is not None and pending_call_ids:
-                call_id = pending_call_ids.popleft()
+            if active_assistant_idx is not None and pending_calls:
+                call_id, call_name = pending_calls.popleft()
                 active_tool_results.append(
-                    _extract_tool_result_entry(record, tool_use_id=call_id)
+                    _extract_tool_result_entry(
+                        record, tool_use_id=call_id, tool_name=call_name
+                    )
                 )
             else:
                 _flush_active()
@@ -1445,7 +1479,7 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
         if parsed is None:
             continue
 
-        if _is_system_error_record(record) and pending_call_ids:
+        if _is_system_error_record(record) and pending_calls:
             # Keep active_assistant_idx intact so subsequent MODEL/GENERIC
             # tool results still bind to the preceding PLANNER_RESPONSE.
             messages.append(parsed)
@@ -1454,14 +1488,14 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
         _flush_active()
         messages.append(parsed)
         if parsed.role == "assistant" and parsed.tool_use:
-            call_ids = [
-                tc["tool_use_id"]
+            calls = [
+                (tc["tool_use_id"], str(tc.get("name", "")))
                 for tc in parsed.tool_use
                 if isinstance(tc.get("tool_use_id"), str)
             ]
-            if call_ids:
+            if calls:
                 active_assistant_idx = len(messages) - 1
-                pending_call_ids.extend(call_ids)
+                pending_calls.extend(calls)
                 active_tool_results = []
 
     _flush_active()

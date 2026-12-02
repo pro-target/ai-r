@@ -8,6 +8,7 @@ small and the resolution/formatting logic has a single home.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from datetime import datetime, timedelta
@@ -249,7 +250,10 @@ def _format_token_table(block: Optional[dict[str, Any]]) -> str:
 
 
 def _format_session_detail(
-    session: Session, messages: Optional[List[dict[str, Any]]] = None
+    session: Session,
+    messages: Optional[List[dict[str, Any]]] = None,
+    *,
+    start_index: int = 1,
 ) -> str:
     """Render a single session in human-readable form."""
     lines: List[str] = []
@@ -264,7 +268,7 @@ def _format_session_detail(
         if not messages:
             lines.append("(no messages extracted)")
         else:
-            for idx, msg in enumerate(messages, start=1):
+            for idx, msg in enumerate(messages, start=start_index):
                 role = msg.get("role", "?")
                 content = msg.get("text", msg.get("content", "")) or ""
                 if len(content) > 400:
@@ -295,6 +299,7 @@ def _session_to_dict(session: Session) -> dict[str, Any]:
         # F2.2: ready-to-run CLI resume one-liner, None where no real
         # command exists (SSOT ai_r.resume; mirrors the MCP summary).
         "resume_command": _resume_command(session),
+        "project_dir": session.project_dir,
     }
 
 
@@ -402,6 +407,72 @@ def _add_filter_group(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="No-op: listing already defaults to all agents.",
     )
+
+
+def _add_event_scope_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    default_limit: int = 50,
+) -> None:
+    """Attach shared event-stream scope flags (``query`` / presets)."""
+    parser.add_argument(
+        "--agent",
+        choices=_AGENT_CHOICES,
+        default=None,
+        help="Restrict to a single agent (default: all).",
+    )
+    parser.add_argument(
+        "--session",
+        nargs="+",
+        action="extend",
+        default=None,
+        metavar="UUID",
+        help="Restrict to one or more session uuids (repeatable).",
+    )
+    parser.add_argument(
+        "--since",
+        default=None,
+        metavar="ISO8601",
+        help="Inclusive lower bound on timestamp (ISO-8601).",
+    )
+    parser.add_argument(
+        "--until",
+        default=None,
+        metavar="ISO8601",
+        help="Inclusive upper bound on timestamp (ISO-8601).",
+    )
+    parser.add_argument(
+        "--noise",
+        choices=("include", "exclude", "only"),
+        default="include",
+        help="Subagent noise filter: include (default), exclude, or only.",
+    )
+    parser.add_argument(
+        "--project-dir",
+        dest="project_dir",
+        default=None,
+        metavar="PATH",
+        help="Keep only sessions under PATH (exact or descendant).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=default_limit,
+        metavar="N",
+        help=f"Maximum records returned (0 = unlimited, default: {default_limit}).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON instead of a human-readable summary.",
+    )
+
+
+def _dump_json(payload: Any) -> int:
+    """Emit ``payload`` as UTF-8 JSON on stdout and return 0."""
+    json.dump(payload, sys.stdout, ensure_ascii=False, indent=2, default=str)
+    sys.stdout.write("\n")
+    return 0
 
 
 def resolve_session(

@@ -22,9 +22,14 @@ from ai_r.cli.commands import (
     find_file_edits,
     find_tool_calls,
     get_body_cmd,
+    incidents_cmd,
     list_cmd,
     locate_cmd,
+    network_cmd,
+    plan_cmd,
     proof_cmd,
+    query_cmd,
+    quotes_cmd,
     read_cmd,
     search_cmd,
     stats_cmd,
@@ -64,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     find_tool_calls.register(sub)
     file_frequency.register(sub)
     stats_cmd.register(sub)
+    query_cmd.register(sub)
+    plan_cmd.register(sub)
+    incidents_cmd.register(sub)
+    network_cmd.register(sub)
+    quotes_cmd.register(sub)
     audit_brief_cmd.register(sub)
     usage_cmd.register(sub)
     struggle_cmd.register(sub)

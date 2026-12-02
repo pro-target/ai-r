@@ -628,6 +628,118 @@ def _store_recent_candidates(agent: AgentName) -> "list[SessionCandidate]":
     return out
 
 
+_ZCODE_SUBAGENT_PREFIX = "sess_subagent_agent_"
+_CHILD_BOOL_ENV_VARS: "tuple[str, ...]" = (
+    "IS_SUBAGENT",
+    "ZCODE_SUBAGENT",
+    "CLAUDE_CODE_SUBAGENT",
+    "CLAUDE_SUBAGENT",
+)
+
+
+def _child_env_active() -> bool:
+    """Return True when runtime env markers declare a spawned child process."""
+    for var in _CHILD_BOOL_ENV_VARS:
+        raw = (os.environ.get(var) or "").strip().lower()
+        if raw and raw not in ("0", "false", "no"):
+            return True
+    return bool((os.environ.get("CLAUDE_AGENT_TYPE") or "").strip())
+
+
+def _promoted_zcode_subagents(
+    existing: "list[SessionCandidate]",
+) -> "list[SessionCandidate]":
+    """Surface active ZCode subagent children ahead of parent ``ts_file:zcode`` flags.
+
+    ZCode Task-spawned subagents inherit ``ZCODE_APP_VERSION`` and run inside
+    the parent's workspace without firing ``SessionStart``/``UserPromptSubmit``,
+    so only the parent's ``sess_<parent>`` flag sits in ``.session-identity/zcode/``.
+    When the ZCode store has a fresh ``sess_subagent_agent_*`` session that is
+    either explicitly inside a subagent env OR strictly fresher than the
+    parent flag/session, do not let the parent flag shadow the child.
+    """
+    if any(c.source == "AI_SESSION_ID" for c in existing):
+        return []
+    parent_flags = [
+        c
+        for c in existing
+        if c.agent is AgentName.ZCODE and c.source == "ts_file:zcode"
+    ]
+    if not parent_flags:
+        return []
+    if any(c.session_id.startswith(_ZCODE_SUBAGENT_PREFIX) for c in parent_flags):
+        return []
+
+    fresh_sessions = _store_fresh_sessions(AgentName.ZCODE)
+    if not fresh_sessions:
+        return []
+
+    subagent_env = _child_env_active()
+    parent_ids = {c.session_id for c in parent_flags}
+    flag_mtime_by_id = dict(_per_session_flags(AgentName.ZCODE))
+    store_date_by_id = {
+        s.uuid: s.date for s in fresh_sessions if getattr(s, "date", None) is not None
+    }
+    seen_ids = {
+        c.session_id for c in existing if c.agent is AgentName.ZCODE
+    }
+
+    promoted: "list[SessionCandidate]" = []
+    for child in fresh_sessions:
+        sid = getattr(child, "uuid", "")
+        if not sid.startswith(_ZCODE_SUBAGENT_PREFIX):
+            continue
+        if sid in seen_ids or not _is_valid_session_id(sid):
+            continue
+        child_parent = getattr(child, "parent_uuid", None)
+        if child_parent and child_parent not in parent_ids:
+            continue
+
+        if not subagent_env:
+            child_dt = getattr(child, "date", None)
+            if child_dt is None:
+                continue
+            if child_dt.tzinfo is None:
+                child_dt = child_dt.replace(tzinfo=timezone.utc)
+            child_ts = child_dt.timestamp()
+            target_parents = (
+                [child_parent] if child_parent in parent_ids else list(parent_ids)
+            )
+            fresher_than_parent = False
+            for pid in target_parents:
+                p_date = store_date_by_id.get(pid)
+                if p_date is not None:
+                    p_dt = (
+                        p_date.replace(tzinfo=timezone.utc)
+                        if p_date.tzinfo is None
+                        else p_date
+                    )
+                    if child_dt <= p_dt:
+                        continue
+                p_mtime = flag_mtime_by_id.get(pid)
+                if p_mtime is not None and child_ts <= p_mtime:
+                    continue
+                fresher_than_parent = True
+                break
+            if not fresher_than_parent:
+                continue
+
+        seen_ids.add(sid)
+        promoted.append(
+            SessionCandidate(
+                session_id=sid,
+                agent=AgentName.ZCODE,
+                source="zcode-recent",
+                verified=False,
+                is_self=False,
+                fingerprint=None,
+            )
+        )
+        if len(promoted) >= _STORE_RECENT_MAX:
+            break
+    return promoted
+
+
 def detect_session_candidates() -> list[SessionCandidate]:
     """Return ALL candidate session_ids, parallel-safe.
 
@@ -675,6 +787,17 @@ def detect_session_candidates() -> list[SessionCandidate]:
 
     out.extend(_per_session_candidates(env_agent))
     out.extend(_current_candidates(env_agent))
+
+    if env_agent in (AgentName.ZCODE, None):
+        promoted = _promoted_zcode_subagents(out)
+        if promoted:
+            env_prefix = [
+                c
+                for c in out
+                if c.source == "AI_SESSION_ID" or c.source in _AGENT_BY_ENV.values()
+            ]
+            rest = [c for c in out if c not in env_prefix]
+            out = env_prefix + promoted + rest
 
     # Heuristic only when no env agent was declared AND no per-session
     # or current candidate surfaced.  Mirrors the old "declared agent

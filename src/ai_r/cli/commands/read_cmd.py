@@ -10,6 +10,7 @@ from typing import Any, List, Optional
 from ai_r.cli.shared import (
     _add_redact_flag,
     _AGENT_CHOICES,
+    _exit_with_error,
     _format_session_detail,
     _format_token_table,
     _messages_to_dicts,
@@ -40,6 +41,17 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         help="Also dump the session's messages (truncated text + tool names).",
     )
     read_p.add_argument(
+        "--tail",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "With --messages, show only the last N messages while "
+            "preserving original 1-based [idx] numbering and full-session "
+            "token counts."
+        ),
+    )
+    read_p.add_argument(
         "--with-tokens",
         action="store_true",
         help=(
@@ -60,6 +72,13 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 
 def _run_read(args: argparse.Namespace) -> int:
+    tail = getattr(args, "tail", None)
+    if tail is not None and (isinstance(tail, bool) or tail <= 0):
+        return _exit_with_error(
+            f"--tail must be a positive integer (> 0), got {tail!r}",
+            code=2,
+        )
+
     resolved = resolve_session(args)
     if isinstance(resolved, int):
         return resolved
@@ -70,6 +89,7 @@ def _run_read(args: argparse.Namespace) -> int:
     want_subagents = bool(getattr(args, "include_subagents", False))
     message_dicts: Optional[List[dict[str, Any]]] = None
     raw_messages: Optional[List[Any]] = None
+    start_index = 1
     # ``--with-tokens`` needs the raw messages too, so read them whenever
     # either flag is set (a single parse feeds both surfaces).
     if want_messages or want_tokens:
@@ -83,7 +103,13 @@ def _run_read(args: argparse.Namespace) -> int:
             try:
                 raw_messages = read_messages(session.uuid)
                 if want_messages:
-                    message_dicts = _messages_to_dicts(raw_messages)
+                    total_msgs = len(raw_messages)
+                    if tail is not None and total_msgs > tail:
+                        start_index = total_msgs - tail + 1
+                        sliced = raw_messages[-tail:]
+                    else:
+                        sliced = raw_messages
+                    message_dicts = _messages_to_dicts(sliced)
             except Exception as exc:  # noqa: BLE001
                 print(
                     f"ai-r: failed to read messages: {exc}",
@@ -118,7 +144,14 @@ def _run_read(args: argparse.Namespace) -> int:
 
     # Emission-time redaction (F2.1): the rendered detail carries the session
     # title and (truncated) message bodies — mask before printing.
-    print(_redact_str(_format_session_detail(session, messages=message_dicts), args))
+    print(
+        _redact_str(
+            _format_session_detail(
+                session, messages=message_dicts, start_index=start_index
+            ),
+            args,
+        )
+    )
     if want_tokens:
         print()
         print(_format_token_table(token_block))
