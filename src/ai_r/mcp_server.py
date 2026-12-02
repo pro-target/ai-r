@@ -93,6 +93,7 @@ from ai_r.tokens import (  # noqa: E402
     component_tokens,
     rollup_component_tokens,
     session_tokens,
+    tokens_by_model,
 )
 from ai_r.parsers import AgentName, ParserModule, Session  # noqa: E402
 from ai_r.parsers._common import (  # noqa: E402
@@ -1434,6 +1435,9 @@ def read_session(
         summary["component_tokens"] = component_tokens(
             raw_messages, agent=session.agent
         )
+        by_model = tokens_by_model(session, messages=raw_messages)
+        if by_model is not None:
+            summary["tokens_by_model"] = by_model
     # Subagent rollup (F3.3, only when requested): parent's component_tokens +
     # one per spawned child, folded via :func:`ai_r.tokens.rollup_component_tokens`
     # (the SSOT that drops the parent's double-counted ``task`` bucket when
@@ -2037,6 +2041,7 @@ def audit_brief(
     agent: Optional[str] = None,
     budget_chars: int = _AUDIT_BRIEF_BUDGET,
     redact: bool = True,
+    include_subagents: bool = False,
 ) -> dict[str, Any]:
     """Token-lean, budgeted session digest for auditors — the *audit_brief* preset.
 
@@ -2083,6 +2088,7 @@ def audit_brief(
             agent=agent,
             budget_chars=budget_chars,
             redact=redact,
+            include_subagents=include_subagents,
         )
     except FileNotFoundError as exc:
         return {"error": "not_found", "message": str(exc)}

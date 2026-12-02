@@ -86,6 +86,7 @@ __all__ = [
     "read_session",
     "read_messages",
     "read_token_usage",
+    "read_token_usage_by_model",
     "search",
     "session_exists",
     "source_roots",
@@ -1139,6 +1140,59 @@ def _rollout_token_usage(path: Path) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 
+def _batch_counts_and_models(
+    cursor: sqlite3.Cursor,
+) -> Tuple[Optional[dict[str, int]], Optional[dict[str, Tuple[str, ...]]], set[str]]:
+    """Fetch per-session message counts and ordered unique models in batch.
+
+    Falls back cleanly on ``sqlite3.Error`` (e.g. missing ``json_valid`` /
+    ``json_extract`` or edge schemas) so callers degrade to per-session
+    queries without failing.
+    """
+    counts_by_sid: Optional[dict[str, int]] = None
+    try:
+        counts_by_sid = {
+            sid: int(cnt or 0)
+            for sid, cnt in cursor.execute(
+                "SELECT session_id, COUNT(*) FROM message GROUP BY session_id"
+            ).fetchall()
+            if isinstance(sid, str)
+        }
+    except sqlite3.Error:
+        counts_by_sid = None
+
+    models_by_sid: Optional[dict[str, Tuple[str, ...]]] = None
+    corrupt_sids: set[str] = set()
+    try:
+        model_rows = cursor.execute(
+            "SELECT session_id, json_extract(data, '$.modelId') "
+            "FROM message "
+            "WHERE json_valid(data) AND json_extract(data, '$.role') = 'assistant' "
+            "ORDER BY time_created, id"
+        ).fetchall()
+        corrupt_rows = cursor.execute(
+            "SELECT DISTINCT session_id FROM message "
+            "WHERE data IS NOT NULL AND NOT json_valid(data)"
+        ).fetchall()
+        corrupt_sids = {r[0] for r in corrupt_rows if isinstance(r[0], str)}
+        grouped: dict[str, List[str]] = {}
+        for sid, raw_model in model_rows:
+            if not isinstance(sid, str) or sid in corrupt_sids:
+                continue
+            if isinstance(raw_model, str):
+                model = raw_model.strip()
+                if model:
+                    bucket = grouped.setdefault(sid, [])
+                    if model not in bucket:
+                        bucket.append(model)
+        models_by_sid = {sid: tuple(mods) for sid, mods in grouped.items()}
+    except sqlite3.Error:
+        models_by_sid = None
+        corrupt_sids = set()
+
+    return counts_by_sid, models_by_sid, corrupt_sids
+
+
 def list_sessions(
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
@@ -1156,20 +1210,30 @@ def list_sessions(
             count_cursor = conn.cursor()
             rows = list_cursor.execute(_SELECT_ALL_SESSIONS).fetchall()
             subagent_meta = _subagent_meta_map()
+            counts_by_sid, models_by_sid, corrupt_sids = (
+                _batch_counts_and_models(count_cursor)
+            )
             for row in rows:
                 sid = row["id"]
                 if not isinstance(sid, str) or sid in seen:
                     continue
                 seen.add(sid)
-                count = count_cursor.execute(
-                    _SELECT_MESSAGE_COUNT, (sid,)
-                ).fetchone()[0]
+                if counts_by_sid is not None:
+                    count = counts_by_sid.get(sid, 0)
+                else:
+                    count = count_cursor.execute(
+                        _SELECT_MESSAGE_COUNT, (sid,)
+                    ).fetchone()[0]
+                if models_by_sid is not None and sid not in corrupt_sids:
+                    models = models_by_sid.get(sid, ())
+                else:
+                    models = _session_models(count_cursor, sid)
                 session = _row_to_session(row, db_path, subagent_meta)
                 sessions.append(
                     dataclasses.replace(
                         session,
                         message_count=int(count or 0),
-                        models=_session_models(count_cursor, sid),
+                        models=models,
                     )
                 )
         except sqlite3.Error:
@@ -1456,6 +1520,117 @@ def read_token_usage(
     if turn_stats:
         result.update(turn_stats)
     return result
+
+
+def _rollout_token_usage_by_model(
+    path: Path,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Sum per-call ``response.usage`` blocks grouped by ``model.modelId``."""
+    by_model: dict[str, dict[str, Any]] = {}
+    for record in iter_jsonl_records(path):
+        resp = record.get("response")
+        if not isinstance(resp, dict):
+            continue
+        usage = resp.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        model_obj = record.get("model")
+        raw_model = (
+            model_obj.get("modelId") if isinstance(model_obj, dict) else None
+        )
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            continue
+        model = raw_model.strip()
+        bucket = by_model.get(model)
+        if bucket is None:
+            bucket = {
+                "input": 0,
+                "output": 0,
+                "reasoning": None,
+                "cache_read": 0,
+                "cache_write": 0,
+            }
+            by_model[model] = bucket
+        for key, field in (
+            ("input", "inputTokens"),
+            ("output", "outputTokens"),
+            ("cache_read", "cacheReadTokens"),
+            ("cache_write", "cacheWriteTokens"),
+        ):
+            val = usage.get(field)
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                bucket[key] += val
+    out: dict[str, dict[str, Any]] = {}
+    for model, totals in by_model.items():
+        total = (
+            totals["input"]
+            + totals["output"]
+            + totals["cache_read"]
+            + totals["cache_write"]
+        )
+        if total <= 0:
+            continue
+        out[model] = {**totals, "total": total}
+    return out or None
+
+
+def read_token_usage_by_model(
+    uuid: str,
+    base_dir: Optional[str] = None,
+    override: Optional[str] = None,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Return recorded ZCode token usage grouped by model, or ``None``."""
+    session = read_session(uuid, base_dir, override)
+    if session.extra.get("source") == "rollout":
+        return _rollout_token_usage_by_model(Path(session.path))
+
+    conn = _open_db(session.path)
+    if conn is None:
+        return None
+    try:
+        rows = conn.execute(
+            _SELECT_MESSAGE_DATA, (session.uuid,)
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+    by_model: dict[str, dict[str, int]] = {}
+    totals_by_model: dict[str, int] = {}
+    for row in rows:
+        data = _json_or_none(row[0])
+        if not isinstance(data, dict) or data.get("role") != "assistant":
+            continue
+        model = _message_model(data)
+        if model is None:
+            continue
+        block = _normalize_tokens(data.get("tokens"))
+        if block is None:
+            continue
+        bucket = by_model.get(model)
+        if bucket is None:
+            bucket = {
+                "input": 0,
+                "output": 0,
+                "reasoning": 0,
+                "cache_read": 0,
+                "cache_write": 0,
+            }
+            by_model[model] = bucket
+            totals_by_model[model] = 0
+        for field in bucket:
+            val = block.get(field)
+            if val is not None:
+                bucket[field] += val
+        totals_by_model[model] += block["total"]
+    out: dict[str, dict[str, Any]] = {}
+    for model, bucket in by_model.items():
+        total = totals_by_model[model]
+        if total <= 0:
+            continue
+        out[model] = {**bucket, "total": total}
+    return out or None
 
 
 def search(
