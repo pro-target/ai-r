@@ -969,3 +969,15 @@ def test_resolve_flag_stale_sec_matrix() -> None:
     assert resolve_flag_stale_sec({FLAG_STALE_SEC_ENV: "-5"}) is None
     with pytest.raises(ValueError, match=FLAG_STALE_SEC_ENV):
         resolve_flag_stale_sec({FLAG_STALE_SEC_ENV: "soon"})
+
+
+def test_detect_session_declared_agent_does_not_leak_foreign_flags(
+    _clean_env: None, identity_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L-28 Case A: declared OPENCODE=1 with no opencode flag must never inherit a fresh zcode flag/current."""
+    monkeypatch.setenv("OPENCODE", "1")
+    zcode_sid = "sess_a59b49fa-7b29-49eb-bcc3-9bfe9cb10980"
+    _write_per_session(identity_dir, "zcode", zcode_sid)
+    _write_flag(identity_dir, "zcode", zcode_sid)
+    assert detect_session_candidates() == []
+
