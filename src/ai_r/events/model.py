@@ -849,12 +849,17 @@ def _messages_to_events(
                 # only MARKS the external source here — never fetches it.
                 raw_user_refs = list(getattr(msg, "user_refs", ()) or ())
                 raw_user_refs.extend(extract_user_refs_from_text(text))
-                user_refs = tuple(
+                refs_list: List[dict] = [
                     {"user_ref": r} for r in dedup_user_refs(raw_user_refs)
-                )
+                ]
+                extra = getattr(msg, "extra", None)
+                if isinstance(extra, dict):
+                    origin = extra.get("origin")
+                    if isinstance(origin, str) and origin:
+                        refs_list.append({"origin": origin})
                 events.append(_mk_event(
                     session_id=session_id, agent=agent, seq=seq, ts=ts_iso,
-                    event_type="user_turn", text=text, refs=user_refs,
+                    event_type="user_turn", text=text, refs=tuple(refs_list),
                     message_index=idx, model=msg_model,
                 ))
                 seq += 1

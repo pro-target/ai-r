@@ -233,6 +233,21 @@ _ADMISSION_MARKERS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
 )
 
 
+_USER_REQUEST_RE = re.compile(
+    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL
+)
+
+
+def _unwrap_user_request(text: str) -> str:
+    """Extract inner human speech from Antigravity ``<USER_REQUEST>`` wrappers."""
+    stripped = text.lstrip()
+    if stripped.startswith("<USER_REQUEST>"):
+        match = _USER_REQUEST_RE.search(stripped)
+        if match:
+            return match.group(1).strip()
+    return text
+
+
 def _is_human_text(text: str) -> bool:
     """Whether a stripped user-turn text reads as the user's own words.
 
@@ -246,11 +261,12 @@ def _is_human_text(text: str) -> bool:
     * text over :data:`_MAX_HUMAN_TEXT_CHARS` — a paste/injection, not a
       closing human verdict.
     """
-    if not text or text.startswith(_NON_HUMAN_PREFIXES):
+    candidate = _unwrap_user_request(text)
+    if not candidate or candidate.startswith(_NON_HUMAN_PREFIXES):
         return False
-    if len(text) > _MAX_HUMAN_TEXT_CHARS:
+    if len(candidate) > _MAX_HUMAN_TEXT_CHARS:
         return False
-    return not any(marker in text for marker in _NON_HUMAN_MARKERS)
+    return not any(marker in candidate for marker in _NON_HUMAN_MARKERS)
 
 
 def _tail_user_texts(messages: Sequence[Message]) -> list[str]:
@@ -268,7 +284,7 @@ def _tail_user_texts(messages: Sequence[Message]) -> list[str]:
         text = (msg.text or "").strip()
         if not _is_human_text(text):
             continue
-        texts.append(text)
+        texts.append(_unwrap_user_request(text))
     return texts[-_TAIL_USER_TURNS:]
 
 
@@ -312,7 +328,7 @@ def _detect_tail_exchange(
         return None
 
     for ui in user_indices:
-        user_text = tail[ui].text or ""
+        user_text = _unwrap_user_request(tail[ui].text or "")
         sq_hits = [
             label
             for label, pat in _SCOPE_QUESTION_MARKERS

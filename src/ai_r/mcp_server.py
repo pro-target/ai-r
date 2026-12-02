@@ -46,6 +46,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, List, Mapping, Optional, Sequence, Union
@@ -1091,17 +1092,38 @@ def list_sessions(
     # :mod:`ai_r.activity` and never reads the clock itself).
     now = datetime.now(timezone.utc)
     stale_sec = stall_seconds()
-    # Sample the Claude pid registry ONCE per call (TTL-cached, best-effort) so
-    # every session's ``liveness`` is resolved from a single snapshot rather
-    # than one ``claude agents`` spawn per session.  Only Claude exposes a pid
-    # registry, so skip the subprocess entirely when Claude is not targeted —
-    # non-Claude sessions have no pid signal and get no ``liveness`` field.
-    pid_index = (
-        claude_agents_pid_index() if AgentName.CLAUDE in targets else None
-    )
-    for agent_name in targets:
-        parser = _PARSERS[agent_name]
-        agent_sessions = _cached_agent_sessions(agent_name.value, parser)
+    # Poll per-agent parsers concurrently when targeting multiple agents so
+    # cold scans overlap instead of serialising across 6 corpora.  Only
+    # sample the Claude pid registry if at least one Claude session survives
+    # filtering (avoids paying a subprocess spawn when project_dir/kind/noise
+    # drops all Claude sessions).
+    if len(targets) > 1:
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            futures = [
+                (
+                    agent_name,
+                    pool.submit(
+                        _cached_agent_sessions,
+                        agent_name.value,
+                        _PARSERS[agent_name],
+                    ),
+                )
+                for agent_name in targets
+            ]
+            per_agent = [
+                (agent_name, fut.result()) for agent_name, fut in futures
+            ]
+    else:
+        per_agent = [
+            (
+                agent_name,
+                _cached_agent_sessions(agent_name.value, _PARSERS[agent_name]),
+            )
+            for agent_name in targets
+        ]
+
+    kept_sessions: List[Session] = []
+    for agent_name, agent_sessions in per_agent:
         scanned_sessions[agent_name.value.lower()] = agent_sessions
         for session in agent_sessions:
             if kind is not None and session.kind != kind:
@@ -1112,11 +1134,19 @@ def list_sessions(
                 session.project_dir, project_dir
             ):
                 continue
-            summaries.append(
-                _session_summary(
-                    session, now=now, stale_sec=stale_sec, pid_index=pid_index
-                )
+            kept_sessions.append(session)
+
+    pid_index = (
+        claude_agents_pid_index()
+        if any(s.agent is AgentName.CLAUDE for s in kept_sessions)
+        else None
+    )
+    for session in kept_sessions:
+        summaries.append(
+            _session_summary(
+                session, now=now, stale_sec=stale_sec, pid_index=pid_index
             )
+        )
 
     # Global newest-first sort: parsers sort per-agent, but across agents we
     # merge into one timeline so offset/limit pages show the freshest sessions.

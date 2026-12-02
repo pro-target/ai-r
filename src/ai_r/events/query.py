@@ -146,6 +146,9 @@ def _event_to_dict(event: Event) -> dict[str, Any]:
     # the session — no-signal turns keep the base shape.
     if event.has_thinking:
         out["has_thinking"] = True
+    origin = _ref_value(event.refs, "origin")
+    if origin is not None:
+        out["origin"] = origin
     return out
 
 

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone
-from typing import Any, List
+from typing import Any, List, Optional
 
 from ai_r.cli.shared import (
     _add_filter_group,
@@ -20,7 +21,7 @@ from ai_r.cli.shared import (
     _validate_date_args,
 )
 from ai_r.parsers import PARSERS as _PARSERS, target_agents as _target_agents
-from ai_r.parsers._common import _parse_iso_timestamp
+from ai_r.parsers._common import _parse_iso_timestamp, project_dir_matches
 
 _EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
 
@@ -50,6 +51,16 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         help="Restrict to a single agent (default: all).",
     )
     list_p.add_argument(
+        "--project",
+        default=None,
+        metavar="PATH|SUBSTR",
+        help=(
+            "Filter by project directory before sorting/--limit: paths with "
+            "'/' or '~' use exact-or-descendant matching; other values match "
+            "as a case-insensitive substring."
+        ),
+    )
+    list_p.add_argument(
         "--json",
         action="store_true",
         help="Emit JSON instead of a human-readable table.",
@@ -59,6 +70,23 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     list_p.set_defaults(func=_run_list)
 
 
+def _passes_project_filter(session: Any, project_filter: Optional[str]) -> bool:
+    """Return True when ``session.project_dir`` matches ``project_filter``."""
+    if project_filter is None:
+        return True
+    cand = getattr(session, "project_dir", None)
+    if not cand:
+        return False
+    if "/" in project_filter or project_filter.startswith("~"):
+        wanted = (
+            os.path.expanduser(project_filter)
+            if project_filter.startswith("~")
+            else project_filter
+        )
+        return project_dir_matches(cand, wanted)
+    return project_filter.lower() in cand.lower()
+
+
 def _run_list(args: argparse.Namespace) -> int:
     try:
         targets = _target_agents(args.agent)
@@ -66,10 +94,19 @@ def _run_list(args: argparse.Namespace) -> int:
     except ValueError as exc:
         return _exit_with_error(str(exc))
 
+    project_raw = getattr(args, "project", None)
+    project_filter: Optional[str] = None
+    if project_raw is not None:
+        project_filter = project_raw.strip()
+        if not project_filter:
+            return _exit_with_error("--project must be a non-empty string")
+
     summaries: List[dict[str, Any]] = []
     for agent_name in targets:
         parser = _PARSERS[agent_name]
         for session in parser.list_sessions():
+            if not _passes_project_filter(session, project_filter):
+                continue
             if _passes_date_filters(session, args):
                 summaries.append(_session_to_dict(session))
 
