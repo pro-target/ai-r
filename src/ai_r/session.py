@@ -414,8 +414,10 @@ def _per_session_candidates(
 ) -> list[SessionCandidate]:
     """Step 3: emit one candidate per LIVE per-session flag file.
 
-    ``priority_agent`` (env-detected agent, if any) is scanned first so
-    the cascade still prefers the running agent.  Symlinks, ``current``,
+    When ``priority_agent`` is known from the runtime environment, ONLY
+    that agent is scanned so foreign harnesses' flags never leak in
+    (L-28).  When ``priority_agent`` is ``None`` (e.g. a shared daemon),
+    every agent in ``_AGENT_FLAG_NAMES`` is scanned.  Symlinks, ``current``,
     and dotfiles are skipped.  Per-agent shape validation applies.  The
     D2 freshness gate drops flags that are provably stale (see
     :func:`_flag_fresh_entries`); survivors are ordered newest-flag-first
@@ -425,12 +427,9 @@ def _per_session_candidates(
     stale_sec = resolve_flag_stale_sec()
     out: list[SessionCandidate] = []
     seen: set[tuple[AgentName, str]] = set()
-    order: list[AgentName] = []
-    if priority_agent is not None and priority_agent in _AGENT_FLAG_NAMES:
-        order.append(priority_agent)
-    for agent_name in _AGENT_FLAG_NAMES:
-        if agent_name not in order:
-            order.append(agent_name)
+    order: list[AgentName] = (
+        [priority_agent] if priority_agent in _AGENT_FLAG_NAMES else []
+    ) if priority_agent is not None else list(_AGENT_FLAG_NAMES)
     for agent_name in order:
         entries = _per_session_flags(agent_name)
         if stale_sec is not None:
@@ -459,12 +458,9 @@ def _current_candidates(
     compat with callers that grep on the legacy label.
     """
     out: list[SessionCandidate] = []
-    order: list[AgentName] = []
-    if priority_agent is not None and priority_agent in _AGENT_FLAG_NAMES:
-        order.append(priority_agent)
-    for agent_name in _AGENT_FLAG_NAMES:
-        if agent_name not in order:
-            order.append(agent_name)
+    order: list[AgentName] = (
+        [priority_agent] if priority_agent in _AGENT_FLAG_NAMES else []
+    ) if priority_agent is not None else list(_AGENT_FLAG_NAMES)
     for agent_name in order:
         raw = _read_flag(_agent_current_flag(agent_name))
         if raw is None:
@@ -640,8 +636,9 @@ def detect_session_candidates() -> list[SessionCandidate]:
     1. ``AI_SESSION_ID`` env override — one candidate, ``agent=None``.
     2. Per-agent env vars — one candidate per set var.
     3. Per-session flag files in ``$HOME/.agents/.session-identity/<agent>/``
-       — one candidate per valid filename, env-detected agent scanned
-       first; the D2 freshness gate drops flags not refreshed within
+       — when env specifies an agent, ONLY that agent is scanned (L-28);
+       when unknown, all agents in ``_AGENT_FLAG_NAMES`` are scanned;
+       the D2 freshness gate drops flags not refreshed within
        ``AI_R_FLAG_STALE_SEC`` (default 3600 s; 0 disables) unless the
        agent's store shows the session written inside the A3 fresh
        window, and survivors are ordered newest-flag-first.

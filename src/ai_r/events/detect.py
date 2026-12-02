@@ -26,9 +26,10 @@ def detect_current(agent: Optional[str] = None) -> dict[str, Any]:
 
     Args:
         agent: Optional hint; accepted for API symmetry with the CLI's
-            deprecated ``--agent`` flag.  The cascade scans every agent
-            regardless, so this only overrides the reported ``agent`` when the
-            session cascade yields no agent context.
+            deprecated ``--agent`` flag.  When a target agent is known (from
+            the runtime env or explicit ``agent`` hint), ``chosen`` picks only
+            among matching candidates (or universal ``AI_SESSION_ID``), so a
+            foreign harness's candidate is never promoted over ``None``.
 
     Returns:
         ``{"session_id": str|None, "agent": str|None, "model": str|None,
@@ -87,15 +88,17 @@ def detect_current(agent: Optional[str] = None) -> dict[str, Any]:
     env_agent = _detect_agent()
     env_agent_str = env_agent.value.lower() if env_agent is not None else None
 
-    # Self-priority (L-15): a self-marked candidate is the caller's own
-    # session even when it is not the cascade head — the shared MCP HTTP
-    # daemon's store-recency fallback can put a NEIGHBOUR first.  Same
-    # principle as the ``AI_SESSION_OUTPUT=self`` mode of
-    # ``ai_r.session._select_from_candidates``; with no self-marked
-    # candidate the first one keeps the default list-mode semantics.
+    # Self-priority (L-15) + agent-isolation (L-28): when a caller's harness
+    # is known (from env or explicit ``agent`` hint), never promote a foreign
+    # harness's candidate from the shared cascade over honest ``None``.
+    target_agent = env_agent_str or hint
+    pool = [
+        c for c in candidates
+        if target_agent is None or c.agent is None or c.agent.value.lower() == target_agent
+    ]
     chosen = next(
-        (c for c in candidates if c.is_self),
-        candidates[0] if candidates else None,
+        (c for c in pool if c.is_self),
+        pool[0] if pool else None,
     )
     session_id = chosen.session_id if chosen is not None else None
     # Agent of record: the chosen candidate's agent, else the env-detected
