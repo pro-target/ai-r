@@ -110,6 +110,17 @@ _TOOL_RESULT_TYPES: frozenset[str] = frozenset({
     "INVOKE_SUBAGENT",
 })
 
+_ERROR_RECORD_TYPES: frozenset[str] = frozenset({
+    "ERROR",
+    "ERROR_MESSAGE",
+})
+
+_SYSTEM_ERROR_MARKERS: tuple[str, ...] = (
+    "resource_exhausted",
+    "code 429",
+    "encountered an error",
+)
+
 # Safety caps for untrusted protobuf blobs and subagent JSON metadata.
 _PB_MAX_BLOB_BYTES = 4 * 1024 * 1024
 _PB_MAX_FIELDS = 2000
@@ -1183,12 +1194,88 @@ def _extract_tool_result_entry(
 # record — observed record ``type`` values are PLANNER_RESPONSE / GENERIC /
 # USER_INPUT / ... with no AskUserQuestion-style call+answer.
 # Antigravity therefore never populates :attr:`Message.qa`.
+def _extract_system_error_text(record: dict) -> Optional[str]:
+    """Extract an explicit error message from ``ERROR_MESSAGE`` / error ``SYSTEM`` records.
+
+    Preserves API/quota failures (e.g. ``RESOURCE_EXHAUSTED (code 429)``) and
+    step execution errors while continuing to skip benign ``SYSTEM_MESSAGE``
+    notices and inter-agent mailbox envelopes.
+    """
+    source = record.get("source", "")
+    rtype = record.get("type", "")
+    status = record.get("status", "")
+
+    err_raw = record.get("error")
+    err_str = err_raw.strip() if isinstance(err_raw, str) else ""
+
+    content_raw = record.get("content")
+    if isinstance(content_raw, str):
+        content_str = content_raw.strip()
+    elif isinstance(content_raw, (list, dict)):
+        content_str = _serialise_tool_args(content_raw).strip()
+    else:
+        content_str = ""
+
+    is_error_type = isinstance(rtype, str) and (
+        rtype in _ERROR_RECORD_TYPES or rtype.startswith("ERROR")
+    )
+    is_system = (isinstance(source, str) and source.startswith("SYSTEM")) or (
+        rtype == "SYSTEM_MESSAGE"
+    )
+
+    if is_error_type:
+        pass
+    elif is_system:
+        has_err_status = isinstance(status, str) and status in ("ERROR", "INVALID")
+        is_envelope = "[Message]" in content_str[:200] or "Plan mode is " in content_str[:200]
+        low = content_str.lower()
+        has_quota_marker = (
+            bool(content_str)
+            and not is_envelope
+            and any(marker in low for marker in _SYSTEM_ERROR_MARKERS)
+        )
+        if not (err_str or has_err_status or has_quota_marker):
+            return None
+    else:
+        return None
+
+    if content_str and err_str:
+        return content_str if err_str in content_str else f"{content_str}\n{err_str}"
+    return err_str or content_str or None
+
+
+def _is_system_error_record(record: dict) -> bool:
+    """Return True if ``record`` is a ``SYSTEM`` / ``ERROR*`` record."""
+    source = record.get("source", "")
+    rtype = record.get("type", "")
+    return (isinstance(source, str) and source.startswith("SYSTEM")) or (
+        isinstance(rtype, str)
+        and (rtype in _ERROR_RECORD_TYPES or rtype == "SYSTEM_MESSAGE" or rtype.startswith("ERROR"))
+    )
+
+
 def _antigravity_message_from_record(
     record: dict, *, fallback_step_id: int = 0
 ) -> Optional[Message]:
-    """Map one Antigravity user or assistant transcript record to a :class:`Message`."""
+    """Map one Antigravity user, assistant, or system-error record to :class:`Message`."""
     source = record.get("source", "")
     rtype = record.get("type", "")
+    ts = _parse_record_timestamp(record)
+
+    if isinstance(rtype, str) and (
+        rtype in _ERROR_RECORD_TYPES or rtype.startswith("ERROR")
+    ):
+        err_text = _extract_system_error_text(record)
+        if err_text:
+            return Message(
+                role="assistant",
+                text=err_text,
+                tool_use=(),
+                tool_result=(),
+                timestamp=ts,
+            )
+        return None
+
     if isinstance(source, str) and source.startswith("USER"):
         role = "user"
     elif isinstance(source, str) and source.startswith("MODEL"):
@@ -1198,9 +1285,17 @@ def _antigravity_message_from_record(
     elif isinstance(rtype, str) and rtype.startswith("MODEL"):
         role = "assistant"
     else:
+        err_text = _extract_system_error_text(record)
+        if err_text:
+            return Message(
+                role="assistant",
+                text=err_text,
+                tool_use=(),
+                tool_result=(),
+                timestamp=ts,
+            )
         return None
 
-    ts = _parse_record_timestamp(record)
     content = record.get("content", "")
     text_chunks: List[str] = []
     tool_use: List[dict] = []
@@ -1218,7 +1313,10 @@ def _antigravity_message_from_record(
             "input": _serialise_tool_args(args),
             "timestamp": ts,
         }
-        if assign_id:
+        raw_id = part.get("tool_use_id") or part.get("id")
+        if isinstance(raw_id, str) and raw_id:
+            entry["tool_use_id"] = raw_id
+        elif assign_id:
             entry["tool_use_id"] = f"ag-step-{step_id}-{len(tool_use)}"
         tool_use.append(entry)
 
@@ -1252,6 +1350,10 @@ def _antigravity_message_from_record(
         _record_tool(record)
 
     text = "\n".join(text_chunks)
+    if role == "assistant" and not text and not tool_use:
+        err_raw = record.get("error")
+        if isinstance(err_raw, str) and err_raw.strip():
+            text = err_raw.strip()
 
     if role == "user":
         return Message(
@@ -1337,9 +1439,16 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
             continue
 
         # SYSTEM / SYSTEM_SDK and other non-conversation records: skip
-        # without disrupting pending tool-call correlation.
+        # non-error notices without disrupting pending tool-call correlation,
+        # while surfacing quota/execution errors with explicit text.
         parsed = _antigravity_message_from_record(record, fallback_step_id=rec_idx)
         if parsed is None:
+            continue
+
+        if _is_system_error_record(record) and pending_call_ids:
+            # Keep active_assistant_idx intact so subsequent MODEL/GENERIC
+            # tool results still bind to the preceding PLANNER_RESPONSE.
+            messages.append(parsed)
             continue
 
         _flush_active()
