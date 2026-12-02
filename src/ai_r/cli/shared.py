@@ -263,6 +263,18 @@ def _format_session_detail(
     lines.append(f"Date:      {_iso(session.date)}")
     lines.append(f"Path:      {session.path}")
     lines.append(f"Messages:  {session.message_count}")
+    lines.append(f"Kind:      {session.kind}")
+    if session.parent_uuid:
+        lines.append(f"Parent:    {session.parent_uuid}")
+    subagent_type = (
+        session.extra.get("subagent_type")
+        if isinstance(session.extra, dict)
+        else None
+    )
+    if subagent_type:
+        lines.append(f"Persona:   {subagent_type}")
+    if session.models:
+        lines.append(f"Models:    {', '.join(session.models)}")
     if messages is not None:
         lines.append("")
         if not messages:
@@ -290,6 +302,7 @@ def _format_session_detail(
 
 
 def _session_to_dict(session: Session) -> dict[str, Any]:
+    extra = dict(session.extra) if isinstance(session.extra, dict) else {}
     return {
         "uuid": session.uuid,
         "agent": session.agent.value,
@@ -300,6 +313,12 @@ def _session_to_dict(session: Session) -> dict[str, Any]:
         # command exists (SSOT ai_r.resume; mirrors the MCP summary).
         "resume_command": _resume_command(session),
         "project_dir": session.project_dir,
+        "kind": session.kind,
+        "parent_uuid": session.parent_uuid,
+        "subagent_type": extra.get("subagent_type"),
+        "models": list(getattr(session, "models", ()) or ()),
+        "launch_surface": session.launch_surface,
+        "extra": extra,
     }
 
 

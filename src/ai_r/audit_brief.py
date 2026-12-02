@@ -181,6 +181,21 @@ def _drop_file_details(resp: Dict[str, Any]) -> bool:
     return False
 
 
+def _drop_subagent_file_details(resp: Dict[str, Any]) -> bool:
+    subagents = resp.get("subagents")
+    if not isinstance(subagents, dict):
+        return False
+    dropped = False
+    for child in subagents.get("children") or ():
+        if isinstance(child, dict) and child.get("files_edited"):
+            child["files_edited"] = None
+            child["files_edited_dropped"] = True
+            dropped = True
+    if dropped:
+        subagents["file_details_dropped"] = True
+    return dropped
+
+
 def _drop_plan_bodies(resp: Dict[str, Any]) -> bool:
     plans = resp.get("plans") or {}
     dropped = False
@@ -205,6 +220,7 @@ def _drop_plan_bodies(resp: Dict[str, Any]) -> bool:
 _LADDER: Tuple[Tuple[str, Callable[[Dict[str, Any]], bool]], ...] = (
     ("tool_error_details", _drop_tool_error_details),
     ("file_details", _drop_file_details),
+    ("subagent_file_details", _drop_subagent_file_details),
     ("plan_bodies", _drop_plan_bodies),
 )
 
@@ -218,6 +234,7 @@ def audit_brief(
     agent: Optional[str] = None,
     budget_chars: int = DEFAULT_BUDGET_CHARS,
     redact: bool = True,
+    include_subagents: bool = False,
 ) -> dict[str, Any]:
     """One-call, budgeted session digest for auditors (stage-4 preset).
 
@@ -282,6 +299,10 @@ def audit_brief(
         )
     if not isinstance(redact, bool):
         raise ValueError(f"redact must be a bool, got {redact!r}")
+    if not isinstance(include_subagents, bool):
+        raise ValueError(
+            f"include_subagents must be a bool, got {include_subagents!r}"
+        )
 
     sess_obj, parser = _resolve_session(session.strip(), agent, redact)
     agent_label = sess_obj.agent.value.lower()
@@ -432,6 +453,78 @@ def audit_brief(
         "tokens": tokens_block,
         "component_tokens": comp_block,
     }
+
+    if include_subagents:
+        from ai_r.session_stats import children_of
+
+        children = children_of(uuid)
+        children_out: List[dict[str, Any]] = []
+        for child in children:
+            child_agent = child.agent.value.lower()
+            child_events = _query(
+                session=[child.uuid],
+                agent=child_agent,
+                limit=0,
+                redact=False,
+            )
+            child_tools = [
+                ev
+                for ev in child_events
+                if str(ev.get("type", "")).startswith("tool_call")
+            ]
+            child_errors = sum(
+                1
+                for ev in child_tools
+                if _ref_value(ev.get("refs"), "is_error") is True
+            )
+            child_file_counts: dict[str, int] = {}
+            for ev in child_tools:
+                if ev.get("tool_kind") not in ("edit", "write"):
+                    continue
+                fpath = _ref_value(ev.get("refs"), "file")
+                if isinstance(fpath, str) and fpath:
+                    child_file_counts[fpath] = (
+                        child_file_counts.get(fpath, 0) + 1
+                    )
+            files_edited = [
+                fpath
+                for fpath, _ in sorted(
+                    child_file_counts.items(), key=lambda kv: (-kv[1], kv[0])
+                )[:8]
+            ]
+
+            child_parser = PARSERS.get(child.agent)
+            child_msgs: List[Any] = []
+            if child_parser is not None:
+                try:
+                    child_msgs = cached_read_messages(
+                        child.agent.value, child_parser, child.uuid
+                    )
+                except (FileNotFoundError, ValueError, OSError):
+                    child_msgs = []
+            child_tok = session_tokens(child, messages=child_msgs)
+            child_extra = child.extra if isinstance(child.extra, dict) else {}
+            children_out.append(
+                {
+                    "uuid": child.uuid,
+                    "agent": child_agent,
+                    "subagent_type": child_extra.get("subagent_type"),
+                    "title": _emit(_cap(child.title, 120)),
+                    "models": list(child.models),
+                    "message_count": child.message_count,
+                    "tools_total": len(child_tools),
+                    "errors_count": child_errors,
+                    "files_edited": files_edited,
+                    "tokens": {
+                        "total": child_tok.get("total"),
+                        "source": child_tok.get("source"),
+                    },
+                }
+            )
+        response["subagents"] = {
+            "count": len(children_out),
+            "children": children_out,
+        }
 
     # --- Step 2: the deterministic budget ladder ---------------------------
     # The budget/redactions blocks are part of the emitted payload, so they

@@ -1007,6 +1007,10 @@ def _scan_brain(
     latest_ts: Optional[datetime] = None
     models: List[str] = []
     seen_models: set[str] = set()
+    model_last: Optional[str] = None
+    context_window_last: Optional[int] = None
+    last_planner: Optional[dict] = None
+    pending_tool_calls = 0
 
     for record in records:
         ts = _parse_record_timestamp(record)
@@ -1025,16 +1029,70 @@ def _scan_brain(
 
         source = record.get("source", "")
         rtype = record.get("type", "")
-        if (
+        is_tool_res = isinstance(rtype, str) and rtype in _TOOL_RESULT_TYPES
+        is_model_step = (
             (isinstance(source, str) and source.startswith("MODEL"))
             or (isinstance(rtype, str) and rtype.startswith("MODEL"))
-        ) and not (isinstance(rtype, str) and rtype in _TOOL_RESULT_TYPES):
+        ) and not is_tool_res
+
+        if is_model_step:
             raw_model = record.get("model")
             if isinstance(raw_model, str):
                 model_name = raw_model.strip()
-                if model_name and model_name not in seen_models:
-                    seen_models.add(model_name)
-                    models.append(model_name)
+                if model_name:
+                    model_last = model_name
+                    if model_name not in seen_models:
+                        seen_models.add(model_name)
+                        models.append(model_name)
+            rec_tokens = _extract_record_tokens(record)
+            if rec_tokens is not None:
+                context_window_last = rec_tokens["input"] + rec_tokens["cache_read"]
+            if rtype == "PLANNER_RESPONSE" or isinstance(record.get("tool_calls"), list):
+                last_planner = record
+                raw_tcs = record.get("tool_calls")
+                pending_tool_calls = len(raw_tcs) if isinstance(raw_tcs, list) else 0
+        elif isinstance(source, str) and source == "MODEL" and is_tool_res:
+            if record.get("status") != "RUNNING" and pending_tool_calls > 0:
+                pending_tool_calls -= 1
+        elif (
+            (isinstance(source, str) and source.startswith("USER"))
+            or (isinstance(rtype, str) and rtype.startswith("USER"))
+        ):
+            pending_tool_calls = 0
+
+    stop_reason: Optional[str] = None
+    if records:
+        tail = records[-1]
+        tail_status = tail.get("status")
+        tail_err = tail.get("error")
+        tail_content = tail.get("content")
+        err_part = tail_err if isinstance(tail_err, str) else ""
+        if isinstance(tail_content, str):
+            content_part = tail_content
+        elif isinstance(tail_content, (list, dict)):
+            content_part = _serialise_tool_args(tail_content)
+        else:
+            content_part = ""
+        tail_blob = f"{err_part} {content_part}".lower()
+        has_err_context = (
+            bool(err_part.strip())
+            or tail_status in ("ERROR", "INVALID")
+            or _is_system_error_record(tail)
+        )
+        if has_err_context and (
+            "resource_exhausted" in tail_blob or "429" in tail_blob
+        ):
+            stop_reason = "quota_exhausted"
+        elif tail_status in ("ERROR", "INVALID"):
+            stop_reason = "error"
+        elif (
+            tail_status == "RUNNING"
+            or (last_planner is not None and last_planner.get("status") == "RUNNING")
+            or pending_tool_calls > 0
+        ):
+            stop_reason = "running"
+        else:
+            stop_reason = "completed"
 
     if not title:
         title = _extract_title_from_markdown(brain)
@@ -1072,6 +1130,12 @@ def _scan_brain(
         extra["subagent_type"] = meta.subagent_type
     if meta.spawn_depth is not None:
         extra["spawn_depth"] = meta.spawn_depth
+    if model_last is not None:
+        extra["model_last"] = model_last
+    if context_window_last is not None:
+        extra["context_window_last"] = context_window_last
+    if stop_reason is not None:
+        extra["stop_reason"] = stop_reason
 
     return Session(
         uuid=uuid,
@@ -1147,6 +1211,12 @@ def read_session(uuid: str, base_dir: Optional[str] = None) -> Session:
         raise FileNotFoundError(
             f"Antigravity session {uuid!r} at {brain} yielded no parseable data"
         )
+    if session.parent_uuid is None:
+        subagent_index = _build_subagent_json_index(brain.parent)
+        if uuid in subagent_index:
+            rescanned = _scan_brain(brain, subagent_index=subagent_index)
+            if rescanned is not None:
+                return rescanned
     return session
 
 

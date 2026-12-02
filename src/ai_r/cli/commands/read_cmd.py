@@ -118,11 +118,15 @@ def _run_read(args: argparse.Namespace) -> int:
 
     # Per-component token estimate — ONLY via the core; the CLI never counts.
     token_block: Optional[dict[str, Any]] = None
+    sess_token_block: Optional[dict[str, Any]] = None
+    by_model_block: Optional[dict[str, dict[str, Any]]] = None
     subagent_rollup: Optional[dict[str, Any]] = None
     if want_tokens:
-        from ai_r.tokens import component_tokens
+        from ai_r.tokens import component_tokens, session_tokens, tokens_by_model
 
         token_block = component_tokens(raw_messages or [], agent=agent_name)
+        sess_token_block = session_tokens(session, messages=raw_messages)
+        by_model_block = tokens_by_model(session, messages=raw_messages)
         if want_subagents:
             subagent_rollup = _subagent_rollup(session.uuid, token_block)
 
@@ -136,6 +140,9 @@ def _run_read(args: argparse.Namespace) -> int:
         payload = _redact_obj(payload, args)
         if want_tokens:
             payload["tokens"] = token_block
+            payload["session_tokens"] = sess_token_block
+            if by_model_block is not None:
+                payload["tokens_by_model"] = by_model_block
             if want_subagents:
                 payload["subagent_rollup"] = subagent_rollup
         json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
@@ -155,10 +162,32 @@ def _run_read(args: argparse.Namespace) -> int:
     if want_tokens:
         print()
         print(_format_token_table(token_block))
+        if by_model_block is not None:
+            print()
+            print(_format_tokens_by_model(by_model_block))
         if want_subagents:
             print()
             print(_format_subagent_block(subagent_rollup))
     return 0
+
+
+def _format_tokens_by_model(by_model: dict[str, dict[str, Any]]) -> str:
+    """Render per-model exact token usage as a compact section."""
+    lines: List[str] = ["Exact usage by model:"]
+    for model, vals in by_model.items():
+        parts = [f"total={vals.get('total')}"]
+        for key, label in (
+            ("input", "in"),
+            ("output", "out"),
+            ("reasoning", "reasoning"),
+            ("cache_read", "cache_read"),
+            ("cache_write", "cache_write"),
+        ):
+            val = vals.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                parts.append(f"{label}={val}")
+        lines.append(f"  {model}: {', '.join(parts)}")
+    return "\n".join(lines)
 
 
 def _format_subagent_block(rollup: Optional[dict[str, Any]]) -> str:
@@ -222,6 +251,7 @@ def _subagent_rollup(
             "uuid": child.uuid,
             "agent": child.agent.value.lower(),
             "component_tokens": child_block,
+            "tokens": facts["tokens"],
         }
         if facts.get("subagent_type"):
             child_out["subagent_type"] = facts["subagent_type"]

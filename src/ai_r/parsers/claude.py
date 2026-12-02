@@ -939,6 +939,152 @@ def _reconcile_spawn_hierarchy(sessions: List[Session]) -> List[Session]:
     return out
 
 
+_CLAUDE_SKIP_DIRS = frozenset({"tool-results", "file-history", ".git"})
+
+
+def _dir_identity(path: str | Path) -> Optional[Tuple[int, int]]:
+    """Return ``(st_dev, st_ino)`` for symlink-loop detection, else ``None``."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _iter_subagent_dirs(
+    start_dir: Path,
+    visited: set[Tuple[int, int]],
+    *,
+    filename: Optional[str] = None,
+) -> List[Path]:
+    """Walk ``start_dir`` via ``os.scandir`` skipping noise dirs and loops."""
+    found: List[Path] = []
+    stack: List[Path] = [start_dir]
+    while stack:
+        cur = stack.pop()
+        ident = _dir_identity(cur)
+        if ident is not None:
+            if ident in visited:
+                continue
+            visited.add(ident)
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=True)
+            except OSError:
+                continue
+            if not is_dir:
+                continue
+            name = entry.name
+            if name in _CLAUDE_SKIP_DIRS:
+                continue
+            sub_path = Path(entry.path)
+            if name == "subagents":
+                if filename is not None:
+                    cand = sub_path / filename
+                    try:
+                        if cand.is_file():
+                            found.append(cand)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        with os.scandir(sub_path) as sub_it:
+                            sub_entries = sorted(sub_it, key=lambda e: e.name)
+                    except OSError:
+                        continue
+                    for sub_e in sub_entries:
+                        if (
+                            sub_e.name.startswith("agent-")
+                            and sub_e.name.endswith(".jsonl")
+                        ):
+                            try:
+                                if sub_e.is_file():
+                                    found.append(Path(sub_e.path))
+                            except OSError:
+                                continue
+            else:
+                stack.append(sub_path)
+    return found
+
+
+def _iter_claude_session_files(root: Path) -> List[Path]:
+    """Discover ``<slug>/*.jsonl`` and ``<slug>/**/subagents/agent-*.jsonl``."""
+    if not root.is_dir():
+        return []
+    visited: set[Tuple[int, int]] = set()
+    root_ident = _dir_identity(root)
+    if root_ident is not None:
+        visited.add(root_ident)
+
+    top_files: List[Path] = []
+    sub_files: List[Path] = []
+    try:
+        with os.scandir(root) as it:
+            slug_entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return []
+
+    for slug_entry in slug_entries:
+        try:
+            if not slug_entry.is_dir(follow_symlinks=True):
+                continue
+        except OSError:
+            continue
+        if slug_entry.name in _CLAUDE_SKIP_DIRS:
+            continue
+        slug_path = Path(slug_entry.path)
+        slug_ident = _dir_identity(slug_path)
+        if slug_ident is not None:
+            if slug_ident in visited:
+                continue
+            visited.add(slug_ident)
+        try:
+            with os.scandir(slug_path) as s_it:
+                children = sorted(s_it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.name.endswith(".jsonl"):
+                try:
+                    if child.is_file():
+                        top_files.append(Path(child.path))
+                except OSError:
+                    continue
+                continue
+            try:
+                is_dir = child.is_dir(follow_symlinks=True)
+            except OSError:
+                continue
+            if not is_dir or child.name in _CLAUDE_SKIP_DIRS:
+                continue
+            child_path = Path(child.path)
+            if child.name == "subagents":
+                try:
+                    with os.scandir(child_path) as sub_it:
+                        sub_entries = sorted(sub_it, key=lambda e: e.name)
+                except OSError:
+                    continue
+                for sub_e in sub_entries:
+                    if (
+                        sub_e.name.startswith("agent-")
+                        and sub_e.name.endswith(".jsonl")
+                    ):
+                        try:
+                            if sub_e.is_file():
+                                sub_files.append(Path(sub_e.path))
+                        except OSError:
+                            continue
+            else:
+                sub_files.extend(_iter_subagent_dirs(child_path, visited))
+
+    return top_files + sub_files
+
+
 def list_sessions(
     base_dir: Optional[str] = None, desktop_dir: Optional[str] = None
 ) -> List[Session]:
@@ -954,25 +1100,14 @@ def list_sessions(
     sessions: List[Session] = []
     if root.is_dir():
         seen: set[str] = set()
-        # Two discovery passes:
-        #  1. ``<slug>/<uuid>.jsonl`` — top-level sessions (and
-        #     inline-sidechain files, which live alongside their parent and
-        #     are classified by ``_scan_file`` via the ``isSidechain``
-        #     marker).
-        #  2. ``**/subagents/agent-*.jsonl`` — directory-form subagent
-        #     sessions, which the shallow ``*/*.jsonl`` glob never reaches.
-        globs = ("*/*.jsonl", "**/subagents/agent-*.jsonl")
-        for pattern in globs:
-            for jsonl_path in root.glob(pattern):
-                if not jsonl_path.is_file():
-                    continue
-                key = str(jsonl_path)
-                if key in seen:
-                    continue
-                seen.add(key)
-                session = _scan_file(jsonl_path, root)
-                if session is not None:
-                    sessions.append(session)
+        for jsonl_path in _iter_claude_session_files(root):
+            key = str(jsonl_path)
+            if key in seen:
+                continue
+            seen.add(key)
+            session = _scan_file(jsonl_path, root)
+            if session is not None:
+                sessions.append(session)
 
     # Rewire >1-level spawn chains to their real parent BEFORE the Desktop
     # overlay/sort (needs the full CLI session set to resolve emitters).
@@ -1001,10 +1136,38 @@ def _find_session_file(uuid: str, base_dir: Optional[str]) -> Path:
         raise ValueError(f"Invalid Claude session uuid: {uuid!r}")
 
     root = _resolve_base_dir(base_dir)
-    for pattern in (f"*/{uuid}.jsonl", f"**/subagents/{uuid}.jsonl"):
-        for jsonl_path in root.glob(pattern):
-            if jsonl_path.is_file():
-                return jsonl_path
+    if root.is_dir():
+        target = f"{uuid}.jsonl"
+        visited: set[Tuple[int, int]] = set()
+        root_ident = _dir_identity(root)
+        if root_ident is not None:
+            visited.add(root_ident)
+        try:
+            with os.scandir(root) as it:
+                slug_entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            slug_entries = []
+        slug_dirs: List[Path] = []
+        for slug_entry in slug_entries:
+            try:
+                if not slug_entry.is_dir(follow_symlinks=True):
+                    continue
+            except OSError:
+                continue
+            if slug_entry.name in _CLAUDE_SKIP_DIRS:
+                continue
+            slug_path = Path(slug_entry.path)
+            cand = slug_path / target
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                pass
+            slug_dirs.append(slug_path)
+        for slug_path in slug_dirs:
+            hits = _iter_subagent_dirs(slug_path, visited, filename=target)
+            if hits:
+                return hits[0]
 
     raise FileNotFoundError(
         f"Claude session {uuid!r} not found under {root}"
@@ -1644,34 +1807,15 @@ def _usage_block(message: dict) -> Optional[dict]:
     return block
 
 
-def read_token_usage(
-    uuid: str, base_dir: Optional[str] = None
-) -> Optional[dict]:
-    """Return the session's recorded token usage, or ``None`` without signal.
+def _iter_claude_usage_records(
+    path: Path,
+) -> Optional[List[Tuple[Optional[str], dict]]]:
+    """Read deduplicated ``(model, usage_block)`` pairs from a Claude JSONL.
 
-    Claude CLI transcripts record a per-API-call ``message.usage`` block on
-    every assistant JSONL record.  A streamed response writes ONE record per
-    content block, all sharing the same ``message.id`` / ``requestId`` and
-    the same usage numbers — so calls are **deduplicated** by
-    ``(message.id, requestId)`` before summing (an id-less record is counted
-    as its own call).
-
-    Normalized fields (format-native semantics): ``input`` =
-    ``input_tokens`` (uncached), ``output`` = ``output_tokens``,
-    ``cache_read`` / ``cache_write`` = the prompt-cache read/creation
-    counts; ``reasoning`` has no Claude breakdown → ``None``.  ``total`` is
-    the sum of the four counters.  Returns ``None`` when no record carries a
-    usage block (e.g. a Desktop reference-only session raises
-    ``FileNotFoundError`` upstream) or the sum is zero — absence is honest.
-
-    Raises:
-        FileNotFoundError: the session does not exist (CLI root).
-        ValueError: ``uuid`` is malformed.
+    Returns ``None`` on ``OSError``.
     """
-    path = _find_session_file(uuid, base_dir)
-    totals = {field: 0 for field, _ in _USAGE_FIELD_MAP}
     seen_calls: set[Tuple[str, object]] = set()
-    found = False
+    items: List[Tuple[Optional[str], dict]] = []
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -1699,13 +1843,46 @@ def read_token_usage(
                     if key in seen_calls:
                         continue
                     seen_calls.add(key)
-                for field in totals:
-                    totals[field] += block[field]
-                found = True
+                items.append((_record_model(message), block))
     except OSError:
         return None
+    return items
+
+
+def read_token_usage(
+    uuid: str, base_dir: Optional[str] = None
+) -> Optional[dict]:
+    """Return the session's recorded token usage, or ``None`` without signal.
+
+    Claude CLI transcripts record a per-API-call ``message.usage`` block on
+    every assistant JSONL record.  A streamed response writes ONE record per
+    content block, all sharing the same ``message.id`` / ``requestId`` and
+    the same usage numbers — so calls are **deduplicated** by
+    ``(message.id, requestId)`` before summing (an id-less record is counted
+    as its own call).
+
+    Normalized fields (format-native semantics): ``input`` =
+    ``input_tokens`` (uncached), ``output`` = ``output_tokens``,
+    ``cache_read`` / ``cache_write`` = the prompt-cache read/creation
+    counts; ``reasoning`` has no Claude breakdown → ``None``.  ``total`` is
+    the sum of the four counters.  Returns ``None`` when no record carries a
+    usage block (e.g. a Desktop reference-only session raises
+    ``FileNotFoundError`` upstream) or the sum is zero — absence is honest.
+
+    Raises:
+        FileNotFoundError: the session does not exist (CLI root).
+        ValueError: ``uuid`` is malformed.
+    """
+    path = _find_session_file(uuid, base_dir)
+    items = _iter_claude_usage_records(path)
+    if not items:
+        return None
+    totals = {field: 0 for field, _ in _USAGE_FIELD_MAP}
+    for _, block in items:
+        for field in totals:
+            totals[field] += block[field]
     total = sum(totals.values())
-    if not found or total <= 0:
+    if total <= 0:
         return None
     return {
         "input": totals["input"],
@@ -1715,6 +1892,44 @@ def read_token_usage(
         "cache_write": totals["cache_write"],
         "total": total,
     }
+
+
+def read_token_usage_by_model(
+    uuid: str, base_dir: Optional[str] = None
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Return recorded Claude token usage grouped by ``message.model``, or ``None``.
+
+    Uses the same ``(message.id, requestId)`` deduplication as
+    :func:`read_token_usage`, preserving order of first appearance.
+    """
+    path = _find_session_file(uuid, base_dir)
+    items = _iter_claude_usage_records(path)
+    if not items:
+        return None
+    by_model: dict[str, dict[str, int]] = {}
+    for model, block in items:
+        if model is None:
+            continue
+        bucket = by_model.get(model)
+        if bucket is None:
+            bucket = {field: 0 for field, _ in _USAGE_FIELD_MAP}
+            by_model[model] = bucket
+        for field in bucket:
+            bucket[field] += block[field]
+    out: dict[str, dict[str, Any]] = {}
+    for model, totals in by_model.items():
+        total = sum(totals.values())
+        if total <= 0:
+            continue
+        out[model] = {
+            "input": totals["input"],
+            "output": totals["output"],
+            "reasoning": None,
+            "cache_read": totals["cache_read"],
+            "cache_write": totals["cache_write"],
+            "total": total,
+        }
+    return out or None
 
 
 def get_session_size(uuid: str, base_dir: Optional[str] = None) -> int:

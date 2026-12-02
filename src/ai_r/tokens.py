@@ -91,6 +91,7 @@ __all__ = [
     "estimate_tokens",
     "rollup_component_tokens",
     "session_tokens",
+    "tokens_by_model",
 ]
 
 # The scalar (non-``tool_call``) components emitted by ``component_tokens``.
@@ -477,3 +478,117 @@ def session_tokens(
             "estimator": cats["estimator"],
         }
     return {**block, "source": None}
+
+
+def _normalize_model_block(raw: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Normalize a single per-model usage block to :data:`TOKEN_FIELDS`."""
+    total = raw.get("total")
+    if not isinstance(total, int) or isinstance(total, bool) or total <= 0:
+        return None
+    out: dict[str, Any] = {}
+    for field in ("input", "output", "reasoning", "cache_read", "cache_write"):
+        val = raw.get(field)
+        out[field] = (
+            val if isinstance(val, int) and not isinstance(val, bool) else None
+        )
+    out["total"] = total
+    return out
+
+
+def tokens_by_model(
+    session: Session,
+    *,
+    messages: Optional[Sequence[Any]] = None,
+) -> Optional[dict[str, dict[str, Any]]]:
+    """Return exact recorded token usage grouped by model, or ``None``.
+
+    Returns an ordered dict (order of first appearance)::
+
+        {model_name: {"input": int|None, "output": int|None,
+                      "reasoning": int|None, "cache_read": int|None,
+                      "cache_write": int|None, "total": int}, ...}
+
+    or ``None`` when the session carries no per-model exact token usage
+    (e.g. Codex cumulative-only sessions or legacy transcripts without
+    usage counters).  Never fabricates estimates or guesses.
+    """
+    parser = PARSERS.get(session.agent)
+    if parser is None:  # pragma: no cover — every AgentName has a parser
+        return None
+
+    reader = getattr(parser, "read_token_usage_by_model", None)
+    reader_failed = False
+    if callable(reader):
+        try:
+            exact = reader(session.uuid)
+        except (FileNotFoundError, ValueError, OSError):
+            exact = None
+            reader_failed = True
+        if isinstance(exact, dict) and exact:
+            normalized: dict[str, dict[str, Any]] = {}
+            for model_name, raw_block in exact.items():
+                if not isinstance(model_name, str) or not model_name.strip():
+                    continue
+                if not isinstance(raw_block, dict):
+                    continue
+                norm = _normalize_model_block(raw_block)
+                if norm is not None:
+                    normalized[model_name.strip()] = norm
+            if normalized:
+                return normalized
+        if not reader_failed and messages is None:
+            return None
+
+    if messages is None:
+        try:
+            messages = parser.read_messages(session.uuid)
+        except (FileNotFoundError, ValueError, OSError):
+            return None
+
+    accum: dict[str, dict[str, Optional[int]]] = {}
+    seen_calls: set[str] = set()
+    _nullable_fields = ("input", "output", "reasoning", "cache_read", "cache_write")
+
+    for msg in messages or ():
+        raw_model = getattr(msg, "model", None)
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            continue
+        tok = getattr(msg, "tokens", None)
+        if not isinstance(tok, dict):
+            continue
+        total_val = tok.get("total")
+        if not isinstance(total_val, int) or isinstance(total_val, bool):
+            continue
+        call_key = tok.get("_call")
+        if isinstance(call_key, str) and call_key and call_key != "|":
+            if call_key in seen_calls:
+                continue
+            seen_calls.add(call_key)
+
+        model = raw_model.strip()
+        bucket = accum.get(model)
+        if bucket is None:
+            bucket = {f: None for f in _nullable_fields}
+            bucket["total"] = 0
+            accum[model] = bucket
+        for field in _nullable_fields:
+            val = tok.get(field)
+            if isinstance(val, int) and not isinstance(val, bool):
+                prev = bucket[field]
+                bucket[field] = val if prev is None else prev + val
+        bucket["total"] = (bucket["total"] or 0) + total_val
+
+    out: dict[str, dict[str, Any]] = {}
+    for model, bucket in accum.items():
+        total = bucket["total"]
+        if not isinstance(total, int) or total <= 0:
+            continue
+        out[model] = {
+            "input": bucket["input"],
+            "output": bucket["output"],
+            "reasoning": bucket["reasoning"],
+            "cache_read": bucket["cache_read"],
+            "cache_write": bucket["cache_write"],
+            "total": total,
+        }
+    return out or None

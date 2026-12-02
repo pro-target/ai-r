@@ -49,6 +49,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         ),
     )
     ab_p.add_argument(
+        "--include-subagents",
+        action="store_true",
+        help="Include per-child subagent summaries (tools, edits, tokens).",
+    )
+    ab_p.add_argument(
         "--json",
         action="store_true",
         help="Emit the digest dict as JSON instead of markdown sections.",
@@ -137,6 +142,30 @@ def _md(brief: dict[str, Any]) -> str:
         if scalars:
             lines.append(f"- components: {scalars}")
 
+    sub = brief.get("subagents")
+    if isinstance(sub, dict):
+        lines += ["", f"## Subagents ({sub.get('count')})"]
+        for child in sub.get("children") or []:
+            if not isinstance(child, dict):
+                continue
+            head = f"- {child.get('uuid')} ({child.get('agent')})"
+            if child.get("subagent_type"):
+                head += f" [{child['subagent_type']}]"
+            if child.get("title"):
+                head += f": {child['title']}"
+            lines.append(head)
+            tok_c = child.get("tokens") or {}
+            models_c = ", ".join(child.get("models") or []) or "(none)"
+            lines.append(
+                f"  - messages: {child.get('message_count')} · models: {models_c} · "
+                f"tools: {child.get('tools_total')} ({child.get('errors_count')} errors) · "
+                f"tokens: {tok_c.get('total')} ({tok_c.get('source')})"
+            )
+            if child.get("files_edited"):
+                lines.append(f"  - files: {', '.join(child['files_edited'])}")
+            elif child.get("files_edited_dropped"):
+                lines.append("  - (file list dropped for budget)")
+
     budget = brief.get("budget") or {}
     lines += [
         "",
@@ -165,6 +194,7 @@ def _run_audit_brief(args: argparse.Namespace) -> int:
             agent=args.agent,
             budget_chars=args.budget_chars,
             redact=args.redact,
+            include_subagents=bool(getattr(args, "include_subagents", False)),
         )
     except FileNotFoundError as exc:
         return _exit_with_error(str(exc), code=3)
