@@ -621,6 +621,22 @@ def test_proof_edge_cases_errors_and_tampered_len(
     assert proof_mint("no-such-sid:0")["error"] == "not_found"
 
     # --last-user with empty ref falls back to detect_session_id
+    for var in (
+        "AI_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "OPENCODE_SESSION_ID",
+        "AGENT_NAME",
+        "AI_AGENT",
+        "CODING_AGENT",
+        "CODEX_HOME",
+        "CLAUDECODE",
+        "OPENCODE",
+        "ZCODE_APP_VERSION",
+        "AI_SESSION_OUTPUT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AI_R_SESSION_IDENTITY_DIR", str(tmp_path / "empty-ident"))
     claude_sid = "11111111-2222-3333-4444-555555555555"
     _write_claude_session(tmp_sessions_dir, claude_sid, [("user", "Detected turn")])
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", claude_sid)

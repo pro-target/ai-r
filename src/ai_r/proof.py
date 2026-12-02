@@ -20,7 +20,7 @@ from ai_r.events._body import _resolve_session_stream, _route_order
 from ai_r.find_file_edits import to_utc_aware
 from ai_r.parsers import PARSERS, coerce_agent, iso
 from ai_r.redact import redact_text
-from ai_r.session import detect_session_id
+from ai_r.session import detect_session_candidates, detect_session_id
 from ai_r.tokens import estimate_tokens
 from ai_r.user_refs import extract_user_refs_from_text
 
@@ -342,7 +342,15 @@ def proof_mint(
                 raise ValueError(f"invalid session id {ref!r}")
             session_id = ref
         else:
-            detected = detect_session_id()
+            detected: Optional[str] = None
+            if agent is not None:
+                target_agent = coerce_agent(agent)
+                for cand in detect_session_candidates():
+                    if cand.agent == target_agent:
+                        detected = cand.session_id
+                        break
+            if not detected:
+                detected = detect_session_id()
             if not detected:
                 raise ValueError(
                     "could not detect current session_id for last_user=True"
