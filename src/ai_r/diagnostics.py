@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime
-from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ai_r.parsers import PARSERS, AgentName, iso, target_agents
 from ai_r.find_file_edits import parse_iso_bound, to_utc_aware
@@ -94,7 +94,7 @@ def _append_redaction_hints(
 
 def _scan_agent(
     agent_name: AgentName,
-    sessions: Optional[Sequence[Any]] = None,
+    sessions: Optional[Union[Sequence[Any], int]] = None,
 ) -> Tuple[dict[str, Any], Optional[datetime], Optional[datetime]]:
     """Return ``(entry, date_min, date_max)`` for one agent.
 
@@ -132,18 +132,26 @@ def _scan_agent(
             entry["hint"] = f"listing sessions failed: {exc}"
             return entry, None, None
 
-    entry["sessions"] = len(sessions)
-    dates = [
-        dt
-        for dt in (to_utc_aware(getattr(s, "date", None)) for s in sessions)
-        if dt is not None
-    ]
-    date_min = min(dates) if dates else None
-    date_max = max(dates) if dates else None
-    if date_min is not None:
-        entry["date_min"] = iso(date_min)
-    if date_max is not None:
-        entry["date_max"] = iso(date_max)
+    if isinstance(sessions, int) and not isinstance(sessions, bool):
+        entry["sessions"] = sessions
+        date_min = None
+        date_max = None
+    elif not isinstance(sessions, int):
+        entry["sessions"] = len(sessions)
+        dates = [
+            dt
+            for dt in (to_utc_aware(getattr(s, "date", None)) for s in sessions)
+            if dt is not None
+        ]
+        date_min = min(dates) if dates else None
+        date_max = max(dates) if dates else None
+        if date_min is not None:
+            entry["date_min"] = iso(date_min)
+        if date_max is not None:
+            entry["date_max"] = iso(date_max)
+    else:
+        date_min = None
+        date_max = None
 
     if not sessions:
         if not source_found:
@@ -183,7 +191,7 @@ def empty_result_diagnostics(
     since: Optional[str] = None,
     until: Optional[str] = None,
     filters: Optional[dict[str, Any]] = None,
-    scanned_sessions: Optional[Mapping[Any, Sequence[Any]]] = None,
+    scanned_sessions: Optional[Mapping[Any, Union[Sequence[Any], int]]] = None,
     redact_active: bool = False,
 ) -> dict[str, Any]:
     """Explain an empty scan result: what was scanned and why nothing matched.
@@ -221,8 +229,9 @@ def empty_result_diagnostics(
         targets = list(PARSERS)
 
     # Normalize provided per-agent lists to lowercase-label keys; presence
-    # in this dict (even with an empty list) means "do not rescan".
-    provided: dict[str, Sequence[Any]] = {}
+    # in this dict (even with an empty list or prefiltered count 0) means
+    # "do not rescan".
+    provided: dict[str, Union[Sequence[Any], int]] = {}
     for key, sessions in (scanned_sessions or {}).items():
         label = getattr(key, "value", key)
         provided[str(label).lower()] = sessions
@@ -259,7 +268,7 @@ def empty_result_diagnostics(
             known_uuids = {
                 getattr(s, "uuid", None)
                 for sessions in provided.values()
-                for s in (sessions or ())
+                for s in (sessions if isinstance(sessions, Sequence) else ())
             }
         else:
             known_uuids = {
