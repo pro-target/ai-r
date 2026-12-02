@@ -3243,3 +3243,16 @@ def test_query_no_previews_truncated_key_when_nothing_cut(
     assert "text_truncated" not in ev
     assert "text_note" not in ev
     assert "previews_truncated" not in res
+
+
+def test_mcp_proof_tools_registered_and_strict_args() -> None:
+    names = _run(_tool_names())
+    assert "proof_mint" in names
+    assert "proof_verify" in names
+
+    bad = json.loads(_run(_call("proof_verify", {"token": "proof:x:0123456789abcdef", "bogus": 1}))[0])
+    assert bad["error"] == "invalid_argument"
+    assert "bogus" in bad["message"]
+
+    bad_mint = json.loads(_run(_call("proof_mint", {"ref": "invalid-ref"}))[0])
+    assert bad_mint["error"] == "invalid_argument"

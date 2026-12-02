@@ -24,6 +24,7 @@ from ai_r.cli.commands import (
     get_body_cmd,
     list_cmd,
     locate_cmd,
+    proof_cmd,
     read_cmd,
     search_cmd,
     stats_cmd,
@@ -69,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     locate_cmd.register(sub)
     detect_agent.register(sub)
     detect_session.register(sub)
+    proof_cmd.register(sub)
     export.register(sub)
 
     return parser
