@@ -402,7 +402,10 @@ def test_detect_current_matches_cascade(
 
 
 def _fake_candidate(
-    session_id: str, is_self: bool
+    session_id: str,
+    is_self: bool,
+    agent: Any = None,
+    source: str = "ts_file:opencode",
 ) -> Any:
     """A deterministic ``SessionCandidate`` for cascade-seam tests."""
     from ai_r.parsers.models import AgentName
@@ -410,8 +413,8 @@ def _fake_candidate(
 
     return SessionCandidate(
         session_id=session_id,
-        agent=AgentName.OPENCODE,
-        source="ts_file:opencode",
+        agent=agent if agent is not None else AgentName.OPENCODE,
+        source=source,
         verified=True,
         is_self=is_self,
         fingerprint=None,
@@ -487,6 +490,56 @@ def test_detect_current_agent_hint_when_no_session_agent(
 def test_detect_current_unknown_agent_hint_raises(_clean_detect_env: None) -> None:
     with pytest.raises(ValueError):
         detect_current(agent="not-an-agent")
+
+
+def test_detect_current_agent_hint_ignores_foreign_candidates(
+    _clean_detect_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L-28 Case B: MCP daemon with clean env called with agent='opencode' ignores foreign zcode candidates."""
+    from ai_r import session as session_module
+    from ai_r.parsers.models import AgentName
+
+    monkeypatch.setattr(
+        session_module,
+        "detect_session_candidates",
+        lambda: [
+            _fake_candidate(
+                "sess_a59b49fa-7b29-49eb-bcc3-9bfe9cb10980",
+                agent=AgentName.ZCODE,
+                source="ts_file:zcode",
+                is_self=False,
+            )
+        ],
+    )
+    r = detect_current(agent="opencode")
+    assert r["session_id"] is None
+    assert r["agent"] == "opencode"
+    assert r["verified"] is False
+
+
+def test_detect_current_without_env_or_hint_keeps_cross_agent_scan(
+    _clean_detect_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L-28 Case C: with no env_agent and no agent hint, cascade still surfaces cross-agent candidates."""
+    from ai_r import session as session_module
+    from ai_r.parsers.models import AgentName
+
+    monkeypatch.setattr(
+        session_module,
+        "detect_session_candidates",
+        lambda: [
+            _fake_candidate(
+                "sess_a59b49fa-7b29-49eb-bcc3-9bfe9cb10980",
+                agent=AgentName.ZCODE,
+                source="ts_file:zcode",
+                is_self=False,
+            )
+        ],
+    )
+    r = detect_current()
+    assert r["session_id"] == "sess_a59b49fa-7b29-49eb-bcc3-9bfe9cb10980"
+    assert r["agent"] == "zcode"
+
 
 
 # ---------------------------------------------------------------------------
