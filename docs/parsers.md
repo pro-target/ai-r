@@ -43,7 +43,11 @@ Antigravity v1.5+ stores sessions under four roots beneath `~/.gemini/` —
    `Message`s so `MODEL/PLANNER_RESPONSE.tool_calls` bind positionally to the
    following `MODEL/GENERIC` tool-result steps (`status in ("ERROR",
    "INVALID")` or non-empty `error` → `is_error=True`, stopping `MODEL/GENERIC`
-   from being mis-emitted as assistant prose), and extracts per-call exact
+   from being mis-emitted as assistant prose), preserves `SYSTEM`/`ERROR_MESSAGE`
+   and error `SYSTEM_MESSAGE` records (such as `RESOURCE_EXHAUSTED (code 429)`
+   quota failures) with explicit error text while skipping benign system
+   notices, exposes v1.5+ `exit_plan_mode`/`enter_plan_mode` and
+   `webview_browser` calls, and extracts per-call exact
    tokens (`input_tokens`, `output_tokens`, `cache_read_tokens`), `model`,
    `thinking`, `created_at`, and `USER_INPUT.media` attachments.
 2. **Metadata companion (`conversations/<uuid>.db`)** — opened read-only via

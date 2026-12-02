@@ -1008,3 +1008,276 @@ def test_rich_fields_media_tokens_bool_guard_and_truncated_tail(
         "cache_write": 0,
         "total": 650,
     }
+
+
+# ---------------------------------------------------------------------------
+# v1.5+ plan-mode tools, webview_browser, and 429 / error records (L-22)
+# ---------------------------------------------------------------------------
+
+
+def test_v15_exit_and_enter_plan_mode_and_webview_browser(
+    tmp_sessions_dir: Path,
+) -> None:
+    uid = "ag-v15-plan-web-1"
+    transcript = (
+        tmp_sessions_dir
+        / ".gemini"
+        / "antigravity"
+        / "brain"
+        / uid
+        / ".system_generated"
+        / "logs"
+        / "transcript_full.jsonl"
+    )
+    _write_jsonl_lines(
+        transcript,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:00Z",
+                "content": "Plan and inspect the page",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:02Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "enter_plan_mode",
+                        "args": {"reason": "# Plan Exploration\nInvestigate auth"},
+                    }
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:03Z",
+                "content": "Created At: 2026-11-26T10:00:02Z\nPlan mode is on.",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:05Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "webview_browser",
+                        "args": {
+                            "intention": "Inspect login page",
+                            "url": "https://example.com/login",
+                        },
+                    }
+                ],
+            },
+            {
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:06Z",
+                "content": "Page loaded",
+            },
+            {
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:08Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "exit_plan_mode",
+                        "args": {"plan": "# Auth Fix\n\n1. Step one\n2. Step two"},
+                    }
+                ],
+            },
+            {
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:09Z",
+                "content": "Created At: 2026-11-26T10:00:08Z\nPlan mode is off.",
+            },
+        ],
+    )
+
+    msgs = antigravity.read_messages(uid)
+    assert [m.role for m in msgs] == ["user", "assistant", "assistant", "assistant"]
+    assert msgs[1].tool_use[0]["name"] == "enter_plan_mode"
+    assert msgs[1].tool_result[0]["is_error"] is False
+    assert "Plan mode is on." in msgs[1].tool_result[0]["content"]
+    assert msgs[2].tool_use[0]["name"] == "webview_browser"
+    assert msgs[3].tool_use[0]["name"] == "exit_plan_mode"
+    assert "Plan mode is off." in msgs[3].tool_result[0]["content"]
+
+
+def test_error_message_429_and_system_error_preserved(
+    tmp_sessions_dir: Path,
+) -> None:
+    """ERROR_MESSAGE / error SYSTEM_MESSAGE records survive read_messages & read_session."""
+    from ai_r.mcp_server import read_session as mcp_read_session
+
+    uid = "ag-error-429-1"
+    transcript = (
+        tmp_sessions_dir
+        / ".gemini"
+        / "antigravity"
+        / "brain"
+        / uid
+        / ".system_generated"
+        / "logs"
+        / "transcript_full.jsonl"
+    )
+    _write_jsonl_lines(
+        transcript,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-28T10:00:00Z",
+                "content": "Run the audit",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-28T10:00:02Z",
+                "tool_calls": [{"name": "view_file", "args": {"AbsolutePath": "/a.py"}}],
+            },
+            # Interleaved ERROR_MESSAGE before tool_result must NOT break correlation.
+            {
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "ERROR_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-11-28T10:00:03Z",
+                "error": (
+                    "API error (attempt 1): RESOURCE_EXHAUSTED (code 429): "
+                    "Resource exhausted. Please try again later."
+                ),
+                "content": "",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-28T10:00:04Z",
+                "content": "file contents",
+            },
+            {
+                "step_index": 4,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "ERROR",
+                "created_at": "2026-11-28T10:00:05Z",
+                "content": "Encountered an error while streaming response",
+            },
+            # Benign SYSTEM_MESSAGEs (including mailbox quoting 429) must remain ignored.
+            {
+                "step_index": 5,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-11-28T10:00:06Z",
+                "content": "system note",
+            },
+            {
+                "step_index": 6,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-11-28T10:00:07Z",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-28T10:00:07Z "
+                    "content=Saw 429 earlier"
+                ),
+            },
+        ],
+    )
+
+    msgs = antigravity.read_messages(uid)
+    texts = [m.text for m in msgs]
+    assert any("RESOURCE_EXHAUSTED (code 429)" in t for t in texts)
+    assert any("Encountered an error while streaming response" in t for t in texts)
+    assert not any("system note" in t for t in texts)
+    assert not any("Saw 429 earlier" in t for t in texts)
+
+    # Tool correlation for step 1 -> step 3 must still be intact.
+    planner_msg = next(m for m in msgs if m.tool_use)
+    assert len(planner_msg.tool_result) == 1
+    assert planner_msg.tool_result[0]["tool_use_id"] == planner_msg.tool_use[0]["tool_use_id"]
+    assert planner_msg.tool_result[0]["content"] == "file contents"
+
+    # MCP read_session must surface the 429 error text rather than dropping it.
+    res = mcp_read_session(uid, agent="antigravity")
+    mcp_contents = [m["content"] for m in res["messages"]]
+    assert any("RESOURCE_EXHAUSTED (code 429)" in c for c in mcp_contents)
+
+
+def test_error_message_with_model_source_and_empty_content_preserved(
+    tmp_sessions_dir: Path,
+) -> None:
+    """``ERROR_MESSAGE`` / empty-content error with ``source='MODEL'`` is not lost."""
+    uid = "ag-error-model-src-1"
+    transcript = (
+        tmp_sessions_dir
+        / ".gemini"
+        / "antigravity"
+        / "brain"
+        / uid
+        / ".system_generated"
+        / "logs"
+        / "transcript_full.jsonl"
+    )
+    _write_jsonl_lines(
+        transcript,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-28T11:00:00Z",
+                "content": "Continue task",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "ERROR_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-11-28T11:00:02Z",
+                "error": "API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Quota exceeded",
+                "content": "",
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "ERROR",
+                "created_at": "2026-11-28T11:00:03Z",
+                "error": "RESOURCE_EXHAUSTED (code 429): retry later",
+                "content": "",
+            },
+        ],
+    )
+
+    msgs = antigravity.read_messages(uid)
+    texts = [m.text for m in msgs]
+    assert any("Quota exceeded" in t for t in texts)
+    assert any("retry later" in t for t in texts)

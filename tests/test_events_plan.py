@@ -897,3 +897,235 @@ def test_real_claude_fc1fdcf9_single_slug(real_claude_home: Path) -> None:
     assert kinds["final"] == 1
     assert kinds["completed_major"] == 0
     assert len({p["task_id"] for p in plans}) == 1
+
+
+# ---------------------------------------------------------------------------
+# Antigravity v1.5+ exit_plan_mode / enter_plan_mode + webview_browser
+# ---------------------------------------------------------------------------
+
+
+def _write_ag_v15_transcript(home: Path, uid: str, records: list[dict]) -> Path:
+    transcript = (
+        home
+        / ".gemini"
+        / "antigravity"
+        / "brain"
+        / uid
+        / ".system_generated"
+        / "logs"
+        / "transcript_full.jsonl"
+    )
+    _write_jsonl_local(transcript, records)
+    return transcript
+
+
+def test_antigravity_v15_exit_and_enter_plan_mode_without_file(
+    tmp_sessions_dir: Path,
+) -> None:
+    """Antigravity v1.5+ sessions without implementation_plan.md emit plan_events."""
+    from ai_r.parsers import antigravity as ag_parser
+    from ai_r.tokens import component_tokens
+
+    uid = "ag-v15-plans-only-1"
+    _write_ag_v15_transcript(
+        tmp_sessions_dir,
+        uid,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:00Z",
+                "content": "Design and implement auth refactor",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:02Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "enter_plan_mode",
+                        "args": {"reason": "# Auth Refactor\nExplore current auth flow"},
+                    }
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:03Z",
+                "content": "Created At: 2026-11-26T10:00:02Z\nPlan mode is on.",
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:10Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "exit_plan_mode",
+                        "args": {"plan": "# Auth Refactor\n\n1. Update token\n2. Add test"},
+                    }
+                ],
+            },
+            {
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:11Z",
+                "content": "Created At: 2026-11-26T10:00:10Z\nPlan mode is off.",
+            },
+            {
+                "step_index": 5,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:20Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "exit_plan_mode",
+                        "args": {"plan": "# Second Task\n\nRejected plan body"},
+                    }
+                ],
+            },
+            {
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "ERROR",
+                "created_at": "2026-11-26T10:00:21Z",
+                "error": "Plan rejected by user",
+                "content": "Plan rejected by user",
+            },
+            {
+                "step_index": 7,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-26T10:00:30Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [
+                    {
+                        "name": "exit_plan_mode",
+                        "args": {"plan": "# Final Task\n\nFinal plan body without response"},
+                    }
+                ],
+            },
+        ],
+    )
+
+    events = list(iter_events("antigravity", session=uid))
+    plan_events = [e for e in events if e.type == "plan_event"]
+    assert len(plan_events) == 4
+    signals = [
+        next(r["agent_signal"] for r in e.refs if "agent_signal" in r)
+        for e in plan_events
+    ]
+    assert signals == [
+        "antigravity:enter_plan_mode",
+        "antigravity:exit_plan_mode",
+        "antigravity:exit_plan_mode",
+        "antigravity:exit_plan_mode",
+    ]
+
+    plans = plan(session=uid)
+    assert len(plans) == 4
+    assert plans[0]["status"] == "approved"
+    assert plans[1]["status"] == "approved"
+    assert plans[2]["status"] == "rejected"
+    assert plans[3]["status"] is None
+    assert plans[3]["kind"] == "final"
+    assert "Final plan body without response" in (plans[3]["body"] or "")
+    assert plans[3]["body_source"] == "plan_signal"
+
+    # get_body works for every plan revision (enter_plan_mode + exit_plan_mode).
+    b0 = get_body(plans[0]["id"])
+    assert "Explore current auth flow" in (b0["body"] or "")
+    assert b0["status"] == "approved"
+
+    b2 = get_body(plans[2]["id"])
+    assert "Rejected plan body" in (b2["body"] or "")
+    assert b2["status"] == "rejected"
+
+    # Plan-authoring calls are accounted under "plan", not "tool_call.other".
+    msgs = ag_parser.read_messages(uid)
+    ct = component_tokens(msgs, agent="antigravity")
+    assert ct is not None
+    assert ct["plan"] > 0
+    assert "other" not in (ct.get("tool_call") or {})
+
+
+def test_antigravity_webview_browser_tool_kind_web(
+    tmp_sessions_dir: Path,
+) -> None:
+    """Antigravity ``webview_browser`` classifies as ``tool_kind='web'``."""
+    from ai_r.events import resolve_tool
+    from ai_r.find_tool_calls import find_tool_calls
+    from ai_r.network import network
+
+    assert resolve_tool("webview_browser", None) == ("web", None)
+
+    uid = "ag-v15-webview-1"
+    _write_ag_v15_transcript(
+        tmp_sessions_dir,
+        uid,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-11-27T10:00:00Z",
+                "content": "Check the login page",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-11-27T10:00:05Z",
+                "tool_calls": [
+                    {
+                        "name": "webview_browser",
+                        "args": {
+                            "intention": "Navigate to login",
+                            "observation": "Checking http://localhost:83/login",
+                        },
+                    }
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-11-27T10:00:06Z",
+                "content": "Loaded",
+            },
+        ],
+    )
+
+    web_rows = query(agent="antigravity", session=uid, tool_kind="web")
+    assert len(web_rows) == 1
+    assert web_rows[0]["text"] == "webview_browser"
+    assert web_rows[0]["tool_kind"] == "web"
+
+    ftc = find_tool_calls(
+        agent="antigravity", session=uid, tool_name="webview_browser"
+    )
+    assert ftc["count"] == 1
+    assert ftc["records"][0]["tool"] == "webview_browser"
+    assert ftc["records"][0]["tool_kind"] == "web"
+
+    net = network(agent="antigravity", session=uid)
+    assert net["count"] == 1
+    assert net["requests"][0]["tool"] == "webview_browser"

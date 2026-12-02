@@ -58,7 +58,10 @@ from ai_r.events._common import (
 #             ``status``); rewritten each call, so the LAST call in a task
 #             group is the final plan.
 # * antigravity — ``implementation_plan.md`` in the session's brain dir (a
-#             file, not a message tool_use — emitted once per session).
+#             file, not a message tool_use — emitted once per session), PLUS
+#             v1.5+ message-level ``exit_plan_mode`` (``args.plan``) and
+#             ``enter_plan_mode`` (``args.reason``) tool calls with approval /
+#             rejection status derived from the correlated ``tool_result``.
 # * zcode   — the Claude-shaped pair: ``ExitPlanMode`` tool_use (input
 #             carries the full plan under ``plan``) and ``Write`` of a
 #             ``.zcode/plans/plan-*.md`` file (matched by the same
@@ -74,6 +77,50 @@ _CLAUDE_PLAN_WRITE_RE = re.compile(r"plans/[^/]*\.md$", re.IGNORECASE)
 _CLAUDE_PLAN_SLUG_RE = re.compile(r"(plans/[^/]*\.md)$", re.IGNORECASE)
 
 _WS_RE = re.compile(r"\s+")
+
+_AG_PLAN_REJECT_MARKERS: tuple[str, ...] = (
+    "plan rejected",
+    "rejected",
+    "cancelled",
+    "canceled",
+    "denied",
+    "not approved",
+    "doesn't want to proceed",
+    "stay in plan mode",
+)
+_AG_PLAN_APPROVE_MARKERS: tuple[str, ...] = (
+    "plan mode is off",
+    "plan mode is on",
+    "plan approved",
+    "user has approved",
+)
+
+
+def _antigravity_tool_plan_title(body: str, fallback: str) -> str:
+    """Derive a concise plan title from ``exit_plan_mode``/``enter_plan_mode`` text."""
+    heading = _title_from_markdown_body(body)
+    if heading:
+        return heading
+    if isinstance(body, str):
+        for raw_line in body.splitlines():
+            line = raw_line.strip(" \t#*:-—")
+            if line:
+                return line[:100]
+    return fallback
+
+
+def _antigravity_plan_result_status(tr: dict) -> Optional[str]:
+    """Classify correlated ``tool_result`` for Antigravity plan-mode tools."""
+    content = tr.get("content")
+    text = content if isinstance(content, str) else str(content or "")
+    low = text.lower()
+    if bool(tr.get("is_error")):
+        return "rejected"
+    if any(marker in low for marker in _AG_PLAN_REJECT_MARKERS):
+        return "rejected"
+    if any(marker in low for marker in _AG_PLAN_APPROVE_MARKERS):
+        return "approved"
+    return None
 
 
 def _normalize_task_key(title: Optional[str]) -> str:
@@ -230,6 +277,37 @@ def _plan_signal_from_tool(
             )
         return None
 
+    if agent == "antigravity":
+        if name == "exit_plan_mode":
+            body = ""
+            if isinstance(payload, dict):
+                raw = payload.get("plan")
+                if isinstance(raw, str):
+                    body = raw
+            title = _antigravity_tool_plan_title(body, "Plan")
+            return _PlanSignal(
+                title=title,
+                agent_signal="antigravity:exit_plan_mode",
+                body=body or None,
+                message_index=message_index,
+                tool_use_id=tool_use_id,
+            )
+        if name == "enter_plan_mode":
+            body = ""
+            if isinstance(payload, dict):
+                raw = payload.get("reason")
+                if isinstance(raw, str):
+                    body = raw
+            title = _antigravity_tool_plan_title(body, "Enter Plan Mode")
+            return _PlanSignal(
+                title=title,
+                agent_signal="antigravity:enter_plan_mode",
+                body=body or None,
+                message_index=message_index,
+                tool_use_id=tool_use_id,
+            )
+        return None
+
     return None
 
 
@@ -303,7 +381,16 @@ def _plan_signals_for_session(
     from dataclasses import replace
 
     signals: List[_PlanSignal] = []
-    if agent in ("claude", "codex", "zcode"):
+    if agent in ("claude", "codex", "zcode", "antigravity"):
+        result_by_id: dict[str, dict] = {}
+        if agent == "antigravity":
+            for msg in messages:
+                for tr in getattr(msg, "tool_result", ()) or ():
+                    if not isinstance(tr, dict):
+                        continue
+                    tid = tr.get("tool_use_id")
+                    if isinstance(tid, str) and tid:
+                        result_by_id[tid] = tr
         last_slug: Optional[str] = None  # nearest preceding plan-file slug
         for idx, msg in enumerate(messages):
             if getattr(msg, "role", None) != "assistant":
@@ -330,10 +417,21 @@ def _plan_signals_for_session(
                         # No slug seen yet — fall back to normalized title.
                         task_key = _normalize_task_key(sig.title)
                     sig = replace(sig, task_key=task_key)
+                elif agent == "antigravity":
+                    tr_status = (
+                        _antigravity_plan_result_status(result_by_id[sig.tool_use_id])
+                        if sig.tool_use_id and sig.tool_use_id in result_by_id
+                        else None
+                    )
+                    sig = replace(
+                        sig,
+                        status=tr_status,
+                        task_key=_normalize_task_key(sig.title),
+                    )
                 else:  # codex — no file, key by normalized title
                     sig = replace(sig, task_key=_normalize_task_key(sig.title))
                 signals.append(sig)
-    elif agent == "antigravity":
+    if agent == "antigravity":
         sig = _antigravity_plan_signal(session_path)
         if sig is not None:
             # File-based: the plan-file path IS the task key.
@@ -721,6 +819,11 @@ def _messages_to_events(
         refs: List[dict] = [{"title": sig.title}, {"agent_signal": sig.agent_signal}]
         if sig.path:
             refs.append({"path": sig.path})
+        if sig.status and sig.agent_signal in (
+            "antigravity:exit_plan_mode",
+            "antigravity:enter_plan_mode",
+        ):
+            refs.append({"status": sig.status})
         # ``task_key`` is the stable grouping key (plan-file slug when the
         # agent has one, normalized title otherwise) — carried in refs so
         # ``_assign_plan_kinds`` groups without re-deriving it.
