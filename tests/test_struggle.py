@@ -406,3 +406,58 @@ def test_cli_negative_top(struggle_db, capsys: pytest.CaptureFixture) -> None:
     code = _run_cli("--db", str(struggle_db), "--top", "-1")
     assert code == 2
     assert "top" in capsys.readouterr().err
+
+
+def test_br_sql_prefilter_skips_nontool_and_streams_cursor(
+    struggle_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L-21: _detect_br must filter non-tool parts in SQLite, omit state.output, and stream without fetchall()."""
+    import inspect
+    from ai_r import struggle as struggle_mod
+
+    src = inspect.getsource(struggle_mod._detect_br)
+    assert ".fetchall(" not in src
+
+    conn = sqlite3.connect(str(struggle_db))
+    # Insert non-tool rows (including malformed JSON and huge reasoning payload) and a massive tool output
+    conn.execute(
+        "INSERT INTO part (id, message_id, session_id, time_created, data, sequence) "
+        "VALUES ('p-nontool-bad', 'm-sess_br1', 'sess_br1', 1_795_354_050_000, '{not-json', 1)"
+    )
+    conn.execute(
+        "INSERT INTO part (id, message_id, session_id, time_created, data, sequence) "
+        "VALUES ('p-nontool-text', 'm-sess_br1', 'sess_br1', 1_795_354_060_000, ?, 2)",
+        (json.dumps({"type": "reasoning", "text": "x" * 10000}),),
+    )
+    # Two scalar/bool tool inputs to verify json_extract type parity
+    for seq, status in ((10, "error"), (11, "completed")):
+        conn.execute(
+            "INSERT INTO part (id, message_id, session_id, time_created, data, sequence) "
+            "VALUES (?, 'm-sess_br1', 'sess_br1', 1_795_354_200_000, ?, ?)",
+            (
+                f"p-scalar-{seq}",
+                json.dumps({
+                    "type": "tool",
+                    "tool": "Probe",
+                    "state": {"status": status, "input": True, "output": "y" * 50000},
+                }),
+                seq,
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+    # Fail if any JSON string longer than 5 KB (i.e. full row or state.output) is passed to json.loads
+    orig_loads = json.loads
+
+    def _guarded_loads(s, *args, **kwargs):
+        if isinstance(s, (str, bytes)) and len(s) > 5000:
+            raise AssertionError(f"large payload pulled into Python json.loads ({len(s)} bytes)")
+        return orig_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(struggle_mod.json, "loads", _guarded_loads)
+    records = struggle(db=str(struggle_db), kinds=("br",))
+    evidences = [r["evidence"] for r in records]
+    assert any("p-br-1" in e and "p-br-2" in e for e in evidences)
+    assert any("p-scalar-10" in e and "p-scalar-11" in e for e in evidences)
+

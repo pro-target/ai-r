@@ -262,10 +262,10 @@ def _detect_br(
 ) -> list[dict]:
     """Blind retries: consecutive same-tool calls with equal fingerprint.
 
-    Scans the tool parts of ``candidates`` in corpus order (message
-    creation time, then part sequence/id — the same ordering the zcode
-    parser uses) and flags pairs where both calls agree on tool and
-    canonical input and at least one of the two errored.
+    Streams only tool parts of ``candidates`` using SQLite JSON prefiltering
+    so non-tool blocks and multi-megabyte ``state.output`` blobs never enter
+    Python memory, then flags consecutive pairs agreeing on tool and
+    canonical input when at least one of the two errored.
     """
     if not candidates:
         return []
@@ -274,38 +274,45 @@ def _detect_br(
     for i in range(0, len(candidates), chunk_size):
         chunk = candidates[i : i + chunk_size]
         placeholders = ",".join("?" * len(chunk))
-        rows = conn.execute(
-            "SELECT p.id AS pid, p.session_id AS sid, "
-            "       p.time_created AS ts, p.data AS data "
+        cursor = conn.execute(
+            "SELECT p.id AS pid, p.session_id AS sid, p.time_created AS ts, "
+            "       json_extract(p.data, '$.tool') AS tool, "
+            "       json_extract(p.data, '$.state.status') AS status, "
+            "       CASE "
+            "           WHEN json_type(p.data, '$.state.input') IN ('object', 'array') "
+            "               THEN json_extract(p.data, '$.state.input') "
+            "           WHEN json_type(p.data, '$.state.input') = 'true' THEN 'true' "
+            "           WHEN json_type(p.data, '$.state.input') = 'false' THEN 'false' "
+            "           ELSE json_quote(json_extract(p.data, '$.state.input')) "
+            "       END AS input_json "
             "FROM part p JOIN message m ON m.id = p.message_id "
             f"WHERE p.session_id IN ({placeholders}) "
+            "  AND json_valid(p.data) "
+            "  AND json_type(p.data) = 'object' "
+            "  AND json_extract(p.data, '$.type') = 'tool' "
+            "  AND json_type(p.data, '$.state') = 'object' "
+            "  AND json_type(p.data, '$.tool') = 'text' "
             "ORDER BY p.session_id, m.time_created, m.id, p.time_created, "
             "COALESCE(p.sequence, 2147483647), p.id",
             chunk,
-        ).fetchall()
+        )
         prev: Optional[dict] = None
-        for row in rows:
-            try:
-                payload = json.loads(row["data"])
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(payload, dict) or payload.get("type") != "tool":
-                continue
-            state = payload.get("state")
-            if not isinstance(state, dict):
-                continue
-            tool = payload.get("tool")
+        for row in cursor:
+            tool = row["tool"]
             if not isinstance(tool, str):
                 continue
+            raw_input = row["input_json"]
+            try:
+                state_input = json.loads(raw_input) if isinstance(raw_input, str) else raw_input
+            except (TypeError, ValueError):
+                state_input = None
             cur = {
                 "sid": row["sid"],
                 "pid": row["pid"],
                 "ts": row["ts"],
                 "tool": tool,
-                "status": state.get("status"),
-                "fingerprint": _canonical_fingerprint(
-                    tool, state.get("input")
-                ),
+                "status": row["status"],
+                "fingerprint": _canonical_fingerprint(tool, state_input),
             }
             if (
                 prev is not None
