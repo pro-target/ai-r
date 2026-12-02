@@ -1713,3 +1713,111 @@ def test_cli_export_rounds_not_found(
     )
     assert rc == 3
     assert "not found" in err.lower()
+
+
+def test_cli_list_global_sort_across_agents_before_limit(
+    tmp_sessions_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``ai-r list --limit N`` without ``--agent`` sorts globally by date desc first."""
+    monkeypatch.setattr(
+        "ai_r.parsers.opencode._resolve_db_paths", lambda *a, **kw: []
+    )
+    _make_claude_session(
+        tmp_sessions_dir, "claude-old-1", "2026-06-01T10:00:00Z", title="old claude 1"
+    )
+    _make_claude_session(
+        tmp_sessions_dir, "claude-old-2", "2026-06-02T10:00:00Z", title="old claude 2"
+    )
+
+    for uid, ts, text in (
+        ("ag-new-1", "2026-08-10T10:00:00Z", "newer ag 1"),
+        ("ag-new-2", "2026-08-11T10:00:00Z", "newest ag 2"),
+    ):
+        tf = (
+            tmp_sessions_dir
+            / ".gemini"
+            / "antigravity"
+            / "brain"
+            / uid
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        tf.parent.mkdir(parents=True, exist_ok=True)
+        tf.write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "status": "DONE",
+                    "created_at": ts,
+                    "content": text,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    rc, out, err = _run_inproc(
+        ["list", "--limit", "2", "--json"],
+        env={
+            "AI_R_HOME": str(tmp_sessions_dir),
+            "OPENCODE_DB": str(tmp_sessions_dir / "missing-opencode.db"),
+        },
+    )
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert [row["uuid"] for row in payload] == ["ag-new-2", "ag-new-1"]
+
+
+def test_cli_list_global_sort_mixed_timezone_offsets(
+    tmp_sessions_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``ai-r list`` sorts by UTC instant across mixed timezone offsets (not raw string)."""
+    monkeypatch.setattr(
+        "ai_r.parsers.opencode._resolve_db_paths", lambda *a, **kw: []
+    )
+    # 10:00+07:00 == 03:00Z (older instant, even though "10:00" > "05:00" lexically).
+    _make_claude_session(
+        tmp_sessions_dir,
+        "claude-tz-older",
+        "2026-08-11T10:00:00+07:00",
+        title="claude +07:00 older instant",
+    )
+    # 05:00+00:00 == 05:00Z (newer instant by 2 hours).
+    tf = (
+        tmp_sessions_dir
+        / ".gemini"
+        / "antigravity"
+        / "brain"
+        / "ag-tz-newer"
+        / ".system_generated"
+        / "logs"
+        / "transcript_full.jsonl"
+    )
+    tf.parent.mkdir(parents=True, exist_ok=True)
+    tf.write_text(
+        json.dumps(
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-08-11T05:00:00+00:00",
+                "content": "ag UTC newer instant",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc, out, err = _run_inproc(
+        ["list", "--limit", "2", "--json"],
+        env={"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc == 0, err
+    payload = json.loads(out)
+    assert [row["uuid"] for row in payload] == ["ag-tz-newer", "claude-tz-older"]

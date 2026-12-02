@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 from typing import Any, List
 
 from ai_r.cli.shared import (
@@ -19,6 +20,25 @@ from ai_r.cli.shared import (
     _validate_date_args,
 )
 from ai_r.parsers import PARSERS as _PARSERS, target_agents as _target_agents
+from ai_r.parsers._common import _parse_iso_timestamp
+
+_EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _date_sort_key(summary: dict[str, Any]) -> datetime:
+    """Return a UTC-aware datetime sort key, falling back cleanly on bad/empty dates."""
+    raw = summary.get("date")
+    if isinstance(raw, datetime):
+        return (
+            raw.replace(tzinfo=timezone.utc)
+            if raw.tzinfo is None
+            else raw.astimezone(timezone.utc)
+        )
+    if isinstance(raw, str) and raw.strip():
+        parsed = _parse_iso_timestamp(raw.strip())
+        if parsed is not None:
+            return parsed.astimezone(timezone.utc)
+    return _EPOCH_MIN
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -52,6 +72,8 @@ def _run_list(args: argparse.Namespace) -> int:
         for session in parser.list_sessions():
             if _passes_date_filters(session, args):
                 summaries.append(_session_to_dict(session))
+
+    summaries.sort(key=_date_sort_key, reverse=True)
 
     limit = getattr(args, "limit", None)
     if limit:

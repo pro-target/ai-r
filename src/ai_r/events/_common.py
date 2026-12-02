@@ -110,6 +110,7 @@ _SKILL_NAMES = frozenset({"skill", "slashcommand"})
 _WEB_NAMES = frozenset({
     "webfetch", "web_fetch", "websearch", "web_search",
     "google_web_search", "search_web", "read_url_content",
+    "webview_browser",
 })
 
 # Input keys that carry the real name under each wrapper, by preference.

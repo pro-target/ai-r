@@ -164,6 +164,7 @@ def _assign_plan_kinds(events: Sequence[dict[str, Any]]) -> List[Plan]:
                 kind=kind,
                 version=version,
                 path=_plan_ref_value(ev.get("refs", ()), "path"),
+                status=_plan_ref_value(ev.get("refs", ()), "status"),
                 refs=refs,
                 sha256=ev.get("sha256", ""),
             ))
