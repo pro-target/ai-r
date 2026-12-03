@@ -10,8 +10,10 @@
 # Always preserves ~/dev/ai-r/ — re-clone to install again.
 #
 # Usage:
-#   bash uninstall.sh           # remove symlinks + config entries
-#   bash uninstall.sh --purge   # also remove the install dir (/opt or ~/.local/share)
+#   bash uninstall.sh             # remove symlinks + config entries
+#   bash uninstall.sh --purge     # also remove the install dir (/opt or ~/.local/share)
+#   bash uninstall.sh --dry-run   # print what would be removed without changing anything
+#   DRY_RUN=1 bash uninstall.sh   # same as --dry-run
 #   bash uninstall.sh --help
 
 set -euo pipefail
@@ -19,23 +21,39 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 PURGE=0
+DRY_RUN="${DRY_RUN:-0}"
 
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    cat <<EOF
+for arg in "$@"; do
+    case "$arg" in
+        --help|-h)
+            cat <<EOF
 ai-r uninstaller
 
 Usage:
-  bash uninstall.sh           Remove symlinks + 4 agent config entries + Pi skill
-  bash uninstall.sh --purge   Also remove /opt/ai-r or ~/.local/share/ai-r
-  bash uninstall.sh --help    Show this help
+  bash uninstall.sh             Remove symlinks + 4 agent config entries + Pi skill
+  bash uninstall.sh --purge     Also remove /opt/ai-r or ~/.local/share/ai-r
+  bash uninstall.sh --dry-run   Print what would be removed without changing anything
+  bash uninstall.sh --help      Show this help
+
+Environment:
+  DRY_RUN=1                     Same as --dry-run
 
 Note: ~/dev/ai-r (the source repo) is NEVER touched.
 EOF
-    exit 0
-fi
-if [[ "${1:-}" == "--purge" ]]; then
-    PURGE=1
-fi
+            exit 0
+            ;;
+        --purge)
+            PURGE=1
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            ;;
+        *)
+            printf 'Unknown option: %s\n' "$arg" >&2
+            exit 1
+            ;;
+    esac
+done
 
 if [[ -t 1 ]]; then
     GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0m'; NC='\033[0m'
@@ -46,9 +64,11 @@ log()  { printf "${GREEN}[+]${NC} %s\n" "$*"; }
 warn() { printf "${YELLOW}[!]${NC} %s\n" "$*"; }
 err()  { printf "${RED}[x]${NC} %s\n" "$*" >&2; }
 hdr()  { printf "\n${BOLD}==> %s${NC}\n" "$*"; }
+dry()  { printf "${YELLOW}[dry-run]${NC} would remove %s\n" "$*"; }
 BOLD='\033[1m'
 
 backup_file() {
+    [[ "$DRY_RUN" == "1" ]] && return 0
     local file="$1"
     [[ -f "$file" ]] || return 0
     local backup="${file}.bak.$(date +%Y%m%d%H%M%S)"
@@ -61,8 +81,12 @@ hdr "Removing symlinks in $BIN_DIR"
 for name in ai-r ai-r-mcp; do
     target="$BIN_DIR/$name"
     if [[ -L "$target" ]]; then
-        rm -f "$target"
-        log "removed symlink: $target"
+        if [[ "$DRY_RUN" == "1" ]]; then
+            dry "$target"
+        else
+            rm -f "$target"
+            log "removed symlink: $target"
+        fi
     elif [[ -f "$target" ]]; then
         warn "$target is a regular file (not a symlink) — leaving alone"
     else
@@ -78,11 +102,15 @@ hdr "Removing ai-r entries from 4 agent configs"
 for file in "$HOME/.claude.json" "$HOME/.claude/settings.json"; do
     if [[ -f "$file" ]] && command -v jq >/dev/null 2>&1; then
         if jq -e '.mcpServers."ai-r"' "$file" >/dev/null 2>&1; then
-            tmp="$(mktemp)"
-            jq 'del(.mcpServers."ai-r")' "$file" > "$tmp"
-            backup_file "$file"
-            mv "$tmp" "$file"
-            log "Claude:    removed mcpServers.ai-r ($file)"
+            if [[ "$DRY_RUN" == "1" ]]; then
+                dry "$file (mcpServers.ai-r)"
+            else
+                tmp="$(mktemp)"
+                jq 'del(.mcpServers."ai-r")' "$file" > "$tmp"
+                backup_file "$file"
+                mv "$tmp" "$file"
+                log "Claude:    removed mcpServers.ai-r ($file)"
+            fi
         fi
     fi
 done
@@ -93,8 +121,11 @@ command -v jq >/dev/null 2>&1 || warn "jq not found — skipping Claude cleanup"
 file="$HOME/.codex/config.toml"
 if [[ -f "$file" ]]; then
     if grep -Eq '^\[mcp_servers\.ai-r\]' "$file"; then
-        backup_file "$file"
-        python3 - "$file" <<'PY'
+        if [[ "$DRY_RUN" == "1" ]]; then
+            dry "$file ([mcp_servers.ai-r])"
+        else
+            backup_file "$file"
+            python3 - "$file" <<'PY'
 import re, sys
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as f:
@@ -118,7 +149,8 @@ out = [l for l in out if "Added by ai-r installer" not in l]
 with open(path, "w", encoding="utf-8") as f:
     f.write("".join(out))
 PY
-        log "Codex:     removed [mcp_servers.ai-r]"
+            log "Codex:     removed [mcp_servers.ai-r]"
+        fi
     else
         log "Codex:     ai-r not present"
     fi
@@ -129,8 +161,24 @@ fi
 # OpenCode (JSONC: remove mcp.ai-r)
 file="$HOME/.config/opencode/opencode.jsonc"
 if [[ -f "$file" ]] && command -v python3 >/dev/null 2>&1; then
-    backup_file "$file"
-    python3 - "$file" <<'PY'
+    if [[ "$DRY_RUN" == "1" ]]; then
+        if python3 - "$file" <<'PY'
+import json, re, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    text = f.read()
+clean = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+clean = re.sub(r"(^|\s)//[^\n]*", r"\1", clean)
+data = json.loads(clean) if clean.strip() else {}
+sys.exit(0 if "ai-r" in (data.get("mcp") or {}) else 1)
+PY
+        then
+            dry "$file (mcp.ai-r)"
+        else
+            log "OpenCode:  ai-r not present"
+        fi
+    else
+        backup_file "$file"
+        python3 - "$file" <<'PY'
 import json, re, sys
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as f:
@@ -158,7 +206,8 @@ if "ai-r" in mcp:
 else:
     print("absent", file=sys.stderr)
 PY
-    log "OpenCode:  removed mcp.ai-r (if present)"
+        log "OpenCode:  removed mcp.ai-r (if present)"
+    fi
 else
     [[ -f "$file" ]] || warn "OpenCode config not found: $file"
     command -v python3 >/dev/null 2>&1 || warn "python3 not found — skipping OpenCode patch"
@@ -168,11 +217,15 @@ fi
 file="$HOME/.gemini/antigravity/mcp_config.json"
 if [[ -f "$file" ]] && command -v jq >/dev/null 2>&1; then
     if jq -e '.mcpServers."ai-r"' "$file" >/dev/null 2>&1; then
-        tmp="$(mktemp)"
-        jq 'del(.mcpServers."ai-r")' "$file" > "$tmp"
-        backup_file "$file"
-        mv "$tmp" "$file"
-        log "Antigravity: removed mcpServers.ai-r"
+        if [[ "$DRY_RUN" == "1" ]]; then
+            dry "$file (mcpServers.ai-r)"
+        else
+            tmp="$(mktemp)"
+            jq 'del(.mcpServers."ai-r")' "$file" > "$tmp"
+            backup_file "$file"
+            mv "$tmp" "$file"
+            log "Antigravity: removed mcpServers.ai-r"
+        fi
     else
         log "Antigravity: ai-r not present"
     fi
@@ -186,10 +239,14 @@ skill="$HOME/.agents/skills/ai-r/SKILL.md"
 skill_src="$REPO_DIR/install/pi/skills/ai-r/SKILL.md"
 if [[ -f "$skill" && -f "$skill_src" ]]; then
     if cmp -s "$skill" "$skill_src"; then
-        backup_file "$skill"
-        rm -f "$skill"
-        rmdir "$HOME/.agents/skills/ai-r" 2>/dev/null || true
-        log "Pi:        removed ai-r skill"
+        if [[ "$DRY_RUN" == "1" ]]; then
+            dry "$skill"
+        else
+            backup_file "$skill"
+            rm -f "$skill"
+            rmdir "$HOME/.agents/skills/ai-r" 2>/dev/null || true
+            log "Pi:        removed ai-r skill"
+        fi
     else
         warn "Pi skill differs from bundled template — leaving $skill"
     fi
@@ -202,7 +259,9 @@ if [[ "$PURGE" == "1" ]]; then
     hdr "Purging install dirs (--purge)"
     for d in /opt/ai-r "$HOME/.local/share/ai-r"; do
         if [[ -d "$d" ]]; then
-            if [[ -L "$d" ]]; then
+            if [[ "$DRY_RUN" == "1" ]]; then
+                dry "$d"
+            elif [[ -L "$d" ]]; then
                 # dev-mode symlink
                 log "removing symlink: $d"
                 rm -f "$d"
