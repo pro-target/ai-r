@@ -1022,6 +1022,49 @@ def _descendant_uuids(sessions: Sequence[Any], root_uuid: str) -> "frozenset[str
     return frozenset(descendants)
 
 
+def _iter_wanted_session_events(
+    agent_name: Any,
+    parser: Any,
+    wanted_sessions: frozenset,
+    *,
+    noise: str,
+    project_dir: Optional[str],
+) -> Iterable[Event]:
+    """Fast path for explicit ``session`` filters without ``list_sessions``."""
+    agent_lc = agent_name.value.lower()
+    for uid in sorted(wanted_sessions):
+        try:
+            if not parser.session_exists(uid):
+                continue
+            sess = parser.read_session(uid)
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+        if not noise_allows(sess, noise):
+            continue
+        if project_dir is not None and not project_dir_matches(
+            getattr(sess, "project_dir", None), project_dir
+        ):
+            continue
+        sess_path = getattr(sess, "path", "") or ""
+        sess_msgs = getattr(sess, "messages", None)
+        if sess_msgs:
+            messages = list(sess_msgs)
+        else:
+            try:
+                messages = cached_read_messages(
+                    agent_name.value, parser, sess.uuid, session_path=sess_path
+                )
+            except (FileNotFoundError, ValueError, OSError):
+                continue
+        yield from _messages_to_events(
+            messages,
+            session_id=sess.uuid,
+            agent=agent_lc,
+            session_ts=to_utc_aware(sess.date),
+            session_path=sess_path,
+        )
+
+
 def iter_events(
     agent: Optional[str] = None,
     *,
@@ -1078,6 +1121,21 @@ def iter_events(
     wanted_sessions = normalize_session_filter(session)
     for agent_name in target_agents(agent):
         parser = PARSERS[agent_name]
+        if (
+            wanted_sessions is not None
+            and parent is None
+            and scanned_sessions_out is None
+            and callable(getattr(parser, "session_exists", None))
+            and callable(getattr(parser, "read_session", None))
+        ):
+            yield from _iter_wanted_session_events(
+                agent_name,
+                parser,
+                wanted_sessions,
+                noise=noise,
+                project_dir=project_dir,
+            )
+            continue
         agent_lc = agent_name.value.lower()
         # Stat-signature inventory cache: an unchanged corpus is not
         # re-scanned on every call (the dominant repeat cost — see

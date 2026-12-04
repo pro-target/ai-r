@@ -26,10 +26,67 @@ This module therefore resolves :func:`_open_db` and
 from __future__ import annotations
 
 import contextlib
+import json
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Iterable, Optional, Tuple
+
+_EPOCH_ZERO = datetime.fromtimestamp(0, tz=timezone.utc)
+
+
+def _epoch_ms_to_datetime(ms: object) -> Optional[datetime]:
+    """Epoch-millis -> tz-aware datetime, or ``None`` when the cell is unusable."""
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return None
+    try:
+        return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _json_or_none(blob: object) -> Optional[dict]:
+    if not isinstance(blob, str) or not blob.strip():
+        return None
+    try:
+        rec = json.loads(blob)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _stringify(value: object) -> str:
+    """Best-effort serialise a tool input/output value to a string."""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _normalize_tokens(tokens: object) -> Optional[dict]:
+    """Normalize a ``tokens`` block into ``{input, output, reasoning, cache_read, cache_write, total}``."""
+    if not isinstance(tokens, dict):
+        return None
+    cache = tokens.get("cache")
+    cache = cache if isinstance(cache, dict) else {}
+    pairs = (
+        ("input", tokens.get("input")),
+        ("output", tokens.get("output")),
+        ("reasoning", tokens.get("reasoning")),
+        ("cache_read", cache.get("read")),
+        ("cache_write", cache.get("write")),
+    )
+    block = {
+        k: val if isinstance(val, int) and not isinstance(val, bool) else 0
+        for k, val in pairs
+    }
+    total = sum(block.values())
+    return {**block, "total": total} if total > 0 else None
 
 # --- TTL-bounded per-thread RO connection pool -------------------------
 #

@@ -74,14 +74,13 @@ import atexit
 import dataclasses
 import glob
 import hashlib
-import json
 import os
 import shutil
 import sqlite3
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -92,10 +91,23 @@ from typing import List, Optional, Tuple
 # ``_active_temp_conns``, ...) through the ``opencode`` module object,
 # and those patches only take effect while the bodies live here.
 from ._opencode_db import (
+    _EPOCH_ZERO,  # noqa: F401  re-export
     _PoolOpenError,  # noqa: F401  re-export
     _close_pooled,  # noqa: F401  re-export
+    _epoch_ms_to_datetime,
     _iter_dbs,
+    _json_or_none,
+    _normalize_tokens,
     _pooled_conn,  # noqa: F401  re-export
+    _stringify,
+)
+from ._opencode_v2 import (
+    has_table as _has_table,
+    v2_extract_messages as _v2_extract_messages,
+    v2_list_sessions as _v2_list_sessions,
+    v2_read_session as _v2_read_session,
+    v2_read_token_usage as _v2_read_token_usage,
+    v2_session_exists as _v2_session_exists,
 )
 from ._common import _qa_from_structured_answers, fold_orphan_thinking
 from .models import AgentName, Message, Session
@@ -373,29 +385,6 @@ _PartTuple = Tuple[dict, Optional[int]]
 _TITLE_MAX_LEN = 100
 
 
-# What a row with no usable timestamp collapses to — the value the format
-# itself means by "no time recorded" (already produced by the ``or 0``
-# fallback in :func:`_row_to_session`).  A corrupt cell must not fabricate a
-# plausible-looking date, and it must not crash the scan either.
-_EPOCH_ZERO = datetime.fromtimestamp(0, tz=timezone.utc)
-
-
-def _epoch_ms_to_datetime(ms: object) -> Optional[datetime]:
-    """Epoch-millis → tz-aware datetime, or ``None`` when the cell is unusable.
-
-    SQLite is dynamically typed: an INTEGER-affinity column happily holds TEXT
-    or a BLOB (a corrupt or foreign writer), and an int64 epoch can sit far
-    outside ``datetime``'s 1..9999 year range.  Both used to escape
-    ``list_sessions`` as TypeError / ValueError — found by the parser fuzz.
-    """
-    if isinstance(ms, bool) or not isinstance(ms, (int, float)):
-        return None
-    try:
-        return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return None
-
-
 def _row_to_session(row: sqlite3.Row, db_path: str) -> Session:
     sid, title, time_created, time_updated, parent_id = (
         row["id"],
@@ -504,55 +493,54 @@ def _execute_session_select(
         return cursor.execute(legacy_sql, params)
 
 
+def _v1_sessions_from_conn(
+    conn: sqlite3.Connection,
+    db_path: str,
+    seen_ids: set[str],
+    sql: str,
+    legacy_sql: str,
+    params: tuple = (),
+) -> List[Session]:
+    """Read legacy ``session`` rows from ``conn``, skipping ``seen_ids``."""
+    if not _has_table(conn, "session"):
+        return []
+    conn.row_factory = sqlite3.Row
+    list_cursor = conn.cursor()
+    count_cursor = conn.cursor()
+    rows = list(_execute_session_select(list_cursor, sql, legacy_sql, params))
+    out: List[Session] = []
+    for row in rows:
+        sid = row["id"]
+        if sid in seen_ids:
+            continue
+        seen_ids.add(sid)
+        count = count_cursor.execute(_SELECT_MESSAGE_COUNT, (sid,)).fetchone()[0]
+        session = _row_to_session(row, db_path)
+        out.append(dataclasses.replace(
+            session,
+            message_count=int(count),
+            models=_session_models(count_cursor, sid),
+        ))
+    return out
+
+
 def list_sessions(
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
 ) -> List[Session]:
-    """Return every OpenCode session, deduplicated across all DBs.
-
-    The same ``session.id`` may exist in more than one DB (e.g. when
-    the native and snap installations are kept in sync).  We only
-    surface the first occurrence, which comes from the highest-priority
-    DB in :func:`_resolve_db_paths`.
-    """
+    """Return every OpenCode session, deduplicated across v2/v1 and all DBs."""
     sessions: List[Session] = []
     seen_ids: set[str] = set()
     for db_path, conn in _iter_dbs(base_dir, override):
         try:
-            conn.row_factory = sqlite3.Row
-            list_cursor = conn.cursor()
-            count_cursor = conn.cursor()
-            # Materialise the SELECT first: nesting ``execute`` on the
-            # same cursor would invalidate the iteration when we look
-            # up the per-session message count below.
-            rows = list(
-                _execute_session_select(
-                    list_cursor,
-                    _SELECT_ALL_SESSIONS,
-                    _SELECT_ALL_SESSIONS_LEGACY,
-                )
-            )
-            for row in rows:
-                sid = row["id"]
-                if sid in seen_ids:
-                    continue
-                seen_ids.add(sid)
-                count = count_cursor.execute(
-                    _SELECT_MESSAGE_COUNT, (sid,)
-                ).fetchone()[0]
-                session = _row_to_session(row, db_path)
-                # dataclasses.replace keeps every other field (incl. kind /
-                # parent_uuid) — a field-by-field rebuild silently dropped
-                # ``kind`` when it was added.
-                session = dataclasses.replace(
-                    session,
-                    message_count=int(count),
-                    models=_session_models(count_cursor, sid),
-                )
-                sessions.append(session)
+            for s in _v2_list_sessions(conn, db_path):
+                if s.uuid not in seen_ids:
+                    seen_ids.add(s.uuid)
+                    sessions.append(s)
+            sessions.extend(_v1_sessions_from_conn(
+                conn, db_path, seen_ids, _SELECT_ALL_SESSIONS, _SELECT_ALL_SESSIONS_LEGACY
+            ))
         except sqlite3.Error:
-            # The pooled conn may be bad — drop it so the next call
-            # reopens.  (The pool's own except also handles this.)
             continue
 
     sessions.sort(key=lambda s: s.date, reverse=True)
@@ -571,6 +559,11 @@ def _read_session_by_uuid(
 
     for db_path, conn in _iter_dbs(base_dir, override):
         try:
+            v2_sess = _v2_read_session(conn, db_path, uuid)
+            if v2_sess is not None:
+                return v2_sess
+            if not _has_table(conn, "session"):
+                continue
             conn.row_factory = sqlite3.Row
             session_cursor = conn.cursor()
             count_cursor = conn.cursor()
@@ -627,31 +620,6 @@ _SELECT_MESSAGES_ONLY = (
     "FROM message WHERE session_id = ? "
     "ORDER BY time_created, id"
 )
-
-
-def _json_or_none(blob: object) -> Optional[dict]:
-    if not isinstance(blob, str) or not blob.strip():
-        return None
-    try:
-        rec = json.loads(blob)
-    except (TypeError, ValueError, RecursionError):
-        # ValueError covers json.JSONDecodeError; RecursionError is what the
-        # decoder raises on a pathologically nested blob.  Both mean "this
-        # cell is not usable JSON" → skipped, never raised.
-        return None
-    return rec if isinstance(rec, dict) else None
-
-
-def _stringify(value: object) -> str:
-    """Best-effort serialise a tool input/output value to a string."""
-    if isinstance(value, str):
-        return value
-    if value is None:
-        return ""
-    try:
-        return json.dumps(value, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return str(value)
 
 
 _BINARY_PART_KEYS = {"base64", "blob", "bytes", "content", "contents", "data"}
@@ -735,40 +703,6 @@ def _role_from_message_data(message_data: Optional[dict]) -> Optional[str]:
     if role in ("user", "assistant", "tool"):
         return role
     return None
-
-
-def _normalize_tokens(tokens: object) -> Optional[dict]:
-    """Normalize a ``message.data.tokens`` block into the F3.3 token dict.
-
-    OpenCode's shape is ``{"input", "output", "reasoning",
-    "cache": {"read", "write"}}``; non-int counters default to ``0``.
-    Returns ``{"input", "output", "reasoning", "cache_read",
-    "cache_write", "total"}``, or ``None`` when ``tokens`` is not a dict
-    or every counter is zero (the placeholder block of an incomplete
-    message) — absence is honest, a fabricated exact-zero is not.
-    Shared by :func:`read_token_usage` (session totals, the SSOT) and the
-    per-message ``Message.tokens`` attachment in :func:`_build_message`
-    so the two can never drift.
-    """
-    if not isinstance(tokens, dict):
-        return None
-    cache = tokens.get("cache")
-    cache = cache if isinstance(cache, dict) else {}
-    block: dict = {}
-    for field, val in (
-        ("input", tokens.get("input")),
-        ("output", tokens.get("output")),
-        ("reasoning", tokens.get("reasoning")),
-        ("cache_read", cache.get("read")),
-        ("cache_write", cache.get("write")),
-    ):
-        block[field] = (
-            val if isinstance(val, int) and not isinstance(val, bool) else 0
-        )
-    total = sum(block.values())
-    if total <= 0:
-        return None
-    return {**block, "total": total}
 
 
 def _message_model(message_data: dict) -> Optional[str]:
@@ -936,27 +870,19 @@ def _build_message(
 
 
 def _extract_messages_from_db(db_path: str, uuid: str) -> List[Message]:
-    """Read all messages for ``uuid`` from an OpenCode SQLite DB.
-
-    Joins ``message`` with ``part`` (text/tool/reasoning bodies live in
-    ``part``).  Falls back to a metadata-only scan if the ``part`` table
-    is absent (older DBs).  Never raises on missing/malformed parts —
-    those messages degrade to empty text.
-    """
+    """Read all messages for ``uuid`` from an OpenCode SQLite DB (v2 or v1)."""
     messages: List[Message] = []
     try:
         cm = _pooled_conn(db_path)
         with cm as conn:
+            v2_msgs = _v2_extract_messages(conn, uuid)
+            if v2_msgs is not None:
+                return v2_msgs
+            if not _has_table(conn, "message"):
+                return messages
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='part'"
-                )
-                has_parts = cursor.fetchone() is not None
-            except sqlite3.Error:
-                has_parts = False
-
+            has_parts = _has_table(conn, "part")
             sql = _SELECT_MESSAGES_WITH_PARTS if has_parts else _SELECT_MESSAGES_ONLY
             rows = cursor.execute(sql, (uuid,)).fetchall()
     except _PoolOpenError:
@@ -1071,6 +997,11 @@ def read_token_usage(
     try:
         cm = _pooled_conn(session.path)
         with cm as conn:
+            handled, v2_usage = _v2_read_token_usage(conn, session.uuid)
+            if handled:
+                return v2_usage
+            if not _has_table(conn, "message"):
+                return None
             cursor = conn.cursor()
             rows = cursor.execute(
                 "SELECT data FROM message WHERE session_id = ?",
@@ -1115,6 +1046,44 @@ def search(
     ]
 
 
+_SELECT_CHILDREN = (
+    f"SELECT {_SESSION_COLUMNS}, directory FROM session "
+    "WHERE parent_id = ? ORDER BY time_updated DESC"
+)
+_SELECT_CHILDREN_LEGACY = (
+    f"SELECT {_SESSION_COLUMNS} FROM session "
+    "WHERE parent_id = ? ORDER BY time_updated DESC"
+)
+
+
+def children_of(
+    parent_uuid: str,
+    base_dir: Optional[str] = None,
+    override: Optional[str] = None,
+) -> List[Session]:
+    """Return direct child OpenCode sessions whose ``parent_id`` == ``parent_uuid``."""
+    if not parent_uuid or not isinstance(parent_uuid, str):
+        return []
+    if any(c.isspace() for c in parent_uuid) or "/" in parent_uuid or "\\" in parent_uuid:
+        return []
+    sessions: List[Session] = []
+    seen_ids: set[str] = set()
+    for db_path, conn in _iter_dbs(base_dir, override):
+        try:
+            for s in _v2_list_sessions(conn, db_path, parent_id=parent_uuid):
+                if s.uuid not in seen_ids:
+                    seen_ids.add(s.uuid)
+                    sessions.append(s)
+            sessions.extend(_v1_sessions_from_conn(
+                conn, db_path, seen_ids,
+                _SELECT_CHILDREN, _SELECT_CHILDREN_LEGACY, (parent_uuid,),
+            ))
+        except sqlite3.Error:
+            continue
+    sessions.sort(key=lambda s: s.date, reverse=True)
+    return sessions
+
+
 def session_exists(
     uuid: str,
     base_dir: Optional[str] = None,
@@ -1126,6 +1095,10 @@ def session_exists(
         return False
     for db_path, conn in _iter_dbs(base_dir, override):
         try:
+            if _v2_session_exists(conn, uuid):
+                return True
+            if not _has_table(conn, "session"):
+                continue
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             row = _execute_session_select(
