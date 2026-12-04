@@ -164,10 +164,11 @@ def _tool_output_text(state: dict) -> Optional[str]:
 
 def _handle_tool_part(
     part: dict, ts: Optional[datetime], row_cid: Optional[str],
-    tool_use: List[dict], tool_result: List[dict], qa: List[dict],
+    tool_use: List[Dict[str, Any]], tool_result: List[Dict[str, Any]], qa: List[Dict[str, Any]],
 ) -> None:
     name = part.get("name") or part.get("tool") or part.get("toolName") or ""
-    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    raw_state = part.get("state")
+    state: Dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
     inp = state.get("input")
     cid = row_cid or part.get("id") or part.get("callID") or part.get("callId")
     tu: Dict[str, Any] = {"name": name, "input": _stringify(inp), "timestamp": ts}
@@ -184,7 +185,8 @@ def _handle_tool_part(
             tr["tool_use_id"] = cid
         tool_result.append(tr)
     if name == "question":
-        meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+        raw_meta = state.get("metadata")
+        meta: Dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         qs = inp.get("questions") if isinstance(inp, dict) else None
         qa.extend(_qa_from_structured_answers(qs, meta.get("answers")))
 
@@ -199,13 +201,19 @@ def _file_ref(item: dict) -> dict:
 def _build_v2_message(
     role: str, data: dict, parts: List[Tuple[dict, Optional[int], Optional[str]]], mtime: int
 ) -> Message:
-    texts, thinking, tool_use, tool_result, qa = [], [], [], [], []
+    texts: List[str] = []
+    thinking: List[str] = []
+    tool_use: List[Dict[str, Any]] = []
+    tool_result: List[Dict[str, Any]] = []
+    qa: List[Dict[str, Any]] = []
     user_refs = [_file_ref(f) for f in (data.get("files") or ()) if isinstance(f, dict)] if role == "user" else []
     if isinstance(data.get("text"), str) and data["text"]:
         texts.append(data["text"])
+    raw_content = data.get("content")
+    content_list: List[Any] = raw_content if isinstance(raw_content, list) else []
     effective = parts if parts else [
         (p, (p.get("time") or {}).get("created") if isinstance(p.get("time"), dict) else None, None)
-        for p in (data.get("content") if isinstance(data.get("content"), list) else ()) if isinstance(p, dict)
+        for p in content_list if isinstance(p, dict)
     ]
     for part, ptime, row_cid in effective:
         ptype = part.get("type", "")
@@ -221,8 +229,10 @@ def _build_v2_message(
         elif ptype in ("file", "patch"):
             meta = {k: v for k, v in part.items() if k not in ("type", "data", "url")}
             tool_use.append({"name": ptype, "input": _stringify(meta), "timestamp": ts})
-    tobj = data.get("time") if isinstance(data.get("time"), dict) else {}
-    msg_ts = _epoch_ms_to_datetime(tobj.get("created") if tobj.get("created") is not None else mtime)
+    raw_time = data.get("time")
+    tobj: Dict[str, Any] = raw_time if isinstance(raw_time, dict) else {}
+    created_raw = tobj.get("created")
+    msg_ts = _epoch_ms_to_datetime(created_raw if isinstance(created_raw, int) else mtime)
     model = (_extract_model(data.get("model")) or _extract_model(data.get("modelID"))) if role == "assistant" else None
     return Message(
         role=role, text="\n".join(texts), tool_use=tuple(tool_use), tool_result=tuple(tool_result),
