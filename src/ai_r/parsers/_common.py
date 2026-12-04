@@ -681,25 +681,34 @@ def _evict_msg_cache_locked() -> None:
 
 
 def cached_read_messages(
-    agent_key: str, parser: Any, uuid: str
+    agent_key: str,
+    parser: Any,
+    uuid: str,
+    *,
+    session_path: Optional[str] = None,
 ) -> List[Message]:
     """Return ``parser.read_messages(uuid)``, reusing a fresh cached parse.
 
     The session's ``Session`` entry is resolved from the (stat-validated)
-    inventory cache, so the path/mtime/size key reflects the file as it is
-    NOW: any change to the transcript produces a different key and a fresh
-    parse.  Callers must treat the returned list (and its messages) as
-    immutable — the SAME objects are shared across calls.
+    inventory cache unless ``session_path`` is supplied directly (used by
+    the ``iter_events`` single-session fast path to avoid a corpus walk),
+    so the path/mtime/size key reflects the file as it is NOW: any change
+    to the transcript produces a different key and a fresh parse.  Callers
+    must treat the returned list (and its messages) as immutable — the SAME
+    objects are shared across calls.
 
     Raises whatever ``parser.read_messages`` raises (a failed read is never
     cached); an unread failure simply propagates, mirroring the uncached
     behaviour.
     """
-    path = ""
-    for sess in _cached_agent_sessions(agent_key, parser):
-        if sess.uuid == uuid:
-            path = str(getattr(sess, "path", "") or "")
-            break
+    if session_path is None:
+        path = ""
+        for sess in _cached_agent_sessions(agent_key, parser):
+            if sess.uuid == uuid:
+                path = str(getattr(sess, "path", "") or "")
+                break
+    else:
+        path = str(session_path)
     if not path:
         # Not in the inventory (a Desktop-only ghost, or a parser whose
         # roots the walk could not sign): read directly, never guess a key.

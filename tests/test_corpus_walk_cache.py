@@ -78,9 +78,7 @@ def counting_codex(
     fake_parser = SimpleNamespace(
         list_sessions=fake_list_sessions,
         read_messages=lambda uuid, base_dir=None: [],
-        read_session=lambda uuid, base_dir=None: fake_list_sessions()[0],
         search=lambda query, base_dir=None: [],
-        session_exists=lambda uuid, base_dir=None: True,
         source_roots=lambda base_dir=None: [str(root)],
     )
     monkeypatch.setitem(parsers.PARSERS, AgentName.CODEX, fake_parser)

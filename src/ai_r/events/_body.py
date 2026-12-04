@@ -65,7 +65,8 @@ def _resolve_session_stream(
         if parser is None:
             continue
         exists_fn = getattr(parser, "session_exists", None)
-        if callable(exists_fn):
+        read_fn = getattr(parser, "read_session", None)
+        if callable(exists_fn) and not callable(read_fn):
             try:
                 if not exists_fn(session_id):
                     continue
