@@ -174,11 +174,16 @@ def _drop_tool_error_details(resp: Dict[str, Any]) -> bool:
 
 def _drop_file_details(resp: Dict[str, Any]) -> bool:
     files = resp.get("files") or {}
+    dropped = False
     if files.get("edited"):
         files["edited"] = None
         files["edited_dropped"] = True
-        return True
-    return False
+        dropped = True
+    if files.get("read"):
+        files["read"] = None
+        files["read_dropped"] = True
+        dropped = True
+    return dropped
 
 
 def _drop_subagent_file_details(resp: Dict[str, Any]) -> bool:
@@ -272,7 +277,8 @@ def audit_brief(
                              feedback_count},
               "tools":      {total, by_kind: {kind: n}, errors_count,
                              errors: [{id, ts, tool, tool_kind}, ...]},
-              "files":      {count, edited: [{file, edits}, ...]},
+              "files":      {count, edited: [{file, edits}, ...],
+                             read_count, read: [{file, reads}, ...]},
               "tokens":     {...session_tokens...},
               "component_tokens": {...} | null,
               "budget":     {budget_chars, used_chars, dropped: [...],
@@ -399,17 +405,27 @@ def audit_brief(
         for ev in error_rows[:_ERROR_RECORDS_CAP]
     ]
 
-    # (d) file footprint — the edit/write rows' existing file refs, folded.
+    # (d) file footprint — the edit/write and read rows' existing file refs, folded.
     file_counts: dict[str, int] = {}
+    read_file_counts: dict[str, int] = {}
     for ev in tool_rows:
-        if ev.get("tool_kind") not in ("edit", "write"):
-            continue
+        kind = ev.get("tool_kind")
         path = _ref_value(ev.get("refs"), "file")
-        if isinstance(path, str) and path:
+        if not isinstance(path, str) or not path:
+            continue
+        if kind in ("edit", "write"):
             file_counts[path] = file_counts.get(path, 0) + 1
+        elif kind == "read":
+            read_file_counts[path] = read_file_counts.get(path, 0) + 1
     edited = [
         {"file": path, "edits": n}
         for path, n in sorted(file_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ][:_FILE_RECORDS_CAP]
+    read_files = [
+        {"file": path, "reads": n}
+        for path, n in sorted(
+            read_file_counts.items(), key=lambda kv: (-kv[1], kv[0])
+        )
     ][:_FILE_RECORDS_CAP]
 
     # (e) token breakdown — the same per-session SSOT the token surfaces use.
@@ -449,7 +465,12 @@ def audit_brief(
             "errors_count": len(error_rows),
             "errors": errors,
         },
-        "files": {"count": len(file_counts), "edited": edited},
+        "files": {
+            "count": len(file_counts),
+            "edited": edited,
+            "read_count": len(read_file_counts),
+            "read": read_files,
+        },
         "tokens": tokens_block,
         "component_tokens": comp_block,
     }
@@ -457,7 +478,7 @@ def audit_brief(
     if include_subagents:
         from ai_r.session_stats import children_of
 
-        children = children_of(uuid)
+        children = children_of(uuid, agent=agent_label)
         children_out: List[dict[str, Any]] = []
         for child in children:
             child_agent = child.agent.value.lower()
@@ -478,14 +499,18 @@ def audit_brief(
                 if _ref_value(ev.get("refs"), "is_error") is True
             )
             child_file_counts: dict[str, int] = {}
+            child_read_files: set[str] = set()
             for ev in child_tools:
-                if ev.get("tool_kind") not in ("edit", "write"):
-                    continue
+                kind = ev.get("tool_kind")
                 fpath = _ref_value(ev.get("refs"), "file")
-                if isinstance(fpath, str) and fpath:
+                if not isinstance(fpath, str) or not fpath:
+                    continue
+                if kind in ("edit", "write"):
                     child_file_counts[fpath] = (
                         child_file_counts.get(fpath, 0) + 1
                     )
+                elif kind == "read":
+                    child_read_files.add(fpath)
             files_edited = [
                 fpath
                 for fpath, _ in sorted(
@@ -515,6 +540,7 @@ def audit_brief(
                     "tools_total": len(child_tools),
                     "errors_count": child_errors,
                     "files_edited": files_edited,
+                    "files_read_count": len(child_read_files),
                     "tokens": {
                         "total": child_tok.get("total"),
                         "source": child_tok.get("source"),

@@ -139,12 +139,19 @@ USE_VENV=0
 # trying to create a throwaway venv.
 probe_venv() {
     local tmp_venv
-    tmp_venv="$(mktemp -d)/probe-venv"
+    TMP_DIR="$(mktemp -d)" || TMP_DIR=""
+    [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ] || { echo "[x] mktemp -d failed" >&2; exit 1; }
+    trap '[ -n "${TMP_DIR:-}" ] && [ -d "$TMP_DIR" ] && rm -rf -- "$TMP_DIR"' EXIT
+    tmp_venv="$TMP_DIR/probe-venv"
     if "$PYTHON" -m venv "$tmp_venv" >/dev/null 2>&1; then
-        rm -rf "$(dirname "$tmp_venv")"
+        rm -rf -- "$TMP_DIR"
+        trap - EXIT
+        TMP_DIR=""
         return 0
     fi
-    rm -rf "$(dirname "$tmp_venv")"
+    rm -rf -- "$TMP_DIR"
+    trap - EXIT
+    TMP_DIR=""
     return 1
 }
 if probe_venv; then
