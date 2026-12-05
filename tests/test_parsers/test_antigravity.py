@@ -535,7 +535,7 @@ def test_db_metadata_top_level_and_subagent(tmp_sessions_dir: Path) -> None:
 
     sub2 = antigravity.read_session(sub_prompt_only_id)
     assert sub2.kind == "subagent"
-    assert sub2.parent_uuid is None
+    assert sub2.parent_uuid == top_id
     assert sub2.title == "Implement the parser in full"
     assert sub2.extra["subagent_type"] == "builder"
     assert sub2.extra["spawn_depth"] == 2

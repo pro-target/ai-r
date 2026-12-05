@@ -128,10 +128,15 @@ _SYSTEM_ERROR_MARKERS: tuple[str, ...] = (
     "encountered an error",
 )
 
-# Safety caps for untrusted protobuf blobs and subagent JSON metadata.
+# Safety caps for untrusted protobuf blobs, subagent JSON, and workflow task logs.
 _PB_MAX_BLOB_BYTES = 4 * 1024 * 1024
 _PB_MAX_FIELDS = 2000
 _SUBAGENT_JSON_MAX_BYTES = 1 * 1024 * 1024
+_WORKFLOW_TASK_LOG_MAX_BYTES = 512 * 1024
+_WORKFLOW_AGENT_LINE_RE = re.compile(
+    r"^- \[agent:([^\]]+)\]\s*([^:]+?):\s*\w+\s*\("
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)"
+)
 
 
 @dataclass
@@ -666,9 +671,94 @@ def _find_subagent_json_for_child(brain: Path) -> Optional[_BrainMeta]:
     return None
 
 
+def _parse_workflow_task_log(path: Path, parent_uuid: str) -> Dict[str, _BrainMeta]:
+    """Parse ``- [agent:<type>] <label>: <state> (<child_uuid>)`` entries."""
+    entries: Dict[str, _BrainMeta] = {}
+    try:
+        if not path.is_file():
+            return entries
+        with path.open("rb") as fh:
+            raw = fh.read(_WORKFLOW_TASK_LOG_MAX_BYTES)
+    except OSError:
+        return entries
+    text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        match = _WORKFLOW_AGENT_LINE_RE.match(line)
+        if not match:
+            continue
+        agent_type = match.group(1).strip() or None
+        label = match.group(2).strip() or None
+        child_uuid = match.group(3).lower()
+        if child_uuid in entries:
+            continue
+        entries[child_uuid] = _BrainMeta(
+            parent_uuid=parent_uuid,
+            subagent_type=agent_type,
+            title=label,
+            is_subagent=True,
+        )
+    return entries
+
+
+def _build_workflow_task_index(brain_root: Path) -> Dict[str, _BrainMeta]:
+    """Index ``<parent>/.system_generated/tasks/task-*.log`` in one pass."""
+    index: Dict[str, _BrainMeta] = {}
+    try:
+        entries = sorted(brain_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return index
+    for parent_brain in entries:
+        if not parent_brain.is_dir():
+            continue
+        tasks_dir = parent_brain / ".system_generated" / "tasks"
+        if not tasks_dir.is_dir():
+            continue
+        try:
+            files = sorted(tasks_dir.glob("task-*.log"), key=lambda p: p.name)
+        except OSError:
+            continue
+        for log_path in files:
+            if not log_path.is_file():
+                continue
+            for child_uuid, meta in _parse_workflow_task_log(
+                log_path, parent_brain.name
+            ).items():
+                if child_uuid not in index:
+                    index[child_uuid] = meta
+    return index
+
+
+def _find_workflow_task_for_child(brain: Path) -> Optional[_BrainMeta]:
+    """Standalone lookup of ``<sibling>/.system_generated/tasks/task-*.log``."""
+    child_uuid = brain.name.lower()
+    parent_dir = brain.parent
+    try:
+        siblings = sorted(parent_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for sibling in siblings:
+        if sibling == brain or not sibling.is_dir():
+            continue
+        tasks_dir = sibling / ".system_generated" / "tasks"
+        if not tasks_dir.is_dir():
+            continue
+        try:
+            files = sorted(tasks_dir.glob("task-*.log"), key=lambda p: p.name)
+        except OSError:
+            continue
+        for log_path in files:
+            if not log_path.is_file():
+                continue
+            entries = _parse_workflow_task_log(log_path, sibling.name)
+            if child_uuid in entries:
+                return entries[child_uuid]
+    return None
+
+
 def _load_brain_meta(
     brain: Path,
     subagent_index: Optional[Dict[str, _BrainMeta]] = None,
+    workflow_index: Optional[Dict[str, _BrainMeta]] = None,
 ) -> _BrainMeta:
     """Resolve binary/index metadata for ``brain`` with full fallback chain.
 
@@ -677,6 +767,8 @@ def _load_brain_meta(
     2. ``<root>/conversations/<uuid>.pb``
     3. ``<root>/conversation_summaries.db``
     4. ``<parent_brain>/.system_generated/subagents/<child_uuid>.json``
+    5. ``<parent_brain>/.system_generated/tasks/task-*.log``
+    6. ``f6`` ``root_uuid`` when ``root_uuid != uuid``
     """
     uuid = brain.name
     meta = _BrainMeta()
@@ -697,15 +789,22 @@ def _load_brain_meta(
                 meta = _merge_meta(meta, pb_meta)
                 has_primary = True
 
-        if not has_primary or not meta.project_dir:
+        if (
+            not has_primary
+            or not meta.project_dir
+            or (
+                not meta.subagent_type
+                and (meta.parent_uuid or (meta.root_uuid and meta.root_uuid != uuid))
+            )
+        ):
             sdb_meta = _read_summaries_db_meta(
                 ag_root / "conversation_summaries.db", uuid
             )
             if sdb_meta is not None:
                 meta = _merge_meta(meta, sdb_meta)
 
-    # Fallback 3: parent-brain subagents/<child_uuid>.json (works even under
-    # arbitrary base_dir layouts).
+    # Fallback 3+: parent-brain subagents/<child_uuid>.json, workflow task logs,
+    # and finally f6 root_uuid != uuid (works even under arbitrary base_dir layouts).
     if not meta.parent_uuid and not (has_primary and meta.root_uuid == uuid):
         sub_meta = (
             subagent_index.get(uuid)
@@ -714,6 +813,21 @@ def _load_brain_meta(
         )
         if sub_meta is not None:
             meta = _merge_meta(meta, sub_meta)
+
+        if not meta.parent_uuid:
+            wf_meta = (
+                workflow_index.get(uuid.lower())
+                if workflow_index is not None
+                else _find_workflow_task_for_child(brain)
+            )
+            if wf_meta is not None and wf_meta.parent_uuid != uuid:
+                meta = _merge_meta(meta, wf_meta)
+
+        if not meta.parent_uuid and meta.root_uuid and meta.root_uuid != uuid:
+            meta = _merge_meta(
+                meta,
+                _BrainMeta(parent_uuid=meta.root_uuid, is_subagent=True),
+            )
 
     return meta
 
@@ -994,6 +1108,7 @@ def _scan_brain(
     brain: Path,
     *,
     subagent_index: Optional[Dict[str, _BrainMeta]] = None,
+    workflow_index: Optional[Dict[str, _BrainMeta]] = None,
 ) -> Optional[Session]:
     """Build a :class:`Session` from one brain directory + companion metadata."""
     if not brain.is_dir():
@@ -1097,7 +1212,9 @@ def _scan_brain(
     if not title:
         title = _extract_title_from_markdown(brain)
 
-    meta = _load_brain_meta(brain, subagent_index=subagent_index)
+    meta = _load_brain_meta(
+        brain, subagent_index=subagent_index, workflow_index=workflow_index
+    )
 
     if not title and meta.title:
         title = meta.title
@@ -1157,11 +1274,13 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     """Return every Antigravity session across all search roots (deduped by uuid)."""
     candidates_by_uuid: Dict[str, List[Tuple[Tuple[int, int, int, float], Path, int]]] = {}
     subagent_indices: Dict[int, Dict[str, _BrainMeta]] = {}
+    workflow_indices: Dict[int, Dict[str, _BrainMeta]] = {}
 
     for root_idx, root in enumerate(_resolve_brain_roots(base_dir)):
         if not root.is_dir():
             continue
         subagent_indices[root_idx] = _build_subagent_json_index(root)
+        workflow_indices[root_idx] = _build_workflow_task_index(root)
         try:
             brains = sorted(root.iterdir(), key=lambda p: p.name)
         except OSError:
@@ -1179,7 +1298,9 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
         candidates.sort(key=lambda item: item[0], reverse=True)
         for _, brain, root_idx in candidates:
             session = _scan_brain(
-                brain, subagent_index=subagent_indices.get(root_idx)
+                brain,
+                subagent_index=subagent_indices.get(root_idx),
+                workflow_index=workflow_indices.get(root_idx),
             )
             if session is not None:
                 sessions.append(session)
