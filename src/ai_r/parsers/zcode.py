@@ -40,7 +40,7 @@ SQLite schema (relevant columns; mirrors OpenCode's layout closely)::
   ``state.input.questions``, the user's choice serialized in the
   ``state.output`` result string — and is additionally surfaced as
   :attr:`Message.qa` on the same (assistant) message.
-* ``step-start`` / ``step-finish`` / ``timeline`` — boundaries, skipped.
+* ``step-start`` / ``step-finish`` / ``timeline`` / ``compaction`` — boundaries, skipped.
   ``file`` parts ARE observed (2026-11) — tool-result artifact images
   (``zcode-artifact://`` URLs), not user attachments; there is no
   user-attachment signal to map, so they stay skipped rather than
@@ -450,7 +450,7 @@ def _qa_from_ask_part(state: dict) -> List[dict]:
 
 
 def _input_intent_extras(message_data: Optional[dict]) -> dict:
-    """The structured user-input intent ``message.data.metadata`` carries.
+    """The structured user-input intent and runtime metadata on ``message.data``.
 
     ZCode records the user's input intent on user-role messages:
     ``metadata.inputIntent.conversationQuotes`` (the user's annotated
@@ -458,8 +458,10 @@ def _input_intent_extras(message_data: Optional[dict]) -> dict:
     ``metadata.inputIntent.inputOrigin`` (e.g. ``"desktop"``).  A
     turn-level ``error`` object recorded on the message row (e.g.
     ``{"name": "AiSdkModelAdapterError", "data": {...}}``) rides along as
-    ``"error"`` even without an input intent.  Keys are absent when the
-    message carries no such signal (never fabricated).
+    ``"error"`` even without an input intent, and scalar ``str``/``bool``
+    fields from ``semantics`` (e.g. ``origin="agent_runtime"``,
+    ``kind="compact_summary"``) ride along as ``"semantics"``.  Keys are
+    absent when the message carries no such signal (never fabricated).
     """
     if not isinstance(message_data, dict):
         return {}
@@ -467,6 +469,15 @@ def _input_intent_extras(message_data: Optional[dict]) -> dict:
     err = message_data.get("error")
     if isinstance(err, dict) and err:
         extras["error"] = err
+    raw_sem = message_data.get("semantics")
+    if isinstance(raw_sem, dict) and raw_sem:
+        sem = {
+            k: v
+            for k, v in raw_sem.items()
+            if isinstance(k, str) and isinstance(v, (str, bool))
+        }
+        if sem:
+            extras["semantics"] = sem
     intent = message_data.get("metadata")
     intent = intent.get("inputIntent") if isinstance(intent, dict) else None
     if not isinstance(intent, dict):
@@ -569,7 +580,7 @@ def _build_message(
     errored call produced no output).  Each ``tool_use`` entry carries the
     originating part's own ``time_created`` as ``timestamp`` (``None`` when
     the row lacked a part time) — the per-call instant, not the message's.
-    ``step-*`` / ``timeline`` boundary parts are skipped.
+    ``step-*`` / ``timeline`` / ``compaction`` boundary parts are skipped.
     """
     role = _role_from_message_data(message_data)
     if role is None:
@@ -651,7 +662,7 @@ def _build_message(
             uref = _user_ref_from_file_part(part)
             if uref is not None:
                 user_refs.append(uref)
-        # step-start / step-finish / timeline / unknown → skip
+        # step-start / step-finish / timeline / compaction / unknown → skip
 
     tokens = (
         _normalize_tokens(message_data.get("tokens"))

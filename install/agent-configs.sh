@@ -10,7 +10,12 @@
 # Pi sessions are also readable BY ai-r via CLI/SDK. See install/README.md.
 #
 # Environment variables:
-#   AI_R_CMD  path to ai-r-mcp entry point (default: ~/.local/bin/ai-r-mcp)
+#   AI_R_CMD       path to ai-r-mcp entry point (default: ~/.local/bin/ai-r-mcp)
+#   AI_R_SKIP_MCP  =1 skips patching the 4 agent MCP configs (still installs Pi skill)
+#
+# Opt-out flags / markers:
+#   --no-mcp                  skip MCP config patches (Pi skill still installed)
+#   ~/.config/ai-r/no-mcp     marker file with the same effect
 #
 # This script never deletes any existing keys — it only sets/updates the
 # mcpServers / mcp_servers / mcp entries for the "ai-r" name.
@@ -19,6 +24,16 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 READER_CMD="${AI_R_CMD:-$HOME/.local/bin/ai-r-mcp}"
+NO_MCP="${AI_R_SKIP_MCP:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --no-mcp) NO_MCP=1 ;;
+        *) printf "Unknown argument: %s\n" "$arg" >&2; exit 1 ;;
+    esac
+done
+if [[ "$NO_MCP" == "1" || -f "$HOME/.config/ai-r/no-mcp" ]]; then
+    NO_MCP=1
+fi
 
 # Colors
 if [[ -t 1 ]]; then
@@ -241,6 +256,13 @@ patch_pi() {
 }
 
 # --- entrypoint ---
+if [[ "$NO_MCP" == "1" ]]; then
+    printf "\n==> skipping 4 agent MCP configs (--no-mcp); installing Pi skill\n"
+    patch_pi
+    log "agent-configs.sh: done (MCP skipped)"
+    exit 0
+fi
+
 hdr="==> patching 4 agent MCP configs + Pi skill"
 printf "\n%s\n" "$hdr"
 

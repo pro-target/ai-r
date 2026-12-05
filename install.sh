@@ -31,12 +31,31 @@
 #                  the shared streamable-http server (one warm process for all
 #                  agents, idle-off + respawn). Opt-in, non-destructive: copies
 #                  the units and prints the enable command, never auto-enables.
+#   AI_R_SKIP_MCP  =1 skips patching the 4 agent MCP configs (still installs Pi skill)
 #   DRY_RUN        if set to 1, the script prints what it would do and exits
 
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODE="${1:-${INSTALL_MODE:-auto}}"
+SKIP_MCP="${AI_R_SKIP_MCP:-0}"
+POSITIONAL_MODE=""
+for arg in "$@"; do
+    case "$arg" in
+        --no-mcp) SKIP_MCP=1 ;;
+        *)
+            if [[ -z "$POSITIONAL_MODE" ]]; then
+                POSITIONAL_MODE="$arg"
+            else
+                printf "[x] unknown argument: %s\n" "$arg" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
+if [[ "$SKIP_MCP" == "1" || -f "$HOME/.config/ai-r/no-mcp" ]]; then
+    SKIP_MCP=1
+fi
+MODE="${POSITIONAL_MODE:-${INSTALL_MODE:-auto}}"
 
 # ai-r requires Python >= 3.11 (pyproject requires-python). On distros whose
 # default python3 is older (e.g. Ubuntu 22.04 ships 3.10), probe for a newer
@@ -183,6 +202,9 @@ else
         PIP_TARGET="$(command -v pip3)"
     elif command -v pip >/dev/null 2>&1 && pip --version >/dev/null 2>&1; then
         PIP_TARGET="$(command -v pip)"
+    elif [[ "$DRY_RUN" == "1" ]]; then
+        warn "DRY_RUN=1: pip not found — continuing dry-run plan"
+        PIP_TARGET="$PYTHON -m pip"
     else
         die "pip not found. Install python3-venv (preferred) or python3-pip, then rerun install.sh"
     fi
@@ -307,10 +329,17 @@ log "  $BIN_DIR/ai-r      → $VENV_PYTHON_BIN"
 log "  $BIN_DIR/ai-r-mcp  → $VENV_MCP_BIN"
 
 # --- 6. patch 4 agent configs ---
-hdr "Step 5/6: patch 4 agent MCP configs"
+if [[ "$SKIP_MCP" == "1" ]]; then
+    hdr "Step 5/6: Pi skill only (MCP registration skipped)"
+else
+    hdr "Step 5/6: patch 4 agent MCP configs"
+fi
 if [[ -f "$REPO_DIR/install/agent-configs.sh" ]]; then
+    AGENT_CFG_ARGS=()
+    [[ "$SKIP_MCP" == "1" ]] && AGENT_CFG_ARGS+=(--no-mcp)
     AI_R_CMD="${AI_R_CMD:-$BIN_DIR/ai-r-mcp}" \
-        run bash "$REPO_DIR/install/agent-configs.sh" \
+        AI_R_SKIP_MCP="$SKIP_MCP" \
+        run bash "$REPO_DIR/install/agent-configs.sh" "${AGENT_CFG_ARGS[@]}" \
         || warn "agent-configs.sh returned non-zero (some patches may have failed)"
 else
     warn "install/agent-configs.sh not found — skipping agent config patches"
