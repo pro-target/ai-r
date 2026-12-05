@@ -269,17 +269,25 @@ def _is_human_text(text: str) -> bool:
     return not any(marker in candidate for marker in _NON_HUMAN_MARKERS)
 
 
+def _is_agent_runtime_turn(msg: Message) -> bool:
+    """Whether ``msg`` is a synthetic harness/runtime turn (e.g. compact summary)."""
+    extra = msg.extra if isinstance(msg.extra, dict) else {}
+    semantics = extra.get("semantics")
+    return isinstance(semantics, dict) and semantics.get("origin") == "agent_runtime"
+
+
 def _tail_user_texts(messages: Sequence[Message]) -> list[str]:
     """The last :data:`_TAIL_USER_TURNS` *human* user-turn texts.
 
     Human = ``role == "user"`` with non-empty text that passes
     :func:`_is_human_text` (not a tool wrapper / harness placeholder /
-    over-long paste).  Tool-result-only user records (Claude embeds
-    results in user records) have empty ``text`` and drop out naturally.
+    over-long paste) and is not an ``agent_runtime`` turn.  Tool-result-only
+    user records (Claude embeds results in user records) have empty ``text``
+    and drop out naturally.
     """
     texts: list[str] = []
     for msg in messages:
-        if msg.role != "user":
+        if msg.role != "user" or _is_agent_runtime_turn(msg):
             continue
         text = (msg.text or "").strip()
         if not _is_human_text(text):
@@ -317,7 +325,9 @@ def _detect_tail_exchange(
     user_indices = [
         i
         for i, msg in enumerate(tail)
-        if msg.role == "user" and _is_human_text((msg.text or "").strip())
+        if msg.role == "user"
+        and not _is_agent_runtime_turn(msg)
+        and _is_human_text((msg.text or "").strip())
     ]
     if not user_indices:
         return None
