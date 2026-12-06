@@ -54,9 +54,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ai_r._locate_fast import (
     _fast_locate_id,
-    _id_variants,
     _looks_like_id_needle,
-    _match_kind,
     _parallel_scan_agents,
 )
 from ai_r.parsers import (
