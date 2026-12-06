@@ -67,6 +67,13 @@ _TITLE_MAX_LEN = 100
 _USER_REQUEST_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL
 )
+_ADDITIONAL_METADATA_RE = re.compile(
+    r"<ADDITIONAL_METADATA>\s*(.*?)\s*</ADDITIONAL_METADATA>", re.DOTALL
+)
+_MENTION_HEADER_RE = re.compile(
+    r"(?m)^@\[([^\]]+)\]\s+is\s+a\s+\[[^\]]+\]:[ \t]*(?:\r?\n)?"
+)
+_QUOTE_PLACEHOLDER_RE = re.compile(r"@\[Quote\][ \t]*")
 _CMD_EXIT_CODE_RE = re.compile(r"Command exited with code (-?\d+)\.")
 _NON_HUMAN_WRAPPERS = (
     "<local-command-",
@@ -1463,6 +1470,67 @@ def _is_system_error_record(record: dict) -> bool:
     )
 
 
+def _extract_antigravity_quotes(
+    text: str, ur_match: Optional[re.Match[str]]
+) -> List[Dict[str, str]]:
+    """Extract Antigravity ``@[Quote] is a [Text Block]:`` selections + comments.
+
+    Antigravity embeds user quote-reply blocks inside ``<ADDITIONAL_METADATA>``
+    in the order ``@[Quote]`` placeholders appear inside ``<USER_REQUEST>``.
+    Returns dicts shaped like ZCode's ``conversation_quotes``
+    (``{"text": ..., "comment": ...}`` with ``comment`` omitted when blank).
+    """
+    if "@[Quote]" not in text or "<ADDITIONAL_METADATA>" not in text:
+        return []
+
+    quote_texts: List[str] = []
+    for meta_match in _ADDITIONAL_METADATA_RE.finditer(text):
+        meta_body = meta_match.group(1)
+        headers = list(_MENTION_HEADER_RE.finditer(meta_body))
+        for idx, hdr in enumerate(headers):
+            if hdr.group(1) != "Quote":
+                continue
+            end = (
+                headers[idx + 1].start()
+                if idx + 1 < len(headers)
+                else len(meta_body)
+            )
+            q_text = meta_body[hdr.end() : end].strip()
+            if q_text:
+                quote_texts.append(q_text)
+
+    if not quote_texts:
+        return []
+
+    req_match = ur_match if ur_match is not None else _USER_REQUEST_RE.search(text)
+    comments: List[str] = [""] * len(quote_texts)
+    if req_match is not None:
+        ur_inner = req_match.group(1).strip()
+        if len(quote_texts) == 1:
+            comments = [_QUOTE_PLACEHOLDER_RE.sub("", ur_inner).strip()]
+        else:
+            parts = _QUOTE_PLACEHOLDER_RE.split(ur_inner)
+            if len(parts) == len(quote_texts) + 1:
+                lead = parts[0].strip()
+                comments = []
+                for idx in range(len(quote_texts)):
+                    c = parts[idx + 1].strip()
+                    if idx == 0 and lead:
+                        c = f"{lead}\n{c}" if c else lead
+                    comments.append(c)
+            else:
+                fallback = _QUOTE_PLACEHOLDER_RE.sub("", ur_inner).strip()
+                comments = [fallback] + [""] * (len(quote_texts) - 1)
+
+    out: List[Dict[str, str]] = []
+    for qt, cm in zip(quote_texts, comments):
+        entry: Dict[str, str] = {"text": qt}
+        if cm:
+            entry["comment"] = cm
+        out.append(entry)
+    return out
+
+
 def _antigravity_message_from_record(
     record: dict, *, fallback_step_id: int = 0
 ) -> Optional[Message]:
@@ -1578,6 +1646,9 @@ def _antigravity_message_from_record(
                 m in inner for m in _NON_HUMAN_WRAPPERS
             ):
                 extra_meta["origin"] = "human"
+        conv_quotes = _extract_antigravity_quotes(text, ur_match)
+        if conv_quotes:
+            extra_meta["conversation_quotes"] = conv_quotes
         return Message(
             role="user",
             text=text,

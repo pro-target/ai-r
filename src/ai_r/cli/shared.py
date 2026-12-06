@@ -249,6 +249,73 @@ def _format_token_table(block: Optional[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_TOOL_ARG_KEYS: tuple[str, ...] = (
+    "Path",
+    "file_path",
+    "TargetFile",
+    "AbsolutePath",
+    "notebook_path",
+    "CommandLine",
+    "command",
+    "cmd",
+    "query",
+    "Query",
+    "pattern",
+    "TypeName",
+    "url",
+    "Url",
+)
+_TOOL_ARG_MAX_LEN = 80
+
+
+def _compact_tool_arg(tool: dict[str, Any], *, redact: bool = True) -> Optional[str]:
+    """Return a single-line <=80-char key input value for a ``tool_use`` dict.
+
+    Redacts secrets on the FULL value *before* truncating so a token straddling
+    the 80-char boundary can never bypass redaction patterns.
+    """
+    raw = tool.get("input")
+    val: Optional[str] = None
+    if isinstance(raw, dict):
+        for key in _TOOL_ARG_KEYS:
+            cand = raw.get(key)
+            if isinstance(cand, str) and cand.strip():
+                val = cand
+                break
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            val = raw
+        else:
+            if isinstance(parsed, dict):
+                for key in _TOOL_ARG_KEYS:
+                    cand = parsed.get(key)
+                    if isinstance(cand, str) and cand.strip():
+                        val = cand
+                        break
+            elif isinstance(parsed, str) and parsed.strip():
+                val = parsed
+    if not val:
+        return None
+    compact = " ".join(val.split())
+    if not compact:
+        return None
+    if redact:
+        masked, _counts = _redact_text(compact)
+        if isinstance(masked, str):
+            compact = masked
+    if len(compact) > _TOOL_ARG_MAX_LEN:
+        return compact[: _TOOL_ARG_MAX_LEN - 3] + "..."
+    return compact
+
+
+def _tool_use_compact_label(tool: dict[str, Any], *, redact: bool = True) -> str:
+    name = str(tool.get("name") or "?")
+    arg = _compact_tool_arg(tool, redact=redact)
+    return f"{name}({arg})" if arg else name
+
+
 def _format_session_detail(
     session: Session,
     messages: Optional[List[dict[str, Any]]] = None,
@@ -290,6 +357,9 @@ def _format_session_detail(
                 tool_names = msg.get("tool_use") or []
                 if tool_names:
                     lines.append(f"[tool_use: {', '.join(tool_names)}]")
+                tool_args = msg.get("tool_use_args") or []
+                if tool_args:
+                    lines.append(f"[tool_use_args: {', '.join(tool_args)}]")
                 # Interactive question→answer pairs (cross-agent parity with
                 # the MCP projection): a bare answer label is useless
                 # without its question, so both are rendered together.
@@ -322,17 +392,23 @@ def _session_to_dict(session: Session) -> dict[str, Any]:
     }
 
 
-def _messages_to_dicts(messages: Sequence[Any]) -> List[dict[str, Any]]:
+def _messages_to_dicts(
+    messages: Sequence[Any], *, redact: bool = True
+) -> List[dict[str, Any]]:
     """Flatten :class:`Message` objects to plain dicts for display/JSON."""
     out: List[dict[str, Any]] = []
     for msg in messages:
         tool_use = msg.tool_use or ()
-        names = [t.get("name", "?") for t in tool_use if isinstance(t, dict)]
+        dicts = [t for t in tool_use if isinstance(t, dict)]
+        names = [t.get("name", "?") for t in dicts]
+        labels = [_tool_use_compact_label(t, redact=redact) for t in dicts]
         entry: dict[str, Any] = {
             "role": msg.role,
             "text": msg.text or "",
             "tool_use": names,
         }
+        if any("(" in lbl for lbl in labels):
+            entry["tool_use_args"] = labels
         # Interactive question→answer pairs — only when present (mirrors
         # the MCP projection: absent, never an empty placeholder).
         qa = getattr(msg, "qa", ()) or ()
