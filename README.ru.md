@@ -1,8 +1,8 @@
 # ai-r
 
 [![CI](https://github.com/pro-target/ai-r/workflows/CI/badge.svg)](https://github.com/pro-target/ai-r/actions)
-[![coverage](https://img.shields.io/badge/coverage-92%25-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
-[![tests](https://img.shields.io/badge/tests-1300+-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
+[![coverage](https://img.shields.io/badge/coverage-90%25-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
+[![tests](https://img.shields.io/badge/tests-1760+-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
@@ -10,14 +10,14 @@
 
 **Агент отчитался «готово». Проверить — нечем.**
 
-`ai-r` читает историю сессии любого из пяти агентов для кода и даёт свежему
+`ai-r` читает историю сессии любого из шести агентов для кода и даёт свежему
 агенту холодно проверить то, на что `git` не ответит:
 
 - не наврал ли, не наломал ли — сдержал ли слово, не запускал ли опасного
   (и откатил ли, если запустил), что реально изменил, во сколько обошёлся;
 - почему именно так — под каким планом, с каким намерением и чьей рукой правка.
 
-> На своём же корпусе — 1600+ сессий пяти агентов в 20+ проектах — так нашли
+> На своём же корпусе — 1600+ сессий шести агентов в 20+ проектах — так нашли
 > 312 рискованных команд (`rm -rf`, `curl|sh`, `git push --force`): две агент
 > спохватился и откатил сам, остальные 310 прошли молча — `git` их не покажет.
 
@@ -59,19 +59,20 @@ ai-r find-file-edits auth.py --since 2026-06-01
   запросу.
 
 Причина одна: каждый агент пишет историю **по-своему** — Claude и Codex в
-JSONL, OpenCode в SQLite, Antigravity в «brain»-директориях, Pi в JSONL по
-проектам. Пять форматов, пять раскладок — вместе они не сводятся.
+JSONL, OpenCode в SQLite, ZCode в SQLite и rollout JSONL, Antigravity в
+«brain»-директориях и SQLite, Pi в JSONL по проектам. Шесть форматов, шесть
+раскладок — вместе они не сводятся.
 
 ## Обещание
 
-`ai-r` сводит все пять в **один read-only интерфейс**. Наведите любого агента —
+`ai-r` сводит все шесть в **один read-only интерфейс**. Наведите любого агента —
 или скрипт, или себя — на любую сессию, неважно, какой инструмент её записал.
 Одна форма запроса для каждого агента; различия форматов нормализуются внутри
 парсеров.
 
 Даже с **одним** агентом это работает: аудируешь свою же историю Claude (или
-Codex…). Пять форматов — чтобы при смене инструмента история не рвалась, а не
-требование иметь все пять.
+Codex…). Шесть форматов — чтобы при смене инструмента история не рвалась, а не
+требование иметь все шесть.
 
 ### Как источник для RAG
 
@@ -168,7 +169,7 @@ networks»](https://github.com/resources/articles/software-development-with-retr
 
 | Возможность | Одноагентные вьюеры | Кросс-агентные поисковики | `ai-r` |
 |---|---|---|---|
-| Читает логи >1 агента | Нет | Да | Да — Claude, Codex, OpenCode, Antigravity, Pi |
+| Читает логи >1 агента | Нет | Да | Да — Claude, Codex, OpenCode, Antigravity, Pi, ZCode |
 | Программная поверхность | В основном GUI/TUI | В основном TUI/CLI/приложение | **MCP + CLI + Python SDK** |
 | Атрибуция (правка/команда → агент + намерение) | — | Частично | Да — `find-file-edits` / `find-tool-calls` |
 | Реплей аудита (реконструкция правок сессии, без git) | — | Редко | Да — `session_diff` |
@@ -184,7 +185,7 @@ networks»](https://github.com/resources/articles/software-development-with-retr
 
 ## Проверено на деле
 
-`ai-r` уже читает историю собственной разработки — по всем пяти агентам. На нём
+`ai-r` уже читает историю собственной разработки — по всем шести агентам. На нём
 работают реальные инструменты (они живут отдельно, поверх его read-only API):
 
 - **аудитор** — свежий агент холодно проверяет, что предыдущий на самом деле
@@ -203,10 +204,11 @@ networks»](https://github.com/resources/articles/software-development-with-retr
 | Claude Code | `~/.claude/projects/` | JSONL |
 | Codex | `~/.codex/sessions/` | JSONL |
 | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite (авто-детект snap/flatpak) |
-| Antigravity | `~/.gemini/antigravity/brain/` | JSON / markdown brain-директории |
+| Antigravity | `~/.gemini/antigravity*/brain/` + `conversations/*.db` | JSONL + SQLite/protobuf (read-only) |
 | Pi | `~/.pi/agent/sessions/<encoded-cwd>/*.jsonl` | JSONL |
+| ZCode | `~/.zcode/cli/db/db.sqlite` + `rollout/` | SQLite (read-only) + rollout JSONL |
 
-Не ваш агент? Добавить шестого — это **один модуль-парсер**; read-only паттерн
+Не ваш агент? Добавить седьмого — это **один модуль-парсер**; read-only паттерн
 портируется на любой инструмент за минуты. См.
 [CONTRIBUTING.md](./CONTRIBUTING.md).
 
@@ -214,16 +216,18 @@ networks»](https://github.com/resources/articles/software-development-with-retr
 
 `ai-r` даёт одну и ту же силу чтения тремя способами:
 
-- **MCP-сервер** (`ai-r-mcp`) — 15 инструментов через JSON-RPC, так что
+- **MCP-сервер** (`ai-r-mcp`) — 20 инструментов через JSON-RPC, так что
   любой MCP-агент дёргает его напрямую (рекомендуется). По умолчанию — **stdio**;
   опционально — **общий http-сервер** (один тёплый процесс на всех агентов
   вместо роя stdio по процессу на агента), см. дополнение `http` в «Быстром
   старте». Регистрация — см.
   [docs/mcp-registration.md](./docs/mcp-registration.md).
 - **CLI** (`ai-r`) — субкоманды для скриптов и ручного использования
-  (`list` / `read` / `search` / `find-file-edits` / `find-tool-calls` /
-  `file-frequency` / `detect-agent` / `export rounds`). Операторы поиска —
-  [docs/search-operators.md](./docs/search-operators.md).
+  (`list` / `read` / `get-body` / `search` / `find-file-edits` /
+  `find-tool-calls` / `file-frequency` / `stats` / `query` / `plan` /
+  `incidents` / `network` / `quotes` / `audit-brief` / `usage` / `struggle` /
+  `locate` / `detect-agent` / `detect-session` / `proof` / `export rounds`).
+  Операторы поиска — [docs/search-operators.md](./docs/search-operators.md).
 - **Python SDK** (`from ai_r.parsers import ...`) — парсеры, типизированные
   модели `Session`/сообщений и событийные вербы, чтобы строить свои
   инструменты.
@@ -274,8 +278,12 @@ Claude и Antigravity — остальным `jq` не нужен).
 
 Установщик создаёт venv, ставит runtime-пакет, патчит MCP-конфиги для
 **Claude**, **Codex**, **OpenCode**, **Antigravity** (где конфиги существуют),
-ставит CLI-скилл **Pi** и прогоняет смоук-тесты. Именно этого автопатча `uvx`
-не делает — там конфиги правите сами.
+ставит CLI-скилл **Pi** и прогоняет смоук-тесты. Для **ZCode** автопатч
+MCP-конфига не выполняется (его сессии в `~/.zcode/cli/` читаются парсером
+автоматически). Флаг `--no-mcp` (или `AI_R_SKIP_MCP=1`, или маркер
+`~/.config/ai-r/no-mcp`) пропускает автопатч MCP-конфигов, оставляя установку
+CLI и скилла Pi. Именно этого автопатча `uvx` не делает — там конфиги правите
+сами.
 
 Необязательное дополнение — `tokens`: `AI_R_EXTRAS=tokens bash install.sh`
 (или `pip install "ai-r[tokens]"`) добавляет
@@ -314,7 +322,7 @@ Claude и Antigravity — остальным `jq` не нужен).
   перечитывающих корпус (измеренная причина исчерпания RAM). С
   `AI_R_MCP_TRANSPORT=http` вместо роя — **один тёплый сервер** на localhost
   (по умолчанию `127.0.0.1:8756`), общий для всех; systemd-юниты в
-  `packaging/systemd/` дают socket-activation с само-выходом по простою.
+  `packaging/systemd/` дают socket-activation с самовыходом по простою.
 - **Безопасность (fail-closed).** Bind — только loopback. Браузерные атаки
   (DNS-rebinding) отсекает Origin/Host-allowlist SDK (всегда включён для
   loopback). Удалённый доступ требует `AI_R_MCP_ALLOW_REMOTE=1` **и** токена
@@ -323,7 +331,7 @@ Claude и Antigravity — остальным `jq` не нужен).
   клиент шлёт заголовок `Authorization: Bearer <token>`.
 - **Ручки (env):**
   - `AI_R_MCP_PORT` — порт (по умолчанию `8756`).
-  - `AI_R_MCP_IDLE_SEC` — порог само-выхода по простою.
+  - `AI_R_MCP_IDLE_SEC` — порог самовыхода по простою.
   - `AI_R_MCP_HOST` / `AI_R_MCP_ALLOW_REMOTE` — хост bind / разрешить не-loopback.
   - `AI_R_HTTP_TOKEN` — bearer-токен (обязателен для удалённого bind).
   - `AI_R_MCP_STATELESS` — stateless-диспетчер запросов (по умолчанию `1`):
@@ -379,13 +387,13 @@ Claude и Antigravity — остальным `jq` не нужен).
 
 - Словарь методов (вербы + пресеты) — [`docs/methods.md`](./docs/methods.md)
   (англ. SSOT) · [`docs/methods.ru.md`](./docs/methods.ru.md) (рус. зеркало)
-- Приёмочные сценарии (104 e2e) — [`docs/scenarios.md`](./docs/scenarios.md)
+- Приёмочные сценарии (112 e2e) — [`docs/scenarios.md`](./docs/scenarios.md)
 - Архитектура и слои — [`docs/architecture.md`](./docs/architecture.md)
 - Операторы поиска — [`docs/search-operators.md`](./docs/search-operators.md)
 - Регистрация MCP по агентам — [`docs/mcp-registration.md`](./docs/mcp-registration.md)
 - Покрытие парсеров и ограничения — [`docs/parsers.md`](./docs/parsers.md)
 - Безопасность (недоверенное содержимое) — [`docs/security.md`](./docs/security.md)
-- Добавить шестого агента — [`CONTRIBUTING.md`](./CONTRIBUTING.md)
+- Добавить седьмого агента — [`CONTRIBUTING.md`](./CONTRIBUTING.md)
 
 ## Разработка
 
@@ -396,7 +404,7 @@ pip install -e ".[dev]"
 pytest --cov=src/ai_r
 ```
 
-- 1300+ тестов, CI требует покрытие ≥85%
+- 1760+ тестов, CI требует покрытие ≥85%
 - Версионирование: [SemVer](https://semver.org); пока `0.x`, minor-релиз может
   ломать совместимость — где возможно, даётся путь миграции (громкое
   предупреждение об устаревании (deprecation) до удаления); изменения — в

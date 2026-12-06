@@ -54,6 +54,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ai_r._locate_fast import (
     _fast_locate_id,
+    _id_variants,
     _looks_like_id_needle,
     _parallel_scan_agents,
 )
@@ -66,7 +67,7 @@ from ai_r.parsers import (
 from ai_r.redact import merge_redaction_counts, redact_text
 from ai_r.resume import resume_command
 
-__all__ = ["DEFAULT_LIMIT", "locate"]
+__all__ = ["DEFAULT_LIMIT", "_id_variants", "locate"]
 
 
 DEFAULT_LIMIT: int = 10
