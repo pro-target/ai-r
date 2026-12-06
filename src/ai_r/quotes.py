@@ -47,6 +47,7 @@ stay reachable via the event ids.
 from __future__ import annotations
 
 import difflib
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ai_r.events.model import _normalize_rendered_text
@@ -77,10 +78,11 @@ _LOOKBACK_ASSISTANT_TURNS: int = 60
 
 # The source-kind vocabulary — what the quoted text was taken from.  v1:
 # assistant prose only (a user quoting the agent).  ``structured`` (2026-11)
-# is the harness's own record of the selection — the ZCode DB logs the
-# user's annotated quotes as ``conversationQuotes`` on the turn, so those
-# turns skip the verbatim heuristic entirely and no source event is
-# invented.  The ``source_kind`` filter validates against this set.
+# is the harness's own record of the selection — ZCode DB logs
+# ``conversationQuotes`` and Antigravity logs ``@[Quote] is a [Text Block]:``
+# blocks on the turn, so those turns skip the verbatim heuristic entirely and
+# no source event is invented.  The ``source_kind`` filter validates against
+# this set.
 SOURCE_KINDS: frozenset[str] = frozenset({"assistant", "structured"})
 
 # Emitted-string caps (chars) — the preset's token budget.
@@ -88,6 +90,9 @@ _QUOTE_CHARS_CAP = 500
 _COMMENT_CHARS_CAP = 500
 
 _DEFAULT_LIMIT = 50
+_ADDITIONAL_METADATA_BLOCK_RE = re.compile(
+    r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL
+)
 
 
 # --- verbatim matching (exposed for tests) -----------------------------------
@@ -225,10 +230,14 @@ def quotes(
         type="user_turn", scanned_sessions_out=scanned_sessions, **common
     )
     # since/until bound the USER turn only; sources need the whole session, so
-    # the assistant scan drops those two bounds.
-    asst_common = dict(common)
-    asst_common.pop("since"), asst_common.pop("until")
-    asst_events = _query(type="assistant_turn", **asst_common)
+    # the assistant scan drops those two bounds.  Skipped when caller only
+    # wants ``source_kind="structured"``.
+    if source_kind != "structured":
+        asst_common = dict(common)
+        asst_common.pop("since"), asst_common.pop("until")
+        asst_events = _query(type="assistant_turn", **asst_common)
+    else:
+        asst_events = []
 
     title_by_uuid: dict[str, Optional[str]] = {}
     for sessions in scanned_sessions.values():
@@ -272,48 +281,55 @@ def quotes(
             if not isinstance(u_idx, int):
                 continue
             user_text = _text_at(messages, u_idx)
-            # Structured quotes (ZCode 2026-11): the harness itself
-            # recorded the user's annotated selections on the turn —
-            # they take PRIORITY over the heuristic and no source event
-            # is guessed.  Turns without the signal fall through to the
-            # verbatim matching below, unchanged.
+            # Structured quotes (ZCode ``conversationQuotes`` / Antigravity
+            # ``@[Quote]``): the harness itself recorded the user's annotated
+            # selections on the turn — they take PRIORITY over the heuristic
+            # and no source event is guessed.  Turns without the signal fall
+            # through to the verbatim matching below, unchanged.
             msg_obj = messages[u_idx] if 0 <= u_idx < len(messages) else None
             structured = (
                 getattr(msg_obj, "extra", None) or {}
             ).get("conversation_quotes")
             if isinstance(structured, list) and structured:
-                structured_emitted = 0
-                for sq in structured:
-                    if not isinstance(sq, dict):
+                valid_structured = [
+                    sq for sq in structured
+                    if isinstance(sq, dict)
+                    and isinstance(sq.get("text"), str)
+                    and sq.get("text")
+                ]
+                if valid_structured:
+                    if source_kind == "assistant":
+                        # Structured quotes take priority over the verbatim
+                        # heuristic and must not be reclassified as "assistant".
                         continue
-                    quote_text = sq.get("text")
-                    if not (isinstance(quote_text, str) and quote_text):
-                        continue
-                    comment = sq.get("comment")
-                    records.append({
-                        "id": uev.get("id"),
-                        "agent": uev.get("agent"),
-                        "session_id": sid,
-                        "session_title": title_by_uuid.get(sid),
-                        "ts": uev.get("ts"),
-                        "message_index": u_idx,
-                        "source_id": None,
-                        "source_message_index": None,
-                        "source_kind": "structured",
-                        "quote_chars": len(quote_text),
-                        "quote": None,
-                        "comment": None,
-                        "_raw_quote": quote_text,
-                        "_raw_comment": (
-                            comment if isinstance(comment, str) else ""
-                        ),
-                    })
-                    structured_emitted += 1
-                if structured_emitted:
+                    for sq in valid_structured:
+                        quote_text = sq["text"]
+                        comment = sq.get("comment")
+                        records.append({
+                            "id": uev.get("id"),
+                            "agent": uev.get("agent"),
+                            "session_id": sid,
+                            "session_title": title_by_uuid.get(sid),
+                            "ts": uev.get("ts"),
+                            "message_index": u_idx,
+                            "source_id": None,
+                            "source_message_index": None,
+                            "source_kind": "structured",
+                            "quote_chars": len(quote_text),
+                            "quote": None,
+                            "comment": None,
+                            "_raw_quote": quote_text,
+                            "_raw_comment": (
+                                comment if isinstance(comment, str) else ""
+                            ),
+                        })
                     continue
                 # Non-empty ``conversationQuotes`` where EVERY record was
                 # invalid (no usable ``text``) — fall through to the
                 # heuristic rather than dropping the turn entirely.
+            if source_kind == "structured":
+                continue
+            user_text = _ADDITIONAL_METADATA_BLOCK_RE.sub("", user_text)
             if len(user_text) < MIN_QUOTE_CHARS:
                 continue
             # Preceding assistant turns, nearest first, within the window.

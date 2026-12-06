@@ -52,7 +52,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ai_r.parsers import PARSERS, Session, cached_list_sessions, iso, target_agents
+from ai_r._locate_fast import (
+    _fast_locate_id,
+    _id_variants,
+    _looks_like_id_needle,
+    _match_kind,
+    _parallel_scan_agents,
+)
+from ai_r.parsers import (
+    Session,
+    cached_list_sessions,
+    iso,
+    target_agents,
+)
 from ai_r.redact import merge_redaction_counts, redact_text
 from ai_r.resume import resume_command
 
@@ -88,49 +100,6 @@ def _sort_ts(session: Session) -> float:
         return date.replace(tzinfo=timezone.utc).timestamp()
     except (OSError, OverflowError, ValueError):
         return 0.0
-
-
-# How many leading ``<token>_`` segments may be stripped when building id
-# variants.  Covers every known prefixed id shape in one bound: zcode main
-# sessions (``sess_<uuid>``) strip one, zcode subagent rollouts
-# (``sess_subagent_agent_<uuid>``) strip three, opencode (``ses_…``) one.
-_ID_VARIANT_MAX_STRIP = 3
-
-
-def _id_variants(value: str) -> tuple[str, ...]:
-    """``value`` plus its leading ``<token>_``-stripped forms (D1).
-
-    Some agents store ids with a harness prefix (zcode/opencode
-    ``sess_…``); a caller holding the bare uuid/prefix must still match.
-    Each variant is an exact segment-prefix of the stored id, so this
-    stays an *id* match — never a loose substring.  Ids without ``_``
-    (claude/codex hex) yield the single unchanged form.
-    """
-    out = [value]
-    current = value
-    for _ in range(_ID_VARIANT_MAX_STRIP):
-        head, sep, tail = current.partition("_")
-        if not sep or not tail:
-            break
-        out.append(tail)
-        current = tail
-    return tuple(out)
-
-
-def _match_kind(session: Session, needle_l: str) -> Optional[str]:
-    """``"id"`` / ``"title"`` when ``session`` matches, else ``None``."""
-    needles = _id_variants(needle_l)
-    for variant in _id_variants(session.uuid.lower()):
-        if any(variant.startswith(needle) for needle in needles):
-            return "id"
-    stem = Path(str(session.path)).stem.lower()
-    for variant in _id_variants(stem):
-        if any(variant.startswith(needle) for needle in needles):
-            return "id"
-    title = (session.title or "").lower()
-    if needle_l in title:
-        return "title"
-    return None
 
 
 def _record(session: Session, match: str, redact: bool,
@@ -311,21 +280,20 @@ def locate(
     needle_l = needle.strip().lower()
     redactions: dict[str, int] = {}
 
-    # Candidates: the SAME per-parser inventory list_sessions walks — no new
-    # scanning code, one enumeration kept for match + suggestions + diagnostics.
+    # Fast O(1)/glob/index path for UUID / id-prefix needles before walking
+    # every corpus.  Falls through to the parallel full scan when the needle is
+    # a title substring or the fast path finds no id matches (also populates
+    # suggestions + diagnostics on zero matches).
+    targets = target_agents(agent)
     scanned_sessions: Dict[str, List[Session]] = {}
     matched: List[Tuple[Session, str]] = []
-    for agent_name in target_agents(agent):
-        parser = PARSERS[agent_name]
-        try:
-            sessions = cached_list_sessions(agent_name, parser)
-        except (OSError, ValueError):
-            sessions = []
-        scanned_sessions[agent_name.value.lower()] = sessions
-        for session in sessions:
-            kind = _match_kind(session, needle_l)
-            if kind is not None:
-                matched.append((session, kind))
+    if _looks_like_id_needle(needle_l):
+        matched = _fast_locate_id(targets, needle_l)
+
+    if not matched:
+        scanned_sessions, matched = _parallel_scan_agents(
+            targets, needle_l, cached_list_sessions
+        )
 
     # Rank: last activity (mtime) descending — newest first; id ties break
     # deterministically by uuid.
