@@ -17,7 +17,7 @@ Each line is a JSON object with one of the following ``type`` values:
   (the raw user prompt text lives here, not in response_item). System-noise
   prefixes (``<permissions``, ``<system-reminder>``, ``<command-message>``,
   ``## Apps``) are filtered out before projection.
-* ``"custom_tool_call"`` and friends — non-message noise, skipped.
+* ``"custom_tool_call"`` and ``custom_tool_call_output`` inside response_item carry raw tool input and results.
 
 User-text dedup across ``response_item`` and ``event_msg`` uses the first
 ``$AI_R_DEDUP_KEY_LEN`` chars (default 256) as the seen-set key.
@@ -39,7 +39,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 from ._common import (
     _is_valid_uuid,
@@ -132,6 +132,67 @@ def _is_system_noise(text: str) -> bool:
     )
 
 
+def _is_workspace_context(payload: dict) -> bool:
+    """Match the two injected parts only. A pasted heading or extra prompt stays."""
+    if payload.get("type") != "message" or payload.get("role") != "user":
+        return False
+    parts = payload.get("content")
+    if not isinstance(parts, list) or len(parts) != 2:
+        return False
+    if not all(isinstance(p, dict) and p.get("type") == "input_text" for p in parts):
+        return False
+    rules, env = (p.get("text") for p in parts)
+    return (
+        isinstance(rules, str) and isinstance(env, str)
+        and rules.startswith("# AGENTS.md instructions for ")
+        and "<INSTRUCTIONS>" in rules and rules.rstrip().endswith("</INSTRUCTIONS>")
+        and env.startswith("<environment_context>") and env.rstrip().endswith("</environment_context>")
+    )
+
+
+def _parent_id(payload: dict) -> Optional[str]:
+    parent_val = payload.get("parent_thread_id")
+    if not isinstance(parent_val, str) or not parent_val:
+        source = payload.get("source")
+        spawn = (
+            source.get("subagent", {}).get("thread_spawn", {})
+            if isinstance(source, dict)
+            and isinstance(source.get("subagent"), dict)
+            else {}
+        )
+        parent_val = (
+            spawn.get("parent_thread_id")
+            if isinstance(spawn, dict) else None
+        )
+    return parent_val if isinstance(parent_val, str) and parent_val else None
+
+
+def _session_records(path: Path) -> Iterator[dict]:
+    """Share the same session view across metadata, messages and usage."""
+    # Full-history forks prepend a child header directly to the copied
+    # parent rollout. Do not infer a fork from parent_id alone (fresh
+    # children also carry it). Truncated copies have no proven child work.
+    child = parent = None
+    inherited = False
+    for index, record in enumerate(iter_jsonl_records(path)):
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        kind = record.get("type")
+        if index == 0 and kind == "session_meta":
+            child, parent = payload.get("id"), _parent_id(payload)
+        elif index == 1 and kind == "session_meta" and child and parent:
+            inherited = payload.get("id") == parent and child != parent
+        if inherited:
+            if (kind == "event_msg" and payload.get("type") == "thread_settings_applied"
+                    and payload.get("thread_id") == child):
+                inherited = False
+            continue
+        if kind == "response_item" and _is_workspace_context(payload):
+            continue
+        yield record
+
+
 def _scan_file(jsonl_path: Path) -> Optional[Session]:
     """Parse a Codex rollout file into a :class:`Session`."""
     uuid: Optional[str] = None
@@ -146,7 +207,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
     # (Codex records the model per turn, not per message) → ``Session.models``.
     models: List[str] = []
 
-    for record in iter_jsonl_records(jsonl_path):
+    for record in _session_records(jsonl_path):
         line_ts = _parse_iso_timestamp(record.get("timestamp", ""))
         if line_ts is not None:
             timestamp = line_ts
@@ -188,20 +249,8 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
             # so read both (flat wins when present).
             if payload.get("thread_source") == "subagent":
                 is_subagent = True
-            parent_val = payload.get("parent_thread_id")
-            if not isinstance(parent_val, str) or not parent_val:
-                source = payload.get("source")
-                spawn = (
-                    source.get("subagent", {}).get("thread_spawn", {})
-                    if isinstance(source, dict)
-                    and isinstance(source.get("subagent"), dict)
-                    else {}
-                )
-                parent_val = (
-                    spawn.get("parent_thread_id")
-                    if isinstance(spawn, dict) else None
-                )
-            if isinstance(parent_val, str) and parent_val:
+            parent_val = _parent_id(payload)
+            if parent_val:
                 parent_uuid = parent_val
                 is_subagent = True
             continue
@@ -400,7 +449,7 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
     # assistant item until the next ``turn_context`` was produced by it.
     # ``None`` until the first ``turn_context`` (honest absence).
     current_model: Optional[str] = None
-    for record in iter_jsonl_records(path):
+    for record in _session_records(path):
         rec_type = record.get("type")
         payload = record.get("payload") or {}
         if not isinstance(payload, dict):
@@ -438,9 +487,10 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                         else ()
                     ),
                 ))
-            elif ptype in ("function_call", "local_shell_call"):
+            elif ptype in ("function_call", "local_shell_call", "custom_tool_call"):
                 name = payload.get("name") or ptype
-                arguments = payload.get("arguments", "")
+                input_key = "input" if ptype == "custom_tool_call" else "arguments"
+                arguments = payload.get(input_key, "")
                 if isinstance(arguments, str):
                     input_str = arguments
                 else:
@@ -528,7 +578,7 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                         model=current_model,
                     )
                 )
-            elif ptype in ("function_call_output", "local_shell_call_output"):
+            elif ptype in ("function_call_output", "local_shell_call_output", "custom_tool_call_output"):
                 output = payload.get("output", "")
                 if not isinstance(output, str):
                     try:
@@ -611,7 +661,7 @@ def read_token_usage(
     """
     path, _ = _find_session_file(uuid, base_dir)
     last_usage: Optional[dict] = None
-    for record in iter_jsonl_records(path):
+    for record in _session_records(path):
         if record.get("type") != "event_msg":
             continue
         payload = record.get("payload")

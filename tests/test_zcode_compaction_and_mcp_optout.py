@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -318,3 +319,24 @@ def test_install_sh_dry_run_accepts_no_mcp_in_any_position(
     for cfg_path, original in snapshots.items():
         assert cfg_path.read_text(encoding="utf-8") == original
     assert not list(home.rglob("*.bak.*"))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_codex177_installer_config(tmp_path: Path, existing: bool) -> None:
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    original = 'model = "example"\n'
+    if existing:
+        original += '[mcp_servers.ai-r]\ncommand = "custom"\nenabled = false\n'
+    config.write_text(original)
+    env = dict(os.environ, HOME=str(tmp_path), AI_R_SKIP_MCP="0", AI_R_CMD="ai-r-mcp")
+    subprocess.run(
+        ["bash", str(REPO_ROOT / "install" / "agent-configs.sh")],
+        env=env, capture_output=True, check=True,
+    )
+    installed = config.read_text()
+    if existing:
+        assert installed == original
+    else:
+        assert installed.startswith(original)
+        assert tomllib.loads(installed)["mcp_servers"]["ai-r"] == {"command": "ai-r-mcp", "args": []}

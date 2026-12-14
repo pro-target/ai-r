@@ -517,3 +517,64 @@ def test_reasoning_without_summary_is_skipped(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert codex._extract_messages_from_rollout(rollout) == []
+
+
+@pytest.mark.parametrize("name,body", [("exec", "text(42)"), ("apply_patch", "*** Begin Patch\n*** End Patch")])
+def test_codex177_custom_tool(tmp_path: Path, name: str, body: str) -> None:
+    path = tmp_path / "rollout-custom.jsonl"
+    rows = [
+        {"type": "session_meta", "payload": {"id": "custom"}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "name": name, "input": body}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": "OK"}},
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    call, result = codex.read_messages("custom", str(tmp_path))
+    assert call.tool_use == ({"name": name, "input": body},)
+    assert result.tool_result == ({"content": "OK", "is_error": False},)
+
+
+def _user_record(*texts: str) -> dict:
+    parts = [{"type": "input_text", "text": text} for text in texts]
+    return {"type": "response_item", "payload": {"type": "message", "role": "user", "content": parts}}
+
+
+def test_codex177_context_is_not_a_user_request(tmp_path: Path) -> None:
+    path = tmp_path / "rollout-context.jsonl"
+    instructions = "# AGENTS.md instructions for /work\n<INSTRUCTIONS>\nRules\n</INSTRUCTIONS>"
+    environment = "<environment_context>\n<cwd>/work</cwd>\n</environment_context>"
+    rows = [
+        {"type": "session_meta", "payload": {"id": "context"}},
+        _user_record(instructions, environment),
+        _user_record("go"),
+        _user_record(instructions),
+        _user_record(instructions, environment, "Explain this"),
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    messages = codex.read_messages("context", str(tmp_path))
+    assert [m.text for m in messages] == ["go", instructions, f"{instructions}\n{environment}\nExplain this"]
+    assert codex.read_session("context", str(tmp_path)).message_count == 3
+
+
+@pytest.mark.parametrize("forked", [True, False])
+def test_codex177_child_owns_only_its_calls(tmp_path: Path, forked: bool) -> None:
+    path = tmp_path / "rollout-child.jsonl"
+    rows = [{"type": "session_meta", "payload": {"id": "child", "parent_thread_id": "parent"}}]
+    if forked:
+        rows.extend([
+            {"type": "session_meta", "payload": {"id": "parent"}},
+            {"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_id": "parent"}},
+            _user_record("Parent question"),
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec"}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": "old"}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "spawn_agent"}},
+            {"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_id": "child"}},
+        ])
+    rows.extend([
+        _user_record("Child question"),
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch"}},
+    ])
+    path.write_text("\n".join(map(json.dumps, rows)))
+    messages = codex.read_messages("child", str(tmp_path))
+    assert [m.role for m in messages] == ["user", "assistant"]
+    assert messages[-1].tool_use[0]["name"] == "apply_patch"
+    assert codex.read_session("child", str(tmp_path)).title == "Child question"

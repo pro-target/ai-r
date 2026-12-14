@@ -134,7 +134,6 @@ patch_codex() {
         printf '[mcp_servers.ai-r]\n'
         printf 'command = %s\n' "$quoted_cmd"
         printf 'args = []\n'
-        printf 'description = "ai-r: read/list/search local agent sessions"\n'
     } >> "$file"
     log "Codex:     added [mcp_servers.ai-r]"
 }
