@@ -179,14 +179,16 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
     models: List[str] = []
 
     for record in _session_records(jsonl_path):
-        line_ts = _parse_iso_timestamp(record.get("timestamp", ""))
-        if line_ts is not None:
-            timestamp = line_ts
-
         rec_type = record.get("type")
         payload = record.get("payload") or {}
         if not isinstance(payload, dict):
             continue
+        # Applying desktop settings can append to a completed rollout.
+        if rec_type == "event_msg" and payload.get("type") == "thread_settings_applied":
+            continue
+        line_ts = _parse_iso_timestamp(record.get("timestamp", ""))
+        if line_ts is not None:
+            timestamp = line_ts
 
         if rec_type == "turn_context":
             model = payload.get("model")
