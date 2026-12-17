@@ -2,8 +2,8 @@
 # ai-r
 
 [![CI](https://github.com/pro-target/ai-r/workflows/CI/badge.svg)](https://github.com/pro-target/ai-r/actions)
-[![coverage](https://img.shields.io/badge/coverage-92%25-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
-[![tests](https://img.shields.io/badge/tests-1300+-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
+[![coverage](https://img.shields.io/badge/coverage-90%25-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
+[![tests](https://img.shields.io/badge/tests-1895+-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
@@ -11,18 +11,17 @@
 
 **An agent reported "done." There's nothing to check it against.**
 
-`ai-r` reads the session history of any of the five coding agents and lets a
-fresh agent cold-check what `git` can't answer:
+`ai-r` reads the session history of any of the six coding agents and lets a
+fresh agent check what `git` can't tell you.
 
-- did it lie, did it break anything — did it keep its word, did it run anything
-  dangerous (and roll it back if it did), what it actually changed, what it cost;
-- why it went that way — under which plan, with what intent, and whose hand was
-  behind the edit.
+- Did the agent keep its word? Did it run any risky commands, and how did
+  it respond? What did it actually change, and what did it cost?
+- Who made each edit, under which plan, and with what intent?
 
-> Across our own corpus — 1600+ sessions of five agents in 20+ projects — that's
-> how we found 312 risky commands (`rm -rf`, `curl|sh`, `git push --force`): the
-> agent caught and rolled back two itself; the other 310 ran silently — `git`
-> won't show them.
+> Before adding ZCode, we examined 1600+ sessions from five agents across
+> 20+ projects and found 312 potentially risky commands (`rm -rf`, `curl|sh`,
+> `git push --force`). In two cases, the following messages included signs of
+> regret or an apology. To verify a rollback, check what the agent did next.
 
 `git` shows **what** made it into the code; `ai-r` shows whether you can trust
 **how** the agent got there. Read-only: no LLM calls, no network.
@@ -62,18 +61,18 @@ ai-r find-file-edits auth.py --since 2026-06-01
   what request.
 
 One cause: every agent writes its history **its own way** — Claude and Codex in
-JSONL, OpenCode in SQLite, Antigravity in "brain" directories, Pi in
-per-project JSONL. Five formats, five layouts — together they don't reconcile.
+JSONL, OpenCode in SQLite, ZCode in SQLite and rollout JSONL, Antigravity
+in "brain" directories and SQLite, and Pi in per-project JSONL. Each of the
+six agents uses its own format and directory layout.
 
 ## The promise
 
-`ai-r` folds all five into **one read-only interface**. Point any agent — or a
+`ai-r` folds all six into **one read-only interface**. Point any agent — or a
 script, or yourself — at any session, no matter which tool recorded it. One
 query shape per agent; format differences are normalized inside the parsers.
 
-Even with a **single** agent it works: you audit your own Claude history (or
-Codex…). The five formats are so your history doesn't break when you switch
-tools — not a requirement to have all five.
+It works with **a single agent** too. You can audit your own Claude or
+Codex history today and keep access to it if you switch tools later.
 
 ### As a source for RAG
 
@@ -98,14 +97,18 @@ networks."](https://github.com/resources/articles/software-development-with-retr
 
 Each item is a trust question from the first screen and the verb that answers it:
 
+- **What did the user actually write?** In one Codex session, 18 messages
+  had the user role. `dossier` classified eight as human and nine as
+  system-generated. The origin of one message was unclear.
+  [How to check the result](./docs/examples/showcase-gallery.md#18-which-messages-did-a-human-write--queryorigin-and-dossier).
 - **Did it keep its word — plan vs. reality.** Pulls the final plan (separate
   from the discarded `dropped_drafts`) and checks it against what actually made
   it into the edits — catching "did X per plan Y" where Y is no longer that
   plan. (`plan`, `session_diff`)
-- **Did it run anything dangerous — and roll it back.** Flags risky commands
-  (`rm -rf`, `curl|sh`, `git push --force`) and, from the turns that follow,
-  sees whether the agent caught it and rolled back — or it passed silently.
-  (`incidents`, `query tool_kind=bash`)
+- **How did the agent respond to a risky command?** `incidents` flags
+  potentially dangerous calls and looks for signs of regret or an apology
+  in the following messages. Use `query` with `tool_kind=bash` to inspect
+  subsequent commands.
 - **What it actually changed, and by whose hand.** Any edit or call → the agent
   that made it, plus the request that triggered it; including edits made through
   the shell (`> file` under codex) that a plain diff misses.
@@ -126,11 +129,9 @@ Deterministically, with no second LLM guessing — and honest about the edges:
 - **dangerous command** — a pattern over the call string (`rm -rf`, `curl|sh`,
   `git push --force`, …). Anything obfuscated (`exec(input())`) the pattern
   won't catch — that's a declared boundary, not a silent miss.
-- **rollback** — marked "confirmed" ONLY when a regret/apology marker from the
-  agent sits nearby (within the window of following turns; the marker itself is a
-  bilingual ru/en pattern, not an LLM sentiment call). No marker → it stays an
-  unconfirmed candidate: `ai-r` **won't infer a silent rollback**, it honestly
-  says "not confirmed".
+- **reaction to a command** — `confirmed: true` means a Russian or English
+  pattern for regret or an apology matched a subsequent message. The match
+  alone does not establish that the agent reversed the change.
 - **lied about the plan** — `ai-r` doesn't decide for you. It lays the plan
   entity next to the session's reconstructed edits (`session_diff`) — the
   mismatch is visible to you or a reviewing agent. That's evidence assembly, not
@@ -176,7 +177,7 @@ the primary surface.
 
 | Capability | Single-agent viewers | Cross-agent search tools | `ai-r` |
 |---|---|---|---|
-| Reads >1 agent's logs | No | Yes | Yes — Claude, Codex, OpenCode, Antigravity, Pi |
+| Reads >1 agent's logs | No | Yes | Yes — Claude, Codex, OpenCode, Antigravity, Pi, ZCode |
 | Programmatic surface | Mostly GUI/TUI | Mostly TUI/CLI/app | **MCP + CLI + Python SDK** |
 | Attribution (edit/command → agent + intent) | — | Partial | Yes — `find-file-edits` / `find-tool-calls` |
 | Audit replay (reconstruct a session's changes, no git) | — | Rarely | Yes — `session_diff` |
@@ -192,7 +193,7 @@ consumption.
 
 ## Proven in practice
 
-`ai-r` already reads its own development history — across all five agents. Real
+`ai-r` already reads its own development history — across all six agents. Real
 tools run on it (they live separately, on top of its read-only API):
 
 - **auditor** — a fresh agent coldly checks what the previous one actually did
@@ -211,25 +212,28 @@ returns data.
 | Claude Code | `~/.claude/projects/` | JSONL |
 | Codex | `~/.codex/sessions/` | JSONL |
 | OpenCode | `~/.local/share/opencode/opencode.db` | SQLite (snap/flatpak auto-detect) |
-| Antigravity | `~/.gemini/antigravity/brain/` | JSON / markdown brain directories |
+| Antigravity | `~/.gemini/antigravity*/brain/` + `conversations/*.db` | JSONL + SQLite/protobuf (read-only) |
 | Pi | `~/.pi/agent/sessions/<encoded-cwd>/*.jsonl` | JSONL |
+| ZCode | `~/.zcode/cli/db/db.sqlite` + `rollout/` | SQLite (read-only) + rollout JSONL |
 
-Not your agent? Adding a sixth is **one parser module**; the read-only pattern
+Not your agent? Adding a seventh is **one parser module**; the read-only pattern
 ports to any tool in minutes. See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## Surfaces
 
 `ai-r` gives the same reading power three ways:
 
-- **MCP server** (`ai-r-mcp`) — 15 tools over JSON-RPC, so any MCP agent
+- **MCP server** (`ai-r-mcp`) — 21 tools over JSON-RPC, so any MCP agent
   calls it directly (recommended). Default is **stdio**; optionally a **shared
   http server** (one warm process for all agents instead of a per-agent stdio
   swarm), see the `http` extra under Quick start. Registration — see
   [docs/mcp-registration.md](./docs/mcp-registration.md).
-- **CLI** (`ai-r`) — subcommands for scripts and manual use (`list` / `read` /
-  `search` / `find-file-edits` / `find-tool-calls` / `file-frequency` /
-  `detect-agent` / `export rounds`). Search operators —
-  [docs/search-operators.md](./docs/search-operators.md).
+- **CLI** (`ai-r`) — subcommands for scripts and manual use
+  (`list` / `read` / `get-body` / `search` / `find-file-edits` /
+  `find-tool-calls` / `file-frequency` / `stats` / `query` / `plan` /
+  `incidents` / `network` / `quotes` / `audit-brief` / `dossier` / `usage` /
+  `struggle` / `locate` / `detect-agent` / `detect-session` / `proof` /
+  `export rounds`). See [search operators](./docs/search-operators.md).
 - **Python SDK** (`from ai_r.parsers import ...`) — parsers, typed
   `Session`/message models, and the event verbs, to build your own tools.
 
@@ -277,8 +281,11 @@ cd ~/dev/ai-r && bash install.sh
 
 The installer creates a venv, installs the runtime package, patches MCP configs
 for **Claude**, **Codex**, **OpenCode**, **Antigravity** (where the configs
-exist), installs the **Pi** CLI skill, and runs smoke tests. That auto-patch is
-exactly what `uvx` doesn't do — there you edit the configs yourself.
+exist), installs the **Pi** CLI skill, and runs smoke tests. The installer
+leaves **ZCode** MCP settings unchanged. The parser discovers its sessions
+under `~/.zcode/cli/` automatically. To skip MCP configuration while still
+installing the CLI and Pi skill, pass `--no-mcp`, set `AI_R_SKIP_MCP=1`, or
+create `~/.config/ai-r/no-mcp`. With `uvx`, configure MCP manually.
 
 Optional extra — `tokens`: `AI_R_EXTRAS=tokens bash install.sh` (or
 `pip install "ai-r[tokens]"`) adds [tiktoken](https://github.com/openai/tiktoken)
@@ -390,13 +397,13 @@ A gallery of real examples — one per capability (error analysis, dangerous com
 
 - Method vocabulary (verbs + presets) — [`docs/methods.md`](./docs/methods.md)
   (English SSOT) · [`docs/methods.ru.md`](./docs/methods.ru.md) (Russian mirror)
-- Acceptance scenarios (104 e2e) — [`docs/scenarios.md`](./docs/scenarios.md)
+- Acceptance scenarios (114 e2e) — [`docs/scenarios.md`](./docs/scenarios.md)
 - Architecture & layering — [`docs/architecture.md`](./docs/architecture.md)
 - Search operators — [`docs/search-operators.md`](./docs/search-operators.md)
 - Per-agent MCP registration — [`docs/mcp-registration.md`](./docs/mcp-registration.md)
 - Parser coverage & limitations — [`docs/parsers.md`](./docs/parsers.md)
 - Security (untrusted content) — [`docs/security.md`](./docs/security.md)
-- Add a sixth agent — [`CONTRIBUTING.md`](./CONTRIBUTING.md)
+- Add a seventh agent — [`CONTRIBUTING.md`](./CONTRIBUTING.md)
 
 ## Development
 
@@ -407,7 +414,7 @@ pip install -e ".[dev]"
 pytest --cov=src/ai_r
 ```
 
-- 1300+ tests, CI requires ≥85% coverage
+- 1895+ tests, CI requires ≥85% coverage
 - Versioning: [SemVer](https://semver.org); while on `0.x`, a minor release may
   break compatibility — where possible a migration path is given (a loud
   deprecation warning before removal); changes land in
