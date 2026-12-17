@@ -23,7 +23,6 @@ from ai_r.cli.shared import (
 )
 from ai_r.parsers import PARSERS as _PARSERS, target_agents as _target_agents
 from ai_r.parsers._common import (
-    _cached_agent_sessions,
     _parse_iso_timestamp,
     project_dir_matches,
 )
@@ -122,22 +121,16 @@ def _run_list(args: argparse.Namespace) -> int:
     kind = getattr(args, "kind", None)
     noise = getattr(args, "noise", "include")
 
+    # A one-shot command cannot reuse the process-local inventory cache.
     if len(targets) > 1:
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
             futures = [
-                pool.submit(
-                    _cached_agent_sessions,
-                    agent_name.value,
-                    _PARSERS[agent_name],
-                )
+                pool.submit(_PARSERS[agent_name].list_sessions)
                 for agent_name in targets
             ]
             per_agent = [fut.result() for fut in futures]
     else:
-        per_agent = [
-            _cached_agent_sessions(agent_name.value, _PARSERS[agent_name])
-            for agent_name in targets
-        ]
+        per_agent = [_PARSERS[agent_name].list_sessions() for agent_name in targets]
 
     summaries: List[dict[str, Any]] = []
     for agent_sessions in per_agent:

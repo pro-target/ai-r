@@ -1867,3 +1867,14 @@ def test_find_tool_calls_unknown_session_diagnostic(
     assert res["count"] == 0
     joined = " ".join(res["diagnostics"]["hints"])
     assert "ftc-missing" in joined
+
+
+def test_single_session_skips_inventory(tmp_sessions_dir, monkeypatch):
+    from ai_r.parsers import claude
+
+    _write_claude_tool_session(
+        tmp_sessions_dir, "direct", user_text="go", tool_name="Read", tool_input={}
+    )
+    monkeypatch.setattr(claude, "list_sessions", lambda: pytest.fail("full inventory"))
+    result = find_tool_calls(agent="claude", session="direct", tool_name="Read")
+    assert result["count"] == 1

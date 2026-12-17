@@ -157,7 +157,8 @@ class Message:
             input serialized to a string (JSON for structured inputs).
             May additionally carry ``"tool_use_id": str`` when the source
             format exposes a stable call id (Claude ``tool_use.id``,
-            OpenCode ``callID``, Antigravity deterministic positional
+            Codex ``call_id``, Pi ``toolCallId``, OpenCode ``callID``,
+            Antigravity deterministic positional
             ``ag-step-<step>-<k>``) so the event layer can correlate the
             call with its result; absent otherwise.
         tool_result: Tuple of ``{"content": str, "is_error": bool}`` dicts
@@ -168,9 +169,8 @@ class Message:
             ``toolUseResult: "Error: …"``), OpenCode
             (``state.status == "error"``), and Antigravity
             (``MODEL/GENERIC`` ``status in ("ERROR", "INVALID")`` or
-            non-empty ``error``); for Codex and Pi no per-result error
-            flag exists in the source records, so it is best-effort and
-            defaults to ``False`` there.  May also carry
+            non-empty ``error``); Pi uses ``isError``. Codex checks runtime
+            headers and explicit flags, defaulting to ``False``.  May also carry
             ``"tool_use_id": str`` mirroring the ``tool_use`` id when the
             format exposes one, enabling call↔result correlation.
         qa: Tuple of ``{"question": str, "options": tuple[str, ...],

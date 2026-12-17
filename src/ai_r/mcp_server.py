@@ -1651,7 +1651,7 @@ def find_tool_calls(
     selects output truncation — ``"head"``/``"tail"``/``"smart"``;
     ``None`` is adaptive (``"smart"`` on errors, ``"head"`` otherwise).
     Each record also carries ``is_error_reliable`` (``True`` for
-    Claude/OpenCode/ZCode/Antigravity) plus the wrapper-aware classification: ``tool_kind``
+    Claude/OpenCode/ZCode/Antigravity/Pi) plus the wrapper-aware classification: ``tool_kind``
     (``edit``/``write``/``read``/``bash``/``task``/``skill``/``mcp``/
     ``web``/``other``) and ``tool_resolved`` — the real name under a
     Skill/Task/MCP wrapper (subagent type, skill name, or
@@ -1760,7 +1760,7 @@ def session_stats(
     ``{input, output, reasoning, cache_read, cache_write, total, exact,
     estimated, unknown}``.  Per session the numbers are *exact* where the
     agent's own files record usage (Claude ``message.usage``, Codex
-    ``token_count``, OpenCode/ZCode ``message.data.tokens``, Pi ``usage``,
+    ``token_count`` reconciled after compaction, OpenCode/ZCode ``message.data.tokens``, Pi ``usage``,
     Antigravity v1.5+ ``transcript_full.jsonl``); a session without a
     recorded signal (e.g. legacy Antigravity ``overview.txt``) gets a
     transcript-volume **estimate** — tokenized with the optional

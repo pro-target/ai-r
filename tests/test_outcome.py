@@ -178,7 +178,7 @@ def test_antigravity_error_flag_is_reliable() -> None:
 
 def test_unreliable_agent_no_words_is_unknown() -> None:
     msgs = _results(total=8, errors=8) + [_user("продолжай дальше")]
-    out = session_outcome(msgs, AgentName.PI)
+    out = session_outcome(msgs, AgentName.CODEX)
     assert out["status"] == "unknown"
     assert out["error_rate"] is None
 

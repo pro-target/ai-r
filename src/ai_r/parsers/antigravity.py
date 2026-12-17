@@ -129,6 +129,9 @@ _ERROR_RECORD_TYPES: frozenset[str] = frozenset({
     "ERROR_MESSAGE",
 })
 
+_MAILBOX_HEADER_RE = re.compile(
+    r"^\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=", re.MULTILINE
+)
 _SYSTEM_ERROR_MARKERS: tuple[str, ...] = (
     "resource_exhausted",
     "code 429",
@@ -1444,6 +1447,13 @@ def _extract_system_error_text(record: dict) -> Optional[str]:
     elif is_system:
         has_err_status = isinstance(status, str) and status in ("ERROR", "INVALID")
         is_envelope = "[Message]" in content_str[:200] or "Plan mode is " in content_str[:200]
+        header = _MAILBOX_HEADER_RE.search(content_str) if is_envelope else None
+        if header and header.group(1) == "system":
+            content_body = content_str[header.end():].lower()
+            if content_body.startswith("the subagent ") and (
+                "stalled" in content_body or any(m in content_body for m in _SYSTEM_ERROR_MARKERS)
+            ):
+                return content_str
         low = content_str.lower()
         has_quota_marker = (
             bool(content_str)

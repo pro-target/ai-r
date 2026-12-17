@@ -132,6 +132,9 @@ def canonical_user_text(msg: Any) -> Tuple[str, dict[str, Any]]:
 
     if conv_quotes:
         part_kinds.append("conversation_quote")
+    # Inline selections already occur in the raw turn. Appending them again
+    # would invalidate proof tokens minted before the parser exposed them.
+    if conv_quotes and not (isinstance(extra, dict) and extra.get("conversation_quotes_inline")):
         for q in conv_quotes:
             qt = _norm(q.get("text"))
             qc = _norm(q.get("comment"))

@@ -33,6 +33,7 @@ from typing import Any, List, Optional, Tuple
 from ._common import (
     _is_valid_uuid,
     _normalise_title,
+    _tool_link,
     fold_orphan_thinking,
     iter_jsonl_records,
 )
@@ -387,7 +388,7 @@ def _pi_extract_message(
                         input_str = json.dumps(args, ensure_ascii=False)
                     except (TypeError, ValueError):
                         input_str = str(args)
-                tool_use.append({"name": name, "input": input_str})
+                tool_use.append({"name": name, "input": input_str, **_tool_link(part.get("id"))})
             elif part_type == "thinking":
                 # Marked reasoning: the plaintext lives in the ``thinking``
                 # key (``text`` accepted for forward-compatibility, same
@@ -424,9 +425,8 @@ def _pi_extract_message(
         return Message(
             role="tool",
             text="",
-            # Pi ``toolResult`` records carry no error flag, so ``is_error``
-            # is best-effort and defaults False (absent signal).
-            tool_result=({"content": result_text, "is_error": False},),
+            tool_result=({"content": result_text, "is_error": message.get("isError") is True,
+                          **_tool_link(message.get("toolCallId"))},),
             timestamp=timestamp,
         )
     return None

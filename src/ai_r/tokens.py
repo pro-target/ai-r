@@ -13,8 +13,8 @@ Three honest tiers, per session (never mixed, never guessed):
    * **Claude** — per-API-call ``message.usage`` on assistant JSONL records
      (deduplicated by ``(message.id, requestId)`` — streamed responses write
      one record per content block, all carrying the same usage).
-   * **Codex** — the LAST ``token_count`` event's cumulative
-     ``info.total_token_usage``.
+   * **Codex** — the cumulative counter reconciled after compaction
+     against unique responses from the same thread.
    * **OpenCode** — per-assistant-message ``tokens`` blocks in the
      ``message.data`` JSON of the SQLite DB.
    * **Pi** — per-assistant-message ``usage`` blocks in the session JSONL.

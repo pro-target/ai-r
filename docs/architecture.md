@@ -91,9 +91,33 @@ Path resolution per agent:
 | OpenCode | `~/.local/share/opencode/opencode.db` (or snap variants) |
 | Antigravity | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-backup}/brain/<uuid>/` + `conversations/<uuid>.db` (`.pb` / `conversation_summaries.db` / `subagents/<uuid>.json` fallbacks, dedup by `uuid`) |
 | Pi | `~/.pi/agent/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl` |
+| ZCode | `~/.zcode/cli/db/db.sqlite` and rollout files |
 
 The `Session` and `Message` models are shared; see
 [`src/ai_r/parsers/models.py`](../src/ai_r/parsers/models.py).
+
+### Session boundaries and tool results
+
+The Codex parser skips inherited history only after matching the child and
+parent headers. Child events start at the child's settings marker. Only one
+opposite-format mirror of the same full user text is suppressed per pair.
+Inline selections remain part of the original text for proof verification.
+After compaction, Codex reconciles unique local `response_id` usage with
+`thread_token_usage` before replacing a short cumulative snapshot. Conflicts
+without corroboration fall back to a labeled estimate or unknown. Legacy
+logs without request records retain the cumulative counter. Guardian usage
+and other threads are excluded.
+Agent messages and task failures carry their native type in message metadata.
+
+Codex and Pi use the shared `_tool_link` helper for both sides of a tool
+exchange. The event layer and `find_tool_calls` join on `tool_use_id`.
+A single-agent, single-session lookup reads the session directly. Empty
+results retain corpus diagnostics. One-shot CLI listings skip the process-local
+inventory cache and its extra filesystem walk.
+
+ZCode selection side chats keep `extra.forked_from` outside the subagent
+cost tree. Antigravity retains system-authored failure notifications from
+the mailbox envelope alongside task calls.
 
 ### UUID validation
 

@@ -264,14 +264,16 @@ def _stringify(value: object) -> str:
 # SQLite layer (canonical)
 # ---------------------------------------------------------------------------
 
-_SELECT_ALL_SESSIONS = (
-    "SELECT id, parent_id, title, directory, time_created, time_updated "
-    "FROM session ORDER BY time_updated DESC"
-)
-_SELECT_SESSION = (
-    "SELECT id, parent_id, title, directory, time_created, time_updated "
-    "FROM session WHERE id = ?"
-)
+def _session_select(conn: sqlite3.Connection) -> str:
+    # Older stores lack task_type. Retain their parent-based classification.
+    has_type = any(row[1] == "task_type" for row in conn.execute("PRAGMA table_info(session)"))
+    task_type = "task_type" if has_type else "NULL AS task_type"
+    return (
+        "SELECT id, parent_id, title, directory, time_created, time_updated, "
+        f"{task_type} FROM session"
+    )
+
+
 _SELECT_MESSAGE_COUNT = "SELECT COUNT(*) FROM message WHERE session_id = ?"
 _SELECT_MESSAGE_DATA = (
     "SELECT data FROM message WHERE session_id = ? "
@@ -322,6 +324,10 @@ def _row_to_session(
         "time_created": row["time_created"],
         "time_updated": row["time_updated"],
     }
+    if parent and row["task_type"] == "selection_side_chat":
+        # parent_uuid describes a spawning agent for noise and token rollups.
+        extra["forked_from"] = parent
+        parent = None
     meta = subagent_meta.get(sid) if (parent and subagent_meta) else None
     if isinstance(meta, dict):
         for key in ("subagent_type", "spawn_tool_use_id"):
@@ -1219,7 +1225,7 @@ def list_sessions(
             conn.row_factory = sqlite3.Row
             list_cursor = conn.cursor()
             count_cursor = conn.cursor()
-            rows = list_cursor.execute(_SELECT_ALL_SESSIONS).fetchall()
+            rows = list_cursor.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
             subagent_meta = _subagent_meta_map()
             counts_by_sid, models_by_sid, corrupt_sids = (
                 _batch_counts_and_models(count_cursor)
@@ -1337,7 +1343,7 @@ def _read_session_by_uuid(
         try:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            row = cursor.execute(_SELECT_SESSION, (uuid,)).fetchone()
+            row = cursor.execute(_session_select(conn) + " WHERE id = ?", (uuid,)).fetchone()
             if row is None:
                 continue
             count = cursor.execute(

@@ -39,15 +39,10 @@ def _run_cli(
 ) -> subprocess.CompletedProcess:
     """Invoke ``python -m ai_r.cli`` with the given args.
 
-    The autouse ``_isolate_ai_r_home`` fixture sets
-    ``AI_R_HOME`` in the *test* process; the subprocess would
-    inherit it and look at an empty fake tree.  We explicitly strip
-    the variable from the child environment unless the caller asked
-    for it.
+    Inherit the fixture's parser root, including explicit host opt-in.
     """
     cmd = [sys.executable, "-m", "ai_r.cli", *args]
     full_env = os.environ.copy()
-    full_env.pop("AI_R_HOME", None)
     full_env.pop("OPENCODE_DB", None)
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
     prev_pp = full_env.get("PYTHONPATH", "")
@@ -61,16 +56,6 @@ def _run_cli(
         env=full_env,
         timeout=timeout,
     )
-
-
-def _first_claude_uuid() -> str | None:
-    """Pick a real session uuid from the local Claude tree (if any)."""
-    base = Path("~/.claude/projects").expanduser()
-    if not base.is_dir():
-        return None
-    for jsonl in base.glob("*/*.jsonl"):
-        return jsonl.stem
-    return None
 
 
 def _write_claude_session(home: Path, uuid: str, title: str) -> None:
@@ -108,8 +93,7 @@ def _run_inproc(
     """Run ``cli.main(argv)`` in-process; return (rc, stdout, stderr)."""
     saved_env = {k: os.environ.get(k) for k in _ENV_KEYS}
     try:
-        for k in _ENV_KEYS:
-            os.environ.pop(k, None)
+        os.environ.pop("OPENCODE_DB", None)
         if env:
             os.environ.update(env)
         stdout = io.StringIO()
@@ -190,16 +174,14 @@ def test_cli_list_claude(tmp_sessions_dir: Path) -> None:
     assert "AGENT" in p.stdout
 
 
-def test_cli_list_json() -> None:
+def test_cli_list_json(fake_claude_session: Path) -> None:
     p = _run_cli("list", "--agent", "claude", "--json")
     assert p.returncode == 0, p.stderr
     payload = json.loads(p.stdout)
     assert isinstance(payload, list)
-    if payload:  # host has Claude sessions
-        for item in payload[:3]:
-            assert "uuid" in item
-            assert "agent" in item
-            assert "date" in item
+    assert [item["uuid"] for item in payload] == [fake_claude_session.stem]
+    assert payload[0]["agent"] == "CLAUDE"
+    assert "date" in payload[0]
 
 
 def test_cli_list_empty() -> None:
@@ -217,20 +199,16 @@ def test_cli_list_empty() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cli_read_existing() -> None:
-    uuid = _first_claude_uuid()
-    if uuid is None:
-        pytest.skip("no real Claude session on this host")
+def test_cli_read_existing(claude_read_uuid: str) -> None:
+    uuid = claude_read_uuid
     p = _run_cli("read", "--agent", "claude", uuid)
     assert p.returncode == 0, p.stderr
     assert uuid in p.stdout
     assert "UUID:" in p.stdout
 
 
-def test_cli_read_json() -> None:
-    uuid = _first_claude_uuid()
-    if uuid is None:
-        pytest.skip("no real Claude session on this host")
+def test_cli_read_json(claude_read_uuid: str) -> None:
+    uuid = claude_read_uuid
     p = _run_cli("read", "--agent", "claude", "--json", uuid)
     assert p.returncode == 0, p.stderr
     payload = json.loads(p.stdout)
@@ -335,10 +313,11 @@ def test_cli_read_missing_short_claude_uuid(
 # ---------------------------------------------------------------------------
 
 
-def test_cli_search_claude() -> None:
+def test_cli_search_claude(tmp_sessions_dir: Path) -> None:
+    _write_claude_session(tmp_sessions_dir, "match-1", "Claude search example")
     p = _run_cli("search", "claude")
     assert p.returncode == 0, p.stderr
-    assert "UUID" in p.stdout or "(no sessions match" in p.stderr
+    assert "UUID" in p.stdout and "match-1" in p.stdout
 
 
 def test_cli_search_no_results() -> None:
@@ -353,11 +332,13 @@ def test_cli_search_empty_query_rejected() -> None:
     assert "search query" in p.stderr.lower()
 
 
-def test_cli_search_json() -> None:
+def test_cli_search_json(tmp_sessions_dir: Path) -> None:
+    _write_claude_session(tmp_sessions_dir, "match-1", "Claude search example")
     p = _run_cli("search", "claude", "--json")
     assert p.returncode == 0, p.stderr
     payload = json.loads(p.stdout)
     assert isinstance(payload, list)
+    assert [item["uuid"] for item in payload] == ["match-1"]
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +346,7 @@ def test_cli_search_json() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cli_inproc_list_claude(tmp_sessions_dir: Path) -> None:
+def test_cli_inproc_list_claude(tmp_sessions_dir: Path, monkeypatch) -> None:
     """In-process: drives ``cli.main`` directly so coverage counts."""
     # Hermetic: seed a fake home so the listing does not rely on the runner
     # having real Claude sessions.
@@ -374,6 +355,13 @@ def test_cli_inproc_list_claude(tmp_sessions_dir: Path) -> None:
         "46d7b4fc-70bc-4cb9-90f4-bca5e0c7e51a",
         "Hermetic inproc list session",
     )
+    # A one-shot CLI cannot reuse a per-process inventory cache.
+    from ai_r.parsers import _common
+
+    def unexpected_walk(roots):
+        pytest.fail("one-shot list walked the corpus twice")
+
+    monkeypatch.setattr(_common, "_sessions_scan_signature", unexpected_walk)
     rc, out, err = _run_inproc(
         ["list", "--agent", "claude"],
         env={"AI_R_HOME": str(tmp_sessions_dir)},
@@ -382,26 +370,23 @@ def test_cli_inproc_list_claude(tmp_sessions_dir: Path) -> None:
     assert "UUID" in out
 
 
-def test_cli_inproc_list_json() -> None:
+def test_cli_inproc_list_json(fake_claude_session: Path) -> None:
     rc, out, err = _run_inproc(["list", "--agent", "claude", "--json"])
     assert rc == 0
     payload = json.loads(out)
     assert isinstance(payload, list)
+    assert [item["uuid"] for item in payload] == [fake_claude_session.stem]
 
 
-def test_cli_inproc_read_existing() -> None:
-    uuid = _first_claude_uuid()
-    if uuid is None:
-        pytest.skip("no real Claude session on this host")
+def test_cli_inproc_read_existing(claude_read_uuid: str) -> None:
+    uuid = claude_read_uuid
     rc, out, err = _run_inproc(["read", "--agent", "claude", uuid])
     assert rc == 0
     assert uuid in out
 
 
-def test_cli_inproc_read_json() -> None:
-    uuid = _first_claude_uuid()
-    if uuid is None:
-        pytest.skip("no real Claude session on this host")
+def test_cli_inproc_read_json(claude_read_uuid: str) -> None:
+    uuid = claude_read_uuid
     rc, out, err = _run_inproc(["read", "--agent", "claude", "--json", uuid])
     assert rc == 0
     payload = json.loads(out)
@@ -426,10 +411,11 @@ def test_cli_inproc_read_missing_uuid_arg() -> None:
     assert rc != 0
 
 
-def test_cli_inproc_search_claude() -> None:
+def test_cli_inproc_search_claude(tmp_sessions_dir: Path) -> None:
+    _write_claude_session(tmp_sessions_dir, "match-1", "Claude search example")
     rc, out, err = _run_inproc(["search", "claude"])
     assert rc == 0
-    assert "UUID" in out or "no sessions match" in err.lower()
+    assert "UUID" in out and "match-1" in out
 
 
 def test_cli_inproc_search_no_results() -> None:

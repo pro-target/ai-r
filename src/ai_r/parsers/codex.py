@@ -14,15 +14,12 @@ Each line is a JSON object with one of the following ``type`` values:
 * ``"response_item"``  — payload is a message (``type: "message"``,
   ``role: "user"``/``"assistant"``, ``content: [...]``).
 * ``"event_msg"``      — extracted when ``payload.type == "user_message"``
-  (the raw user prompt text lives here, not in response_item). System-noise
+  (also recorded in some response items). System-noise
   prefixes (``<permissions``, ``<system-reminder>``, ``<command-message>``,
   ``## Apps``) are filtered out before projection.
 * ``"custom_tool_call"`` and ``custom_tool_call_output`` inside response_item carry raw tool input and results.
 
-User-text dedup across ``response_item`` and ``event_msg`` uses the first
-``$AI_R_DEDUP_KEY_LEN`` chars (default 256) as the seen-set key.
-Bump the env var if your prompts collide in the first 64 chars but
-diverge later.
+Only matching user records in opposite wire formats within a turn are mirrors.
 
 The first ``session_meta`` record is authoritative; later ones (rare)
 are ignored.  The first user message text becomes the title, with a
@@ -37,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
@@ -45,6 +43,7 @@ from ._common import (
     _is_valid_uuid,
     _parse_iso_timestamp,
     _qa_from_codex,
+    _tool_link,
     fold_orphan_thinking,
     iter_jsonl_records,
 )
@@ -53,36 +52,6 @@ from ..user_refs import make_user_ref
 
 
 _TITLE_MAX_LEN = 100
-_DEDUP_KEY_LEN_DEFAULT = 256
-
-
-def get_dedup_key_len() -> int:
-    """Re-read ``$AI_R_DEDUP_KEY_LEN`` on every call.
-
-    Cheap (single ``os.environ`` dict lookup); the alternative — module-level
-    capture at import time — silently ignores runtime changes (e.g. operator
-    restarts a long-running service after exporting a new value, or a test
-    that mutates the env post-import). Returns the default if unset, empty,
-    non-integer, or non-positive.
-    """
-    raw = os.environ.get("AI_R_DEDUP_KEY_LEN", str(_DEDUP_KEY_LEN_DEFAULT))
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return _DEDUP_KEY_LEN_DEFAULT
-    if value <= 0:
-        return _DEDUP_KEY_LEN_DEFAULT
-    return value
-
-
-def _dedup_key(text: str) -> str:
-    """Stable dedup key for user-text seen-set. Length controlled by
-    ``$AI_R_DEDUP_KEY_LEN`` (default 256). Longer = stricter dedup,
-    cost = more memory per session. 256 covers the first ~4 paragraphs
-    of any realistic user prompt, which is the practical collision zone
-    when the same prompt appears in both ``response_item`` and
-    ``event_msg.user_message``."""
-    return text[:get_dedup_key_len()]
 
 
 def _resolve_base_dir(base_dir: Optional[str]) -> List[Path]:
@@ -247,7 +216,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
             # flat ``parent_thread_id``; older/newer layouts may carry the
             # parent only in the nested ``source.subagent.thread_spawn`` blob,
             # so read both (flat wins when present).
-            if payload.get("thread_source") == "subagent":
+            if payload.get("thread_source") in ("subagent", "guardian_review"):
                 is_subagent = True
             parent_val = _parent_id(payload)
             if parent_val:
@@ -387,7 +356,28 @@ def read_session(uuid: str, base_dir: Optional[str] = None) -> Session:
 
 def _codex_message_text(payload: dict) -> str:
     """Concatenate the text parts of a Codex message payload."""
-    return _extract_text_from_parts(payload.get("content", []))
+    content = payload.get("content", [])
+    return content if isinstance(content, str) else _extract_text_from_parts(content)
+
+
+def _selection_metadata(text: str) -> dict:
+    """Project a Codex Desktop selection envelope without rewriting the turn."""
+    if not text.lstrip().startswith("# Selected text:"):
+        return {}
+    context, boundary, comment = text.strip().replace("\r\n", "\n").partition(
+        "\n## My request for Codex:\n"
+    )
+    if not boundary or not comment.strip():
+        return {}
+    header, *parts = re.split(r"^## Selection ([0-9]+)\n", context, flags=re.MULTILINE)
+    if header.strip() != "# Selected text:" or not parts:
+        return {}
+    quotes: list[dict[str, str]] = []
+    for number, selection in zip(parts[::2], parts[1::2]):
+        if number != str(len(quotes) + 1) or not selection.strip():
+            return {}
+        quotes.append({"text": selection.strip(), "comment": comment.strip()})
+    return {"conversation_quotes": quotes, "conversation_quotes_inline": True}
 
 
 def _codex_user_refs(payload: dict) -> List[dict]:
@@ -421,6 +411,19 @@ def _safe_json(blob: object) -> object:
         return None
 
 
+def _result_failed(payload: dict, output: str) -> bool:
+    """Only interpret structured flags and runtime headers, never arbitrary stderr."""
+    for key in ("is_error", "isError"):
+        if isinstance(payload.get(key), bool):
+            return bool(payload[key])
+    if payload.get("status") in ("failed", "error") or payload.get("error"):
+        return True
+    if output.startswith(("Script failed\n", "exec_command failed:", "apply_patch verification failed:")):
+        return True
+    match = re.match(r"(?:Chunk ID: [^\n]+\n)?(?:Wall time: [^\n]+\n)?(?:Exit code: |Process exited with code )(-?\d+)(?:\n|$)", output)
+    return bool(match and match[1].lstrip("-0"))
+
+
 def _extract_messages_from_rollout(path: Path) -> List[Message]:
     """Read a Codex rollout JSONL into structured :class:`Message` objects.
 
@@ -430,15 +433,14 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
     ``tool_use`` entries; ``function_call_output`` payloads become
     ``tool`` messages with a ``tool_result`` entry.  ``reasoning``
     payloads with a non-empty plaintext ``summary`` become assistant
-    messages carrying :attr:`Message.thinking`.  Codex carries no
-    per-result error flag, so ``tool_result.is_error`` defaults ``False``
-    (best-effort).  Other record types are skipped.
+    messages carrying :attr:`Message.thinking`. Tool outcomes use explicit
+    flags or runtime headers when available. Task errors are separate.
 
     Lines that are not valid JSON are silently skipped; an
     :class:`OSError` returns whatever was collected so far.
     """
     messages: List[Message] = []
-    seen_user_texts: set[str] = set()
+    mirror: Optional[tuple[str, str]] = None
     # Pending request_user_input calls: call_id -> structured questions.
     # The chosen answers arrive later in the matching function_call_output,
     # so we buffer the questions and pair them by call_id when the output
@@ -455,6 +457,22 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
         if not isinstance(payload, dict):
             continue
 
+        subtype = payload.get("type")
+        if rec_type == "event_msg" and subtype in ("task_started", "task_complete"):
+            mirror = None
+            error = payload.get("error")
+            if subtype == "task_complete" and error:
+                detail = error.get("message") if isinstance(error, dict) else error
+                messages.append(Message(
+                    role="assistant", text=str(detail or error),
+                    timestamp=_parse_iso_timestamp(record.get("timestamp", "")),
+                    extra={"type": "task_complete", "error": error},
+                ))
+            continue
+        if rec_type == "response_item" and not (
+            subtype == "message" and payload.get("role") == "user"
+        ):
+            mirror = None
         if rec_type == "turn_context":
             model = payload.get("model")
             if isinstance(model, str) and model.strip():
@@ -469,16 +487,19 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                 if role not in ("user", "assistant"):
                     continue
                 text = _codex_message_text(payload)
-                if role == "user" and text:
-                    key = _dedup_key(text)
-                    if key in seen_user_texts:
-                        continue
-                    seen_user_texts.add(key)
+                if role == "user":
+                    if mirror == ("event_msg", text):
+                        # Prefer the structured record (it can carry image refs).
+                        messages.pop()
+                        mirror = None
+                    else:
+                        mirror = (rec_type, text)
                 messages.append(Message(
                     role=role,
                     text=text,
                     timestamp=env_ts,
                     model=current_model if role == "assistant" else None,
+                    extra=_selection_metadata(text) if role == "user" else {},
                     # ``input_image`` parts the user attached in this turn
                     # (assistant messages carry none) → structured refs.
                     user_refs=(
@@ -486,6 +507,12 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                         if role == "user"
                         else ()
                     ),
+                ))
+            elif ptype == "agent_message":
+                messages.append(Message(
+                    role="assistant", text=_codex_message_text(payload), timestamp=env_ts,
+                    extra={"type": ptype, "author": payload.get("author"),
+                           "recipient": payload.get("recipient")},
                 ))
             elif ptype in ("function_call", "local_shell_call", "custom_tool_call"):
                 name = payload.get("name") or ptype
@@ -516,7 +543,7 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                     Message(
                         role="assistant",
                         text="",
-                        tool_use=({"name": name, "input": input_str},),
+                        tool_use=({"name": name, "input": input_str, **_tool_link(payload.get("call_id"))},),
                         timestamp=env_ts,
                         model=current_model,
                     )
@@ -580,6 +607,8 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                 )
             elif ptype in ("function_call_output", "local_shell_call_output", "custom_tool_call_output"):
                 output = payload.get("output", "")
+                if isinstance(output, list):
+                    output = _extract_text_from_parts(output)
                 if not isinstance(output, str):
                     try:
                         output = json.dumps(output, ensure_ascii=False)
@@ -595,10 +624,8 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                     Message(
                         role="tool",
                         text="",
-                        # Codex ``function_call_output`` records carry no
-                        # explicit error flag (the output is a plain string),
-                        # so ``is_error`` is best-effort and defaults False.
-                        tool_result=({"content": output, "is_error": False},),
+                        tool_result=({"content": output, "is_error": _result_failed(payload, output),
+                                      **_tool_link(call_id)},),
                         timestamp=env_ts,
                         qa=qa,
                     )
@@ -606,16 +633,17 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
         # verified against Codex CLI 2026-05 snapshot; recheck on schema change
         elif rec_type == "event_msg" and payload.get("type") == "user_message":
             msg = payload.get("message")
-            if not isinstance(msg, str) or len(msg) <= 10:
+            if not isinstance(msg, str) or not msg.strip():
                 continue
             if _is_system_noise(msg):
                 continue
-            key = _dedup_key(msg)
-            if key in seen_user_texts:
+            if mirror == ("response_item", msg):
+                mirror = None
                 continue
-            seen_user_texts.add(key)
+            mirror = (rec_type, msg)
             env_ts = _parse_iso_timestamp(record.get("timestamp", ""))
-            messages.append(Message(role="user", text=msg, timestamp=env_ts))
+            messages.append(Message(role="user", text=msg, timestamp=env_ts,
+                                    extra=_selection_metadata(msg)))
     return messages
 
 
@@ -636,6 +664,38 @@ def read_messages(
     return fold_orphan_thinking(_extract_messages_from_rollout(Path(session.path)))
 
 
+def _usage_counts(raw: object) -> dict[str, int]:
+    """Validate each response before deduplicating or aggregating counters."""
+    if not isinstance(raw, dict):
+        return {}
+    counts = {
+        key: raw[key] for key in (
+            "input_tokens", "output_tokens", "cached_input_tokens",
+            "reasoning_output_tokens", "total_tokens",
+        ) if type(raw.get(key)) is int and raw[key] >= 0
+    }
+    if "total_tokens" not in counts:
+        if raw.get("total_tokens") is not None or not counts.keys() & {"input_tokens", "output_tokens"}:
+            return {}
+        counts["total_tokens"] = counts.get("input_tokens", 0) + counts.get("output_tokens", 0)
+    return counts
+
+
+def _request_counts(raw: object) -> dict[str, int]:
+    """Only complete, internally consistent counters can establish parity."""
+    counts = _usage_counts(raw)
+    if not isinstance(raw, dict) or "total_tokens" not in raw:
+        return {}
+    if not {"input_tokens", "cached_input_tokens", "output_tokens"} <= counts.keys():
+        return {}
+    if (counts["cached_input_tokens"] > counts["input_tokens"]
+            or counts["total_tokens"] != counts["input_tokens"] + counts["output_tokens"]
+            or counts.get("reasoning_output_tokens", 0) > counts["output_tokens"]
+            or ("reasoning_output_tokens" in raw and "reasoning_output_tokens" not in counts)):
+        return {}
+    return counts
+
+
 def read_token_usage(
     uuid: str, base_dir: Optional[str] = None
 ) -> Optional[dict]:
@@ -644,7 +704,9 @@ def read_token_usage(
     Codex rollouts interleave ``event_msg`` records whose payload
     ``type == "token_count"`` carries ``info.total_token_usage`` — a
     **cumulative** counter for the whole session, so the LAST valid one
-    wins (no summing).
+    wins for ordinary sessions. After compaction, verify unique local requests
+    against the independent thread counter before replacing a short snapshot.
+    Unverified discrepancies yield no exact usage.
 
     Normalized fields (format-native semantics): ``input`` =
     ``input_tokens`` (which Codex counts **including** the cached part),
@@ -652,7 +714,7 @@ def read_token_usage(
     ``reasoning_output_tokens``, ``cache_read`` = ``cached_input_tokens``;
     Codex has no cache-creation counter → ``cache_write`` is ``None``.
     ``total`` is the recorded ``total_tokens`` (fallback: input + output).
-    Returns ``None`` when the rollout has no ``token_count`` event or the
+    Returns ``None`` when the rollout has no usage signal or the
     total is zero — absence is honest.
 
     Raises:
@@ -660,40 +722,79 @@ def read_token_usage(
         ValueError: ``uuid`` is malformed.
     """
     path, _ = _find_session_file(uuid, base_dir)
-    last_usage: Optional[dict] = None
+    last_usage: dict[str, int] = {}
+    fallback: dict[str, int] = {}
+    response_ids: set[str] = set()
+    requests: dict[str, dict[str, int]] = {}
+    compacted = invalid = False
+    thread_total: Optional[dict[str, int]] = None
     for record in _session_records(path):
-        if record.get("type") != "event_msg":
+        kind = record.get("type")
+        payload = record["payload"]
+        if kind not in ("compacted", "token_usage_record", "event_msg"):
             continue
-        payload = record.get("payload")
-        if not isinstance(payload, dict) or payload.get("type") != "token_count":
+        if payload.get("thread_id", uuid) != uuid or payload.get("guardian") is not None:
             continue
-        info = payload.get("info")
-        if not isinstance(info, dict):
+        if kind == "compacted":
+            compacted = True
             continue
-        usage = info.get("total_token_usage")
-        if isinstance(usage, dict):
-            last_usage = usage
-    if last_usage is None:
-        return None
+        if kind == "token_usage_record":
+            # A child's session_id can still refer to the root session.
+            owner = payload.get("thread_id", payload.get("session_id", uuid))
+            if owner != uuid:
+                continue
+            rid = payload.get("response_id")
+            counters = _request_counts(payload.get("usage"))
+            if not isinstance(rid, str) or not rid.strip() or not counters:
+                invalid = True
+            elif rid in requests:
+                invalid |= requests[rid] != counters
+            else:
+                requests[rid] = counters
+                thread_total = _request_counts(payload.get("thread_token_usage"))
+            continue
+        if payload.get("type") == "token_count":
+            info = payload.get("info")
+            if isinstance(info, dict):
+                last_usage = _usage_counts(info.get("total_token_usage")) or last_usage
+        elif not last_usage and payload.get("type") == "raw_response_completed":
+            counters = _usage_counts(payload.get("token_usage"))
+            if not counters:
+                continue
+            rid = payload.get("response_id")
+            if isinstance(rid, str) and rid:
+                if rid in response_ids:
+                    continue
+                response_ids.add(rid)
+            for key, value in counters.items():
+                fallback[key] = fallback.get(key, 0) + value
 
-    def _count(key: str) -> Optional[int]:
-        val = last_usage.get(key)
-        if isinstance(val, int) and not isinstance(val, bool):
-            return val
-        return None
-
-    input_tokens = _count("input_tokens")
-    output_tokens = _count("output_tokens")
-    total = _count("total_tokens")
-    if total is None:
-        total = (input_tokens or 0) + (output_tokens or 0)
+    usage = last_usage or fallback
+    if compacted and (requests or invalid):
+        if invalid:
+            return None
+        # Sum each field independently. Cached input and reasoning already
+        # belong to input and output respectively. Never add two sources.
+        fields = set(next(iter(requests.values())))
+        for row in requests.values():
+            fields.intersection_update(row)
+        summed = {key: sum(row[key] for row in requests.values()) for key in fields}
+        if thread_total:
+            if any(thread_total.get(k) != v for k, v in summed.items()):
+                return None
+            if last_usage.get("total_tokens", 0) > summed["total_tokens"]:
+                return None
+            usage = summed
+        elif any(last_usage.get(k) != v for k, v in summed.items()):
+            return None
+    total = usage.get("total_tokens", 0)
     if total <= 0:
         return None
     return {
-        "input": input_tokens,
-        "output": output_tokens,
-        "reasoning": _count("reasoning_output_tokens"),
-        "cache_read": _count("cached_input_tokens"),
+        "input": usage.get("input_tokens"),
+        "output": usage.get("output_tokens"),
+        "reasoning": usage.get("reasoning_output_tokens"),
+        "cache_read": usage.get("cached_input_tokens"),
         "cache_write": None,
         "total": total,
     }

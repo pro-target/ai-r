@@ -228,6 +228,39 @@ def test_redaction_on_quote_and_comment(tmp_sessions_dir: Path) -> None:
     assert "redactions" not in raw
 
 
+def _codex_selections(root: Path, texts: list[str], *, event_first: bool = False) -> str:
+    uuid = "test-codex-selections"
+    path = root / ".codex" / "sessions" / f"rollout-2026-07-09T10-00-00-{uuid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = [{"type": "session_meta", "payload": {"id": uuid}}]
+    for text in texts:
+        event = {"type": "event_msg", "payload": {"type": "user_message", "message": text}}
+        item = {"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+        }}
+        records.extend([event, item] if event_first else [item, event])
+    path.write_text("".join(json.dumps({"timestamp": "2026-07-09T10:00:00Z", **r}) + "\n"
+                            for r in records), encoding="utf-8")
+    return uuid
+
+
+@pytest.mark.parametrize("event_first", [False, True])
+def test_codex_desktop_selection(tmp_sessions_dir: Path, event_first: bool) -> None:
+    from ai_r.parsers import codex
+    from ai_r.proof import canonical_user_text
+
+    text = "\n# Selected text:\n\n## Selection 1\nBlue\n\n## My request for Codex:\nWhy?\n"
+    uuid = _codex_selections(tmp_sessions_dir, [text], event_first=event_first)
+    record, = quotes(agent="codex")["quotes"]
+    assert (record["source_kind"], record["source_id"]) == ("structured", None)
+    assert (record["quote"], record["comment"]) == ("Blue", "Why?")
+    assert mcp_server.get_body(record["id"], agent="codex")["text"] == text
+    msg, = codex.read_messages(uuid)
+    canonical, parts = canonical_user_text(msg)
+    assert canonical == text.strip()
+    assert parts["composite_parts"] and parts["conversation_quotes_count"] == 1
+
+
 def test_cross_agent_codex(tmp_sessions_dir: Path) -> None:
     """A codex session participates — all agents are equal (cross-client)."""
     uuid = "test-codex-quo"

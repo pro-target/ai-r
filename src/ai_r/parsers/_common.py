@@ -737,3 +737,9 @@ def cached_read_messages(
         _msg_cache_bytes += st.st_size
         _evict_msg_cache_locked()
     return messages
+
+
+
+def _tool_link(value: object) -> dict[str, str]:
+    """Keep native call ids opaque. Missing ids must never match each other."""
+    return {"tool_use_id": value} if isinstance(value, str) and value.strip() else {}
