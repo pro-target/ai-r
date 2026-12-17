@@ -97,6 +97,13 @@ Claude discovery and exact lookups check for empty project directories
 before sorting candidate paths and tracking directory identities. A project
 containing only an empty `memory/` directory is skipped for that scan.
 Nonempty directories still participate in nested subagent discovery.
+The one-shot CLI uses an optional parser-specific `list_sessions_cli` reader.
+For Claude, a single pool of up to ten spawned processes checks batches of
+project directories (4,096 or more) and parses large inventories (at least
+two files totaling 32 MiB or more). Ordered results preserve ties and
+parent reconstruction. Small inputs, daemon workers and environments
+without multiprocessing use serial reads. No directory snapshot persists
+across calls. The MCP server keeps its existing in-process cache.
 
 The `Session` and `Message` models are shared; see
 [`src/ai_r/parsers/models.py`](../src/ai_r/parsers/models.py).

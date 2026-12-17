@@ -85,9 +85,13 @@ import json
 import os
 import re
 import threading
+from concurrent.futures import Executor
+from contextlib import ExitStack
 from datetime import datetime, timezone
+from functools import cache
+from itertools import chain, islice, repeat
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 from ._common import (
     _parse_iso_timestamp,
@@ -1012,39 +1016,67 @@ def _iter_subagent_dirs(
     return found
 
 
-def _populated_projects(root: Path) -> List[str]:
-    """Discard empty scaffolding before sorting or tracking directory identities.
+_PROJECT_BATCH = 1024
+_PARALLEL_BYTES = 32 * 1024 * 1024
 
-    Claude can leave hundreds of thousands of projects with only an empty
-    memory directory. Inspect it on each scan: a nonempty one may contain
-    nested subagents. Keep the normal walk for all ambiguous cases.
-    """
-    projects: List[str] = []
-    try:
-        with os.scandir(root) as entries:
-            for entry in entries:
-                try:
-                    if entry.name in _CLAUDE_SKIP_DIRS or not entry.is_dir():
-                        continue
-                    with os.scandir(entry.path) as children:
-                        first = next(children, None)
-                        if first is None:
+
+def _nonempty_projects(paths: List[str]) -> List[str]:
+    """Never assume an empty memory directory stays empty between scans."""
+    projects = []
+    for path in paths:
+        try:
+            with os.scandir(path) as children:
+                first = next(children, None)
+                if first is None:
+                    continue
+                if first.name == "memory" and next(children, None) is None and first.is_dir():
+                    with os.scandir(first.path) as memory:
+                        if next(memory, None) is None:
                             continue
-                        if first.name == "memory" and next(children, None) is None:
-                            if first.is_dir():
-                                with os.scandir(first.path) as memory:
-                                    if next(memory, None) is None:
-                                        continue
-                except OSError:
-                    # Let the regular walk handle unreadable or changing paths.
-                    pass
-                projects.append(entry.path)
+        except OSError:
+            pass  # Let the regular walk handle unreadable or changing paths.
+        projects.append(path)
+    return projects
+
+
+_PoolFactory = Callable[[], Executor]
+
+
+def _project_paths(root: Path) -> Iterator[str]:
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name in _CLAUDE_SKIP_DIRS:
+                continue
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                pass
+            yield entry.path
+
+
+def _populated_projects(root: Path, pool: Optional[_PoolFactory] = None) -> List[str]:
+    paths = _project_paths(root)
+    projects = []
+    try:
+        first = list(islice(paths, 4 * _PROJECT_BATCH))
+        batches = iter(lambda: list(islice(paths, _PROJECT_BATCH)), [])
+        if pool is None or len(first) < 4 * _PROJECT_BATCH:
+            projects.extend(_nonempty_projects(first))
+            for batch in batches:
+                projects.extend(_nonempty_projects(batch))
+        else:
+            for batch in pool().map(_nonempty_projects, chain([first], batches)):
+                projects.extend(batch)
     except OSError:
+        # Let the CLI retry serially on resource errors during pool startup.
+        if pool is not None:
+            raise
         return []
     return sorted(projects)
 
 
-def _iter_claude_session_files(root: Path) -> List[Path]:
+def _iter_claude_session_files(root: Path, pool: Optional[_PoolFactory] = None) -> List[Path]:
     """Discover ``<slug>/*.jsonl`` and ``<slug>/**/subagents/agent-*.jsonl``."""
     if not root.is_dir():
         return []
@@ -1055,7 +1087,7 @@ def _iter_claude_session_files(root: Path) -> List[Path]:
 
     top_files: List[Path] = []
     sub_files: List[Path] = []
-    for slug_path in _populated_projects(root):
+    for slug_path in _populated_projects(root, pool):
         slug_ident = _dir_identity(slug_path)
         if slug_ident is not None:
             if slug_ident in visited:
@@ -1103,8 +1135,55 @@ def _iter_claude_session_files(root: Path) -> List[Path]:
     return top_files + sub_files
 
 
+def _inventory_pool() -> Executor:
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    # The CLI can run inside a thread when listing multiple agents.
+    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    return ProcessPoolExecutor(
+        max_workers=min(10, cpus), mp_context=multiprocessing.get_context("spawn")
+    )
+
+
+def list_sessions_cli() -> List[Session]:
+    """Use bounded parallelism only in the one-shot CLI, never on the MCP server."""
+    try:
+        import multiprocessing
+        from concurrent.futures.process import BrokenProcessPool
+    except ImportError:
+        return list_sessions()
+    if multiprocessing.current_process().daemon:
+        return list_sessions()
+
+    with ExitStack() as stack:
+        @cache
+        def pool() -> Executor:
+            return stack.enter_context(_inventory_pool())
+
+        try:
+            return list_sessions(_pool=pool)
+        except (BrokenProcessPool, OSError, ImportError, NotImplementedError):
+            pass
+    # Shut down any surviving workers before retrying.
+    return list_sessions()
+
+
+def _large_inventory(files: List[Path]) -> bool:
+    size = 0
+    for path in files:
+        try:
+            size += path.stat().st_size
+        except OSError:
+            continue
+        if size >= _PARALLEL_BYTES:
+            return True
+    return False
+
+
 def list_sessions(
-    base_dir: Optional[str] = None, desktop_dir: Optional[str] = None
+    base_dir: Optional[str] = None, desktop_dir: Optional[str] = None,
+    *, _pool: Optional[_PoolFactory] = None,
 ) -> List[Session]:
     """Return every Claude session visible under the CLI + Desktop roots.
 
@@ -1117,15 +1196,12 @@ def list_sessions(
     root = _resolve_base_dir(base_dir)
     sessions: List[Session] = []
     if root.is_dir():
-        seen: set[str] = set()
-        for jsonl_path in _iter_claude_session_files(root):
-            key = str(jsonl_path)
-            if key in seen:
-                continue
-            seen.add(key)
-            session = _scan_file(jsonl_path, root)
-            if session is not None:
-                sessions.append(session)
+        files = list(dict.fromkeys(_iter_claude_session_files(root, _pool)))
+        if _pool is not None and len(files) >= 2 and _large_inventory(files):
+            rows = _pool().map(_scan_file, files, repeat(root), chunksize=4)
+        else:
+            rows = map(_scan_file, files, repeat(root))
+        sessions = [row for row in rows if row is not None]
 
     # Rewire >1-level spawn chains to their real parent BEFORE the Desktop
     # overlay/sort (needs the full CLI session set to resolve emitters).

@@ -122,15 +122,16 @@ def _run_list(args: argparse.Namespace) -> int:
     noise = getattr(args, "noise", "include")
 
     # A one-shot command cannot reuse the process-local inventory cache.
+    readers = [
+        getattr(_PARSERS[name], "list_sessions_cli", _PARSERS[name].list_sessions)
+        for name in targets
+    ]
     if len(targets) > 1:
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-            futures = [
-                pool.submit(_PARSERS[agent_name].list_sessions)
-                for agent_name in targets
-            ]
+            futures = [pool.submit(reader) for reader in readers]
             per_agent = [fut.result() for fut in futures]
     else:
-        per_agent = [_PARSERS[agent_name].list_sessions() for agent_name in targets]
+        per_agent = [reader() for reader in readers]
 
     summaries: List[dict[str, Any]] = []
     for agent_sessions in per_agent:
