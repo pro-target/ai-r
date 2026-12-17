@@ -21,9 +21,10 @@ def transcript(tmp_sessions_dir):
     ]
     with (root / (sid + ".jsonl")).open("w") as stream:
         for role, content in records:
-            print(json.dumps({"type": role, "cwd": "/repo", "sessionId": sid,
-                              "timestamp": "2026-07-01T00:00:00Z",
-                              "message": {"role": role, "content": content}}), file=stream)
+            json.dump({"type": role, "cwd": "/repo", "sessionId": sid,
+                       "timestamp": "2026-07-01T00:00:00Z",
+                       "message": {"role": role, "content": content}}, stream)
+            stream.write("\n")
     return sid, secret
 
 
