@@ -332,10 +332,26 @@ not a promise.
 
 ---
 
-**Coverage:** 17 verbs — `find_tool_calls` · `incidents` · `network` ·
+## 18. Which messages did a human write? — `query(origin)` and `dossier`
+
+In one Codex session, 18 messages had the user role. The dossier classified
+8 as human and 9 as system-generated. The origin of one message was unclear.
+The dossier kept all 18.
+
+```bash
+ai-r dossier "$SESSION" --agent codex --chain-hops 0
+ai-r query --session "$SESSION" --agent codex --origin human --json
+```
+
+The second command returned 8 messages. To inspect the message of uncertain
+origin, use `--origin ambiguous` and pass its ID to `ai-r get-body`.
+
+---
+
+**Coverage:** 18 methods — `find_tool_calls` · `incidents` · `network` ·
 `read_session` · `plan` · `find_file_edits` · `aggregate` · `search_sessions` ·
 `list_sessions` · `session_diff` · `diff` · `query` · `get_body` ·
-`detect_current` · `session_stats` · `audit_brief` · `locate`. Plus dimensions over them: `model`,
+`detect_current` · `session_stats` · `audit_brief` · `locate` · `dossier`. Plus dimensions over them: `model`,
 **subagent cost** (the `subagent` sidecar on `find_tool_calls` +
 `session_stats(group_by=model)`), `user_ref` (what the user attached) and thinking
 (opt-in) — facets on `query`/`aggregate`/`find_tool_calls`/`read_session`, not

@@ -292,10 +292,26 @@ locate("c022e9b5") → 2 матча:
 
 ---
 
-**Покрытие:** 17 верболов — `find_tool_calls` · `incidents` · `network` ·
+## 18. Какие сообщения написал человек — `query(origin)` и `dossier`
+
+В одной сессии Codex у 18 сообщений стояла роль пользователя. Досье отнесло
+8 из них к репликам человека, 9 — к служебным сообщениям. Ещё у одного
+сообщения источник остался неясным. Все 18 сохранились в досье.
+
+```bash
+ai-r dossier "$SESSION" --agent codex --chain-hops 0
+ai-r query --session "$SESSION" --agent codex --origin human --json
+```
+
+Вторая команда вернула 8 реплик. Чтобы проверить спорное сообщение,
+выберите `--origin ambiguous` и передайте его идентификатор в `ai-r get-body`.
+
+---
+
+**Покрытие:** 18 методов — `find_tool_calls` · `incidents` · `network` ·
 `read_session` · `plan` · `find_file_edits` · `aggregate` · `search_sessions` ·
 `list_sessions` · `session_diff` · `diff` · `query` · `get_body` ·
-`detect_current` · `session_stats` · `audit_brief` · `locate`. Плюс измерения поверх них: `model`,
+`detect_current` · `session_stats` · `audit_brief` · `locate` · `dossier`. Плюс измерения поверх них: `model`,
 **стоимость субагентов** (sidecar `subagent` на `find_tool_calls` +
 `session_stats(group_by=model)`), `user_ref` (что юзер приложил) и thinking
 (opt-in) — фасеты на `query`/`aggregate`/`find_tool_calls`/`read_session`, не
