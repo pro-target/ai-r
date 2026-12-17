@@ -82,6 +82,17 @@ Phase 3b обогатила вербы, чтобы старые тулы ста�
 | `search_sessions` | session-гранулярный + BM25-сниппеты сессий; `query` event-гранулярный (turn/tool) → чистого 1:1 нет |
 | `detect-agent`/`detect-session` (CLI) | CLI печатает `source` агента и 6 режимов вывода (list/first/strict/self/fingerprint/`--json`/`--count`) + WARN-строку; дикт `detect_current` этого не даёт |
 
+Команда `ai-r search --timeout 30` и вызов MCP `search_sessions(timeout_seconds=30)`
+задают время поиска в секундах. По умолчанию отводится 120 секунд, допустимы
+положительные значения до 86400 включительно. При превышении лимита поиск
+возвращает ошибку `timeout` без частичных результатов. Команда завершается
+с кодом 124 и пишет ошибку в stderr. При прямом вызове из Python для запуска
+в отдельном процессе укажите `timeout_seconds`.
+
+В событиях ZCode значение `real_user` соответствует `origin=human`,
+а `agent_runtime` и `system` соответствуют `origin=harness`. При неизвестном
+источнике поле события отсутствует.
+
 ## Plan-атом (нормализованный, различия агентов скрыты)
 
 `Plan { id, session_id, agent, title, task_id, kind: draft\|final\|completed_major, path?, steps?, status?, refs[], sha256 }`. Тело/steps — on-demand через `get_body(id, shallow?)`. `shallow=True` → только final задачи, тела draft-черновиков отброшены (сценарий S6).

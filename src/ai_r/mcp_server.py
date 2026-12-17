@@ -57,6 +57,7 @@ if str(_SRC) not in sys.path:
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 
+from ai_r._search_timeout import DEFAULT_TIMEOUT, timed_search  # noqa: E402
 from ai_r import __version__  # noqa: E402
 from ai_r.find_file_edits import (  # noqa: E402
     PARSERS as _PARSERS,
@@ -331,6 +332,9 @@ class _StrictArgsMCPServer(MCPServer):
                 # byte-identical to what a tool returning this dict would
                 # produce (JSON text content).
                 return tool.fn_metadata.convert_result(error_payload)
+            # Bound transport calls even when a client omits the budget.
+            if name == "search_sessions" and arguments.get("timeout_seconds") is None:
+                arguments = {**arguments, "timeout_seconds": DEFAULT_TIMEOUT}
         # Concurrency (F6/http): our tool functions are SYNCHRONOUS and can
         # spend hundreds of ms scanning the corpus.  mcp 2.x runs a sync tool
         # on a worker thread itself (``FuncMetadata.call_fn``:
@@ -1463,7 +1467,7 @@ def read_session(
                     sidecars[tuid] = side
         children_out: List[dict[str, Any]] = []
         child_blocks: List[Optional[dict[str, Any]]] = []
-        for child in _children_of(session.uuid):
+        for child in _children_of(session.uuid, agent=agent):
             child_parser: Optional[ParserModule] = _PARSERS.get(child.agent)
             child_msgs: List[Any] = []
             if child_parser is not None:
@@ -2283,10 +2287,14 @@ def search_sessions(
     noise: str = "include",
     redact: bool = True,
     include_thinking: bool = False,
+    timeout_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
     """Case-insensitive search across sessions.
 
     Args:
+        timeout_seconds: Positive wall-clock limit up to 86400 seconds.
+            MCP calls default to 120 seconds. Direct Python calls without
+            a limit reuse the current process and its search caches.
         query: Search string. Supports:
             * Bare words: ``pwa manifest`` (AND default)
             * Quoted phrases: ``"exact phrase"``
@@ -2357,6 +2365,12 @@ def search_sessions(
     Errors are returned as a top-level ``{"error": ..., "message": ...}``
     dict (matches the existing convention).
     """
+    if timeout_seconds is not None:
+        return timed_search(
+            timeout_seconds, query=query, agent=agent, scope=scope, operator=operator,
+            limit=limit, sort=sort, noise=noise, redact=redact,
+            include_thinking=include_thinking,
+        )
     needle = (query or "").strip()
     if not needle:
         return {"results": [], "count": 0}
@@ -2717,9 +2731,9 @@ def query(
                 "for top-level sessions"
             ),
         }
-    # Filled by the core scan with the per-agent list_sessions() results,
-    # reused by the empty-result diagnostics so an empty result never pays
-    # for a second corpus walk.
+    # Let the core probe a single UUID directly across the requested
+    # agents. Inventory data is needed only when diagnostics are emitted.
+    direct = isinstance(session, str) and bool(session.strip()) and parent is None
     scanned_sessions: dict[str, Any] = {}
     redactions: dict[str, int] = {}
     semantic_info: dict[str, Any] = {}
@@ -2748,7 +2762,7 @@ def query(
             project_dir=project_dir,
             parent=parent,
             group=group,
-            scanned_sessions_out=scanned_sessions,
+            scanned_sessions_out=None if direct else scanned_sessions,
             redact=redact,
             redactions_out=redactions,
             semantic_out=semantic_info,
@@ -2774,6 +2788,14 @@ def query(
     if semantic_info:
         result["semantic"] = semantic_info
     if not events:
+        if direct:
+            for target in _target_agents(agent):
+                try:
+                    scanned_sessions[target.value.lower()] = _cached_agent_sessions(
+                        target.value, _PARSERS[target]
+                    )
+                except (OSError, ValueError):
+                    pass  # diagnostics reports unavailable sources
         result["diagnostics"] = _empty_diagnostics(
             agent=agent,
             since=since,

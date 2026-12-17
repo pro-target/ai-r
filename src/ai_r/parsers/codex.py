@@ -35,7 +35,9 @@ from __future__ import annotations
 import json
 import os
 import re
+from dataclasses import replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
@@ -293,15 +295,46 @@ def _discover_files(roots: List[Path]) -> List[Path]:
     return files
 
 
+_FileSignature = Tuple[int, int, int, int, int]
+
+
+def _file_signature(path: Path) -> _FileSignature:
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+@lru_cache(maxsize=4096)
+def _header_uuid(path: Path, signature: _FileSignature) -> str:
+    uid = _peek_session_uuid(path)
+    if uid is None:
+        raise FileNotFoundError("no readable session header")
+    return uid
+
+
+@lru_cache(maxsize=4096)
+def _inventory_summary(
+    path: Path, signature: _FileSignature,
+) -> Session:
+    """Reuse only metadata for unchanged files when a live rollout grows."""
+    session = _scan_file(path)
+    if session is None:
+        # Exceptions are not cached. A failed read may succeed on retry.
+        raise FileNotFoundError("no session metadata")
+    return session
+
+
 def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     """Return every Codex session visible under ``base_dir``."""
     roots = _resolve_base_dir(base_dir)
     sessions: List[Session] = []
     seen_uuids: set[str] = set()
     for path in _discover_files(roots):
-        session = _scan_file(path)
-        if session is None:
+        try:
+            cached = _inventory_summary(path, _file_signature(path))
+        except OSError:
             continue
+        # Session is frozen, but callers may annotate the extra mapping.
+        session = replace(cached, extra=cached.extra.copy())
         if session.uuid in seen_uuids:
             # Two files claiming the same session id — keep the first
             # (newest mtime) and ignore the rest.
@@ -334,11 +367,14 @@ def _find_session_file(
         raise ValueError(f"Invalid Codex session uuid: {uuid!r}")
     roots = _resolve_base_dir(base_dir)
     for path in _discover_files(roots):
-        if _peek_session_uuid(path) != uuid:
+        try:
+            signature = _file_signature(path)
+            if _header_uuid(path, signature) != uuid:
+                continue
+            session = _inventory_summary(path, signature)
+        except OSError:
             continue
-        session = _scan_file(path)
-        if session is not None:
-            return path, session
+        return path, replace(session, extra=session.extra.copy())
     raise FileNotFoundError(f"Codex session {uuid!r} not found under {roots}")
 
 

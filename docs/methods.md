@@ -86,6 +86,15 @@ Phase 3b enriched the verbs so old tools became thin presets **with byte-identic
 | `search_sessions` | session-granular + BM25 session snippets; `query` is event-granular (turn/tool) → no clean 1:1 |
 | `detect-agent`/`detect-session` (CLI) | the CLI prints the agent `source` and 6 output modes (list/first/strict/self/fingerprint/`--json`/`--count`) + a WARN line; the `detect_current` dict does not provide this |
 
+`ai-r search --timeout 30` and MCP `search_sessions(timeout_seconds=30)`
+set a search budget in seconds (default 120, positive, at most 86400).
+Timeout returns error `timeout` with no partial results. The CLI exits
+124 and writes the error to stderr. Direct Python callers can pass
+`timeout_seconds` to opt into the same isolated execution.
+
+ZCode user turns carry `origin=human` for `real_user` and `origin=harness`
+for `agent_runtime` or `system`. Unknown values leave the event field unset.
+
 ## Plan atom (normalized, agent differences hidden)
 
 `Plan { id, session_id, agent, title, task_id, kind: draft\|final\|completed_major, path?, steps?, status?, refs[], sha256 }`. Body/steps — on-demand via `get_body(id, shallow?)`. `shallow=True` → only the task's final, draft bodies dropped (scenario S6).

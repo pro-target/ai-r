@@ -8,7 +8,8 @@ installations we know about:
 * Snap OpenCode: ``~/snap/opencode/<revision>/.local/share/opencode/opencode.db``.
 
 All three are searched (deduplicated by ``realpath``) and queried
-transparently.  An override path can be supplied via
+transparently. The default and Snap roots honor AI_R_HOME.
+An override path can be supplied via
 ``$OPENCODE_DB`` or the ``base_dir`` argument (the latter must point
 to a directory containing ``opencode.db``).
 
@@ -114,7 +115,7 @@ from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
 
-_DEFAULT_DB = "~/.local/share/opencode/opencode.db"
+_DEFAULT_DB = ".local/share/opencode/opencode.db"
 
 # Temp DB copies orphan on crash/SIGKILL/MCP-client disconnect.  The
 # sweeper (below) unlinks any ``/tmp/ai_r_opencode_*.db`` older than
@@ -264,6 +265,10 @@ def _expand(path: str) -> str:
     return str(Path(path).expanduser())
 
 
+def _default_home() -> Path:
+    return Path(os.environ.get("AI_R_HOME") or "~").expanduser()
+
+
 def _resolve_db_paths(
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
@@ -293,14 +298,15 @@ def _resolve_db_paths(
     if base_dir:
         _add(os.path.join(base_dir, "opencode.db"))
 
-    _add(_expand(_DEFAULT_DB))
+    home = _default_home()
+    _add(str(home / _DEFAULT_DB))
 
     for pattern in (
-        "~/snap/code/*/.local/share/opencode/opencode.db",
-        "~/snap/opencode/*/.local/share/opencode/opencode.db",
+        "snap/code/*/.local/share/opencode/opencode.db",
+        "snap/opencode/*/.local/share/opencode/opencode.db",
     ):
-        for p in sorted(glob.glob(_expand(pattern))):
-            _add(p)
+        for p in sorted(glob.glob(pattern, root_dir=home)):
+            _add(str(home / p))
 
     # Dedupe by realpath so the "current" symlink and the real revision
     # don't both appear.
@@ -332,7 +338,7 @@ def source_roots(base_dir: Optional[str] = None) -> List[str]:
         fallbacks.append(_expand(env_override))
     if base_dir:
         fallbacks.append(os.path.join(base_dir, "opencode.db"))
-    fallbacks.append(_expand(_DEFAULT_DB))
+    fallbacks.append(str(_default_home() / _DEFAULT_DB))
     return fallbacks
 
 

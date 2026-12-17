@@ -1040,6 +1040,10 @@ Read one session by `uuid`+`agent`, projected to the compact `{role, content}` M
 
 ## `search_sessions`
 
+For a bounded background search, run `ai-r search needle --timeout 30 --json`.
+On timeout expect exit 124, empty stdout and a JSON error on stderr.
+With MCP use `timeout_seconds=30` and check for `error="timeout"`.
+
 Case-insensitive cross-agent session search: `title`/`body`/`all` scope, `AND`/`OR`/`NOT` + negative `-term` + quoted phrases, BM25 or date sort.
 
 <details>

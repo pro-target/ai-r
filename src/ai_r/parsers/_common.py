@@ -100,18 +100,21 @@ def iter_jsonl_records(
                     break
                 pending += chunk
                 # Emit every complete line (all but the trailing fragment).
+                # Advance a cursor instead of copying the whole suffix per record.
+                start = 0
                 while True:
-                    nl = pending.find("\n")
+                    nl = pending.find("\n", start)
                     if nl == -1:
                         break
-                    raw = pending[:nl]
-                    pending = pending[nl + 1 :]
+                    raw = pending[start:nl]
+                    start = nl + 1
                     if over_long:
                         # We already decided this physical line is too
                         # long; discard its tail up to the newline.
                         over_long = False
                         continue
                     yield from _parse_jsonl_line_str(raw, max_line_bytes)
+                pending = pending[start:]
                 # Bound the still-incomplete fragment. In ``over_long`` state we
                 # are discarding everything up to the next newline, so the tail
                 # accumulated so far can be dropped now — otherwise a

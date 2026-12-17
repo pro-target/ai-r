@@ -1012,6 +1012,38 @@ def _iter_subagent_dirs(
     return found
 
 
+def _populated_projects(root: Path) -> List[str]:
+    """Discard empty scaffolding before sorting or tracking directory identities.
+
+    Claude can leave hundreds of thousands of projects with only an empty
+    memory directory. Inspect it on each scan: a nonempty one may contain
+    nested subagents. Keep the normal walk for all ambiguous cases.
+    """
+    projects: List[str] = []
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                try:
+                    if entry.name in _CLAUDE_SKIP_DIRS or not entry.is_dir():
+                        continue
+                    with os.scandir(entry.path) as children:
+                        first = next(children, None)
+                        if first is None:
+                            continue
+                        if first.name == "memory" and next(children, None) is None:
+                            if first.is_dir():
+                                with os.scandir(first.path) as memory:
+                                    if next(memory, None) is None:
+                                        continue
+                except OSError:
+                    # Let the regular walk handle unreadable or changing paths.
+                    pass
+                projects.append(entry.path)
+    except OSError:
+        return []
+    return sorted(projects)
+
+
 def _iter_claude_session_files(root: Path) -> List[Path]:
     """Discover ``<slug>/*.jsonl`` and ``<slug>/**/subagents/agent-*.jsonl``."""
     if not root.is_dir():
@@ -1023,21 +1055,7 @@ def _iter_claude_session_files(root: Path) -> List[Path]:
 
     top_files: List[Path] = []
     sub_files: List[Path] = []
-    try:
-        with os.scandir(root) as it:
-            slug_entries = sorted(it, key=lambda e: e.name)
-    except OSError:
-        return []
-
-    for slug_entry in slug_entries:
-        try:
-            if not slug_entry.is_dir(follow_symlinks=True):
-                continue
-        except OSError:
-            continue
-        if slug_entry.name in _CLAUDE_SKIP_DIRS:
-            continue
-        slug_path = Path(slug_entry.path)
+    for slug_path in _populated_projects(root):
         slug_ident = _dir_identity(slug_path)
         if slug_ident is not None:
             if slug_ident in visited:
@@ -1142,28 +1160,14 @@ def _find_session_file(uuid: str, base_dir: Optional[str]) -> Path:
         root_ident = _dir_identity(root)
         if root_ident is not None:
             visited.add(root_ident)
-        try:
-            with os.scandir(root) as it:
-                slug_entries = sorted(it, key=lambda e: e.name)
-        except OSError:
-            slug_entries = []
-        slug_dirs: List[Path] = []
-        for slug_entry in slug_entries:
-            try:
-                if not slug_entry.is_dir(follow_symlinks=True):
-                    continue
-            except OSError:
-                continue
-            if slug_entry.name in _CLAUDE_SKIP_DIRS:
-                continue
-            slug_path = Path(slug_entry.path)
+        slug_dirs = [Path(path) for path in _populated_projects(root)]
+        for slug_path in slug_dirs:
             cand = slug_path / target
             try:
                 if cand.is_file():
                     return cand
             except OSError:
                 pass
-            slug_dirs.append(slug_path)
         for slug_path in slug_dirs:
             hits = _iter_subagent_dirs(slug_path, visited, filename=target)
             if hits:

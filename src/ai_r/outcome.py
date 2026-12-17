@@ -274,7 +274,7 @@ def _is_agent_runtime_turn(msg: Message) -> bool:
     """Whether ``msg`` is a synthetic harness/runtime turn (e.g. compact summary)."""
     extra = msg.extra if isinstance(msg.extra, dict) else {}
     semantics = extra.get("semantics")
-    return isinstance(semantics, dict) and semantics.get("origin") == "agent_runtime"
+    return isinstance(semantics, dict) and semantics.get("origin") in ("agent_runtime", "system")
 
 
 def _tail_user_texts(messages: Sequence[Message]) -> list[str]:

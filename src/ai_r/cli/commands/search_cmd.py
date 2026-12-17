@@ -8,6 +8,7 @@ import sys
 from datetime import datetime
 from typing import Any, List
 
+from ai_r._search_timeout import DEFAULT_TIMEOUT, timed_search
 from ai_r.cli.shared import (
     _add_filter_group,
     _add_redact_flag,
@@ -53,6 +54,10 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Emit JSON instead of a human-readable table.",
     )
+    search_p.add_argument(
+        "--timeout", type=float, default=DEFAULT_TIMEOUT, metavar="SECONDS",
+        help="Search deadline in seconds (default: %(default)g, maximum: 86400).",
+    )
     _add_filter_group(search_p)
     _add_redact_flag(search_p)
     search_p.set_defaults(func=_run_search)
@@ -96,13 +101,12 @@ def _run_search(args: argparse.Namespace) -> int:
 
     sort = getattr(args, "sort", "relevance")
 
-    from ai_r import mcp_server as _mcp
-
     # Delegate the actual search to mcp_server (single source of truth for
     # query parsing, scope matching, operator combination, and relevance
     # ranking). We pass limit=0 so the full ranked result set comes back;
     # we then apply date filters (order-preserving) and trim ourselves.
-    raw = _mcp.search_sessions(
+    raw = timed_search(
+        getattr(args, "timeout", DEFAULT_TIMEOUT),
         query=query,
         agent=args.agent,
         scope=scope,
@@ -112,8 +116,12 @@ def _run_search(args: argparse.Namespace) -> int:
         redact=_want_redact(args),
     )
 
-    if isinstance(raw, dict) and raw.get("error") == "invalid_argument":
-        return _exit_with_error(raw.get("message", "invalid argument"))
+    if raw.get("error"):
+        code = 124 if raw["error"] == "timeout" else 1
+        if args.json:
+            print(json.dumps(raw), file=sys.stderr)
+            return code
+        return _exit_with_error(raw["message"], code=code)
 
     results = raw["results"]
     filtered: List[dict[str, Any]] = []

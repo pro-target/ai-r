@@ -661,6 +661,16 @@ def find_tool_calls(
         # and mirror ``find_file_edits``.
         from ai_r.diagnostics import empty_result_diagnostics
 
+        # A direct lookup did not enumerate the corpus. Use the shared
+        # inventory for both the corpus size and the missing-UUID check.
+        if not scanned_sessions and len(targets) == 1:
+            target = targets[0]
+            try:
+                scanned_sessions[target.value.lower()] = cached_list_sessions(
+                    target, PARSERS[target]
+                )
+            except (ValueError, OSError):
+                pass  # Let diagnostics report the source failure as usual.
         response["diagnostics"] = empty_result_diagnostics(
             agent=agent,
             since=since,
