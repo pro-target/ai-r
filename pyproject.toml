@@ -85,6 +85,9 @@ Issues = "https://github.com/pro-target/ai-r/issues"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"ai_r.templates" = ["session_note.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # Resolve ``ai_r`` from the working tree, never a stale site-packages wheel:

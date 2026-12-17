@@ -35,9 +35,11 @@ jobs:
           wheels = list(pathlib.Path("dist").glob("*.whl"))
           if not wheels:
               sys.exit("no wheel built")
-          meta = zipfile.ZipFile(wheels[0]).read(
-              next(n for n in zipfile.ZipFile(wheels[0]).namelist() if n.endswith(".dist-info/METADATA"))
-          ).decode()
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              template = "ai_r/templates/session_note.md"
+              if wheel.read(template) != (pathlib.Path("src") / template).read_bytes():
+                  sys.exit(f"wheel template differs from source: {template}")
+              meta = wheel.read(next(n for n in wheel.namelist() if n.endswith(".dist-info/METADATA"))).decode()
           fields = dict(
               line.split(": ", 1) for line in meta.splitlines() if ": " in line and not line.startswith(" ")
           )
