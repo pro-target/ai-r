@@ -41,6 +41,25 @@ def test_list_sessions_synthetic(fake_codex_session: Path, tmp_sessions_dir: Pat
     assert s.extra.get("cwd") == "/tmp/work"
 
 
+def test_list_orders_sessions_by_work_after_settings_change(tmp_path):
+    def append(sid, hour, kind, payload):
+        row = {"timestamp": f"2026-12-17T{hour:02}:00:00Z", "type": kind, "payload": payload}
+        with (tmp_path / f"rollout-{sid}.jsonl").open("a") as stream:
+            stream.write(json.dumps(row) + "\n")
+
+    for sid, hour in (("old", 10), ("recent", 11)):
+        append(sid, 9, "session_meta", {"id": sid})
+        append(sid, hour, "event_msg", {"type": "task_complete"})
+    append("old", 12, "event_msg", {"type": "thread_settings_applied"})
+
+    def listed():
+        return [(s.uuid, s.date.hour) for s in codex.list_sessions(str(tmp_path))]
+
+    assert listed() == [("recent", 11), ("old", 10)]
+    append("old", 13, "response_item", _user_record("Continue")["payload"])
+    assert listed() == [("old", 13), ("recent", 11)]
+
+
 def test_parse_message(fake_codex_session: Path, tmp_sessions_dir: Path) -> None:
     base = str(tmp_sessions_dir / ".codex" / "sessions")
     s = codex.read_session("test-codex-1", base_dir=base)
