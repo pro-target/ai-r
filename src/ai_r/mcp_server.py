@@ -57,6 +57,7 @@ if str(_SRC) not in sys.path:
 
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 
+from ai_r._search_timeout import DEFAULT_TIMEOUT, timed_search  # noqa: E402
 from ai_r import __version__  # noqa: E402
 from ai_r.find_file_edits import (  # noqa: E402
     PARSERS as _PARSERS,
@@ -331,6 +332,9 @@ class _StrictArgsMCPServer(MCPServer):
                 # byte-identical to what a tool returning this dict would
                 # produce (JSON text content).
                 return tool.fn_metadata.convert_result(error_payload)
+            # Bound transport calls even when a client omits the budget.
+            if name == "search_sessions" and arguments.get("timeout_seconds") is None:
+                arguments = {**arguments, "timeout_seconds": DEFAULT_TIMEOUT}
         # Concurrency (F6/http): our tool functions are SYNCHRONOUS and can
         # spend hundreds of ms scanning the corpus.  mcp 2.x runs a sync tool
         # on a worker thread itself (``FuncMetadata.call_fn``:
@@ -1463,7 +1467,7 @@ def read_session(
                     sidecars[tuid] = side
         children_out: List[dict[str, Any]] = []
         child_blocks: List[Optional[dict[str, Any]]] = []
-        for child in _children_of(session.uuid):
+        for child in _children_of(session.uuid, agent=agent):
             child_parser: Optional[ParserModule] = _PARSERS.get(child.agent)
             child_msgs: List[Any] = []
             if child_parser is not None:
@@ -1651,7 +1655,7 @@ def find_tool_calls(
     selects output truncation — ``"head"``/``"tail"``/``"smart"``;
     ``None`` is adaptive (``"smart"`` on errors, ``"head"`` otherwise).
     Each record also carries ``is_error_reliable`` (``True`` for
-    Claude/OpenCode/ZCode/Antigravity) plus the wrapper-aware classification: ``tool_kind``
+    Claude/OpenCode/ZCode/Antigravity/Pi) plus the wrapper-aware classification: ``tool_kind``
     (``edit``/``write``/``read``/``bash``/``task``/``skill``/``mcp``/
     ``web``/``other``) and ``tool_resolved`` — the real name under a
     Skill/Task/MCP wrapper (subagent type, skill name, or
@@ -1760,7 +1764,7 @@ def session_stats(
     ``{input, output, reasoning, cache_read, cache_write, total, exact,
     estimated, unknown}``.  Per session the numbers are *exact* where the
     agent's own files record usage (Claude ``message.usage``, Codex
-    ``token_count``, OpenCode/ZCode ``message.data.tokens``, Pi ``usage``,
+    ``token_count`` reconciled after compaction, OpenCode/ZCode ``message.data.tokens``, Pi ``usage``,
     Antigravity v1.5+ ``transcript_full.jsonl``); a session without a
     recorded signal (e.g. legacy Antigravity ``overview.txt``) gets a
     transcript-volume **estimate** — tokenized with the optional
@@ -1899,8 +1903,8 @@ def network(
 
     One call answers "where did an agent reach out to the network — and
     how risky did those requests look?".  A preset over the existing core,
-    not a second engine: ONE ``query`` scan (``type="tool_call"``,
-    ``tool_kind="web"``) supplies the candidates — Claude
+    not a second engine: one ``query`` scan for web and MCP tool calls
+    supplies the candidates — Claude
     ``WebFetch``/``WebSearch``, OpenCode ``webfetch``, Codex ``web_search``
     (surfaced from ``web_search_call`` rollout records),
     Gemini/Antigravity ``web_fetch``/``google_web_search``/``search_web``/
@@ -1931,12 +1935,11 @@ def network(
     (``truncated``).
 
     Honesty caveats (documented, not hidden): risk labels are a
-    deterministic dictionary, not a threat oracle; MCP-mediated network
-    access (browser-automation servers etc.) stays under
-    ``tool_kind="mcp"`` — a name alone cannot prove an MCP server touches
-    the network, so it is never guessed into this audit.  Risk assessment
+    deterministic dictionary, not a threat oracle; known MCP navigation
+    and fetch tools require a recorded HTTP(S) URL. Other MCP calls
+    increment ``unclassified_mcp_calls`` before filters and pagination.  Risk assessment
     runs on the RAW stored strings; ``redact=true`` (default) masks
-    secrets only in the emitted ``url``/``query``/``session_title`` fields
+    secrets in URLs, queries, session titles, domains and domain totals
     (``redactions`` type→count dict when anything was masked).  When
     ``count == 0`` the response carries ``diagnostics`` so an empty result
     is explainable.
@@ -2283,10 +2286,14 @@ def search_sessions(
     noise: str = "include",
     redact: bool = True,
     include_thinking: bool = False,
+    timeout_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
     """Case-insensitive search across sessions.
 
     Args:
+        timeout_seconds: Positive wall-clock limit up to 86400 seconds.
+            MCP calls default to 120 seconds. Direct Python calls without
+            a limit reuse the current process and its search caches.
         query: Search string. Supports:
             * Bare words: ``pwa manifest`` (AND default)
             * Quoted phrases: ``"exact phrase"``
@@ -2357,6 +2364,12 @@ def search_sessions(
     Errors are returned as a top-level ``{"error": ..., "message": ...}``
     dict (matches the existing convention).
     """
+    if timeout_seconds is not None:
+        return timed_search(
+            timeout_seconds, query=query, agent=agent, scope=scope, operator=operator,
+            limit=limit, sort=sort, noise=noise, redact=redact,
+            include_thinking=include_thinking,
+        )
     needle = (query or "").strip()
     if not needle:
         return {"results": [], "count": 0}
@@ -2717,9 +2730,9 @@ def query(
                 "for top-level sessions"
             ),
         }
-    # Filled by the core scan with the per-agent list_sessions() results,
-    # reused by the empty-result diagnostics so an empty result never pays
-    # for a second corpus walk.
+    # Let the core probe a single UUID directly across the requested
+    # agents. Inventory data is needed only when diagnostics are emitted.
+    direct = isinstance(session, str) and bool(session.strip()) and parent is None
     scanned_sessions: dict[str, Any] = {}
     redactions: dict[str, int] = {}
     semantic_info: dict[str, Any] = {}
@@ -2748,7 +2761,7 @@ def query(
             project_dir=project_dir,
             parent=parent,
             group=group,
-            scanned_sessions_out=scanned_sessions,
+            scanned_sessions_out=None if direct else scanned_sessions,
             redact=redact,
             redactions_out=redactions,
             semantic_out=semantic_info,
@@ -2774,6 +2787,14 @@ def query(
     if semantic_info:
         result["semantic"] = semantic_info
     if not events:
+        if direct:
+            for target in _target_agents(agent):
+                try:
+                    scanned_sessions[target.value.lower()] = _cached_agent_sessions(
+                        target.value, _PARSERS[target]
+                    )
+                except (OSError, ValueError):
+                    pass  # diagnostics reports unavailable sources
         result["diagnostics"] = _empty_diagnostics(
             agent=agent,
             since=since,

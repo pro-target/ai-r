@@ -1,7 +1,7 @@
 """The ``network`` preset (F4.3) — network-egress audit across agents.
 
 Answers "where did an agent reach out to the network — and how risky did
-those requests look?" in one call.  A *network event* is any tool call the
+those requests look?" in one call.  The audit includes known MCP tools with HTTP(S) targets and calls the
 wrapper-aware classifier marks ``tool_kind="web"`` (F3.1): Claude
 ``WebFetch``/``WebSearch``, OpenCode ``webfetch``, Codex ``web_search``
 (surfaced from ``web_search_call`` rollout records), Gemini/Antigravity
@@ -12,7 +12,7 @@ This is a preset over the existing core, NOT a second engine (project
 preset rule):
 
 1. **Step 1 — candidates** come from ONE :func:`ai_r.events.query` scan
-   (``type="tool_call"``, ``tool_kind="web"``) — session iteration,
+   (``type="tool_call"``, selecting web and MCP events) — session iteration,
    agent/session/date/noise/project_dir facets and event ids are all the
    query core's, nothing is re-implemented here.
 2. **Deterministic selection** — the request target (``url``/``query``) is
@@ -42,20 +42,18 @@ expanded into extra records — documented single-target simplification.
 
 Honesty rules (same as the rest of the package): all agents are equal —
 any parser that surfaces web-kind calls participates; a format without a
-per-result error flag keeps ``is_error: null``; MCP-mediated network
-access (``tool_kind="mcp"``, e.g. browser-automation servers) is NOT
-classified as ``web`` — a name alone cannot prove an MCP server touches
-the network, so those calls stay visible under ``tool_kind="mcp"``
-instead of being guessed into this audit.
+per-result error flag keeps ``is_error: null``. Known MCP tools with a
+recorded HTTP(S) URL contribute fetch requests. Other MCP calls contribute
+to ``unclassified_mcp_calls`` before request filters and pagination.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-from ai_r.events._common import resolve_tool
 from ai_r.events.query import query as _query
 from ai_r.parsers import PARSERS, Message, target_agents
 from ai_r.redact import merge_redaction_counts, redact_text
@@ -245,25 +243,22 @@ def _ref_value(refs: Sequence[dict], key: str) -> Optional[Any]:
     return None
 
 
-def _web_entries(msg: Any) -> List[dict]:
-    """The message's ``web``-kind tool_use entries, in stream order.
+_MCP_URL_TOOLS = frozenset({
+    "mcp__claude-in-chrome__navigate", "mcp__fetch__fetch",
+    "mcp__playwright__browser_navigate", "mcp__playwright__goto",
+    "mcp__playwright__navigate", "mcp__puppeteer__puppeteer_navigate",
+    "mcp__puppeteer__goto", "mcp__puppeteer__navigate",
+})
 
-    Mirrors the event-construction filter of
-    :func:`ai_r.events.model._messages_to_events` exactly (dict entries
-    with a non-empty string name, classified by :func:`resolve_tool`), so
-    the k-th entry here corresponds to the k-th ``tool_kind="web"`` event
-    of the same ``message_index``.
-    """
-    out: List[dict] = []
-    for tool in getattr(msg, "tool_use", ()) or ():
-        if not isinstance(tool, dict):
-            continue
-        name = tool.get("name", "")
-        if not isinstance(name, str) or not name:
-            continue
-        if resolve_tool(name, None)[0] == "web":
-            out.append(tool)
-    return out
+
+def _masked_domain(url: str, host: str) -> str:
+    """Hide hosts affected by redaction before building any domain rollups."""
+    safe_url, _ = redact_text(url)
+    if safe_url == url:
+        return host
+    # Brackets in a redaction marker would otherwise be parsed as IPv6 syntax.
+    parsable = re.sub(r"\[REDACTED_[A-Z0-9_]+\]", "redacted", str(safe_url))
+    return host if _host_of(parsable) == host else "[REDACTED_DOMAIN]"
 
 
 # --- the preset ---------------------------------------------------------------
@@ -283,10 +278,10 @@ def network(
     project_dir: Optional[str] = None,
     redact: bool = True,
 ) -> dict[str, Any]:
-    """Audit network egress — web-kind tool calls + risk heuristics (F4.3).
+    """Audit recorded web calls and recognized MCP requests for risk (F4.3).
 
     The baked chain (see module docstring): ONE ``query`` scan for
-    ``web``-kind tool calls → target extraction (``url``/``query``) from
+    web and MCP tool calls → target extraction (``url``/``query``) from
     each call's own input → the deterministic risk dictionary → per-domain
     and per-risk rollups.
 
@@ -344,6 +339,7 @@ def network(
                 }, ...
               ],
               "count": N,               # full match set (post filters)
+              "unclassified_mcp_calls": U,  # scoped MCP calls without a known target
               "risky_count": M,         # records with >= 1 risk label
               "by_domain": {"api.github.com": 3, ...},  # url-less skipped
               "by_risk": {"plain_http": 2, ...},
@@ -388,7 +384,8 @@ def network(
     scanned_sessions: dict[str, Any] = {}
     events = _query(
         type="tool_call",
-        tool_kind="web",
+        _tool_kinds=frozenset(("web", "mcp")),
+        _include_tool_index=True,
         agent=agent,
         session=session,
         since=since,
@@ -414,7 +411,12 @@ def network(
     # session's messages are read ONCE and paired with its events.
     by_session: dict[str, dict[int, List[dict[str, Any]]]] = {}
     agent_by_session: dict[str, str] = {}
+    unclassified_mcp_calls = 0
     for ev in events:
+        if ev["tool_kind"] == "mcp":
+            unclassified_mcp_calls += 1
+            if _ref_value(ev.get("refs") or (), "tool") not in _MCP_URL_TOOLS:
+                continue
         sid = ev.get("session_id") or ""
         idx = ev.get("message_index", -1)
         if not sid or not isinstance(idx, int) or idx < 0:
@@ -434,16 +436,25 @@ def network(
         for idx, msg_events in by_msg.items():
             if not (0 <= idx < len(messages)):
                 continue
-            entries = _web_entries(messages[idx])
-            # Pair the k-th web event of this message with the k-th web
-            # tool_use entry — both lists are built with the same filter in
-            # the same order (see _web_entries).
-            msg_events.sort(
-                key=lambda e: int(str(e.get("id", "")).rsplit(":", 1)[-1] or 0)
-            )
-            for ev, entry in zip(msg_events, entries):
+            entries = messages[idx].tool_use
+            for ev in msg_events:
+                tool_index = ev["_tool_index"]
+                if not isinstance(tool_index, int) or not 0 <= tool_index < len(entries):
+                    continue
+                entry = entries[tool_index]
+                if not isinstance(entry, dict) or entry.get("name") != ev["text"]:
+                    continue
                 payload = _coerce_input(entry.get("input", ""))
-                url, query_text = request_fields(payload)
+                if ev["tool_kind"] == "mcp":
+                    url = _first_str_value(payload, ("url",))
+                    if (not url
+                            or not url.lower().startswith(("http://", "https://"))
+                            or not _host_of(url)):
+                        continue
+                    query_text = None
+                    unclassified_mcp_calls -= 1
+                else:
+                    url, query_text = request_fields(payload)
                 req_kind = (
                     "fetch" if url else ("search" if query_text else None)
                 )
@@ -479,7 +490,10 @@ def network(
                     # slice.
                     "url": None,
                     "query": None,
-                    "domain": host,
+                    "domain": (
+                        _masked_domain(url, host)
+                        if redact and url and host and "secret_in_url" in risks else host
+                    ),
                     "risks": risks,
                     # Honest tri-state: absent ref = no correlated outcome
                     # signal for this agent/call → null, never False.
@@ -540,6 +554,7 @@ def network(
         "requests": records,
         "count": total,
         "risky_count": risky_count,
+        "unclassified_mcp_calls": unclassified_mcp_calls,
         "by_domain": by_domain,
         "by_risk": by_risk,
         "truncated": truncated,

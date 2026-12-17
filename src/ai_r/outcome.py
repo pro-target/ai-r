@@ -5,11 +5,11 @@ returns ``"unknown"`` when neither is present — the status is never guessed:
 
 1. **Tool-call error rate** — the share of tool results the agent itself
    flagged as failed.  The flag is a *real* source signal for Claude
-   (``tool_result.is_error``), OpenCode/ZCode (``state.status == "error"``),
+   (``tool_result.is_error``), Pi (``isError``), OpenCode/ZCode (``state.status == "error"``),
    and Antigravity (v1.5+ ``MODEL/GENERIC`` status/error in
    ``transcript_full.jsonl`` / ``conversations/<uuid>.db``; legacy
-   ``overview.txt`` sessions carry no tool results); Codex / Pi records
-   carry no per-result error flag, so for them ``tool_errors`` /
+   ``overview.txt`` sessions carry no tool results); Codex runtime headers
+   give partial evidence, so its ``tool_errors`` /
    ``error_rate`` are ``None`` (absence is honest, mirrors
    ``find_tool_calls.is_error_reliable``).
 2. **User-verdict dictionary** — bilingual (ru + en) success/failure
@@ -67,6 +67,7 @@ ERROR_FLAG_RELIABLE_AGENTS: frozenset[AgentName] = frozenset(
         AgentName.CLAUDE,
         AgentName.OPENCODE,
         AgentName.ZCODE,
+        AgentName.PI,
         AgentName.ANTIGRAVITY,
     }
 )
@@ -273,7 +274,7 @@ def _is_agent_runtime_turn(msg: Message) -> bool:
     """Whether ``msg`` is a synthetic harness/runtime turn (e.g. compact summary)."""
     extra = msg.extra if isinstance(msg.extra, dict) else {}
     semantics = extra.get("semantics")
-    return isinstance(semantics, dict) and semantics.get("origin") == "agent_runtime"
+    return isinstance(semantics, dict) and semantics.get("origin") in ("agent_runtime", "system")
 
 
 def _tail_user_texts(messages: Sequence[Message]) -> list[str]:

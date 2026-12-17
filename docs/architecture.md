@@ -91,9 +91,65 @@ Path resolution per agent:
 | OpenCode | `~/.local/share/opencode/opencode.db` (or snap variants) |
 | Antigravity | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-backup}/brain/<uuid>/` + `conversations/<uuid>.db` (`.pb` / `conversation_summaries.db` / `subagents/<uuid>.json` fallbacks, dedup by `uuid`) |
 | Pi | `~/.pi/agent/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl` |
+| ZCode | `~/.zcode/cli/db/db.sqlite` and rollout files |
+
+Claude discovery and exact lookups check for empty project directories
+before sorting candidate paths and tracking directory identities. A project
+containing only an empty `memory/` directory is skipped for that scan.
+Nonempty directories still participate in nested subagent discovery.
 
 The `Session` and `Message` models are shared; see
 [`src/ai_r/parsers/models.py`](../src/ai_r/parsers/models.py).
+
+ZCode replays sliding input snapshots and deltas by absolute message offset.
+A full snapshot resets the conversation. Missing positions do not create
+placeholder messages. For an assistant turn without text, a recorded
+`error.data.message` supplies the text while the structured error remains
+in `Message.extra`. Existing text takes precedence.
+
+OpenCode resolves both native and Snap defaults under `AI_R_HOME` when set.
+Explicit database paths retain priority. ZCode user messages preserve the
+source in `extra.semantics` and normalize `real_user` to `human`, and
+`system` or `agent_runtime` to `harness`. Unknown event origins stay unset.
+
+### Search deadlines
+
+The CLI and MCP transport route session searches through
+`src/ai_r/_search_timeout.py`. It passes arguments on stdin, starts one
+interpreter and reaps it on timeout. The budget covers worker startup
+and search. A timed search has its own caches and cannot reuse a warm
+server cache. Direct Python calls without a budget remain in process.
+
+### Session boundaries and tool results
+
+The Codex parser skips inherited history only after matching the child and
+parent headers. Child events start at the child's settings marker. Only one
+opposite-format mirror of the same full user text is suppressed per pair.
+Inline selections remain part of the original text for proof verification.
+After compaction, Codex reconciles unique local `response_id` usage with
+`thread_token_usage` before replacing a short cumulative snapshot. Conflicts
+without corroboration fall back to a labeled estimate or unknown. Legacy
+logs without request records retain the cumulative counter. Guardian usage
+and other threads are excluded.
+Agent messages and task failures carry their native type in message metadata.
+
+Codex and Pi use the shared `_tool_link` helper for both sides of a tool
+exchange. The event layer and `find_tool_calls` join on `tool_use_id`.
+A single-agent, single-session lookup reads the session directly. Empty
+results retain corpus diagnostics. One-shot CLI listings skip the process-local
+inventory cache and its extra filesystem walk.
+
+The network preset selects web and MCP calls in one query pass. It keeps
+the original event IDs and applies the same risk and redaction rules to
+known MCP URL tools. Other MCP calls contribute only to the unclassified
+count for the selected corpus. The internal tool index links each event
+to its original input even when date filters remove earlier calls in the
+same message. Unknown MCP names require no second read. Domain redaction
+precedes aggregation and pagination.
+
+ZCode selection side chats keep `extra.forked_from` outside the subagent
+cost tree. Antigravity retains system-authored failure notifications from
+the mailbox envelope alongside task calls.
 
 ### UUID validation
 
@@ -302,6 +358,17 @@ records adding an optional shared transport as the fix.
   transport.
 
 ### ADR: core read caches — one scan, one parse per unchanged session
+
+An explicit agent filter on `read_session` also scopes child enumeration.
+A single session ID in `query` can be probed directly without assembling
+the full inventory. Empty responses use the signature-checked inventory
+for both corpus size and UUID diagnostics, as do empty tool searches.
+
+Codex keeps two process-local caches of up to 4096 successful header and
+summary reads each. Keys include the path, device, inode, modification
+and change times in nanoseconds, and size. A growing rollout invalidates
+its own metadata independently of other files. No message body is stored
+in these caches. Each returned summary gets its own metadata mapping.
 
 Every hot core call (`iter_events` → `get_body` / `query` / the plan
 projections / `audit_brief`) used to re-run the parser's full corpus scan

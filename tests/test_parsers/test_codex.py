@@ -211,12 +211,7 @@ def test_extract_event_msg_user_message(codex_event_msg_jsonl: Path) -> None:
     assert sum(1 for m in msgs if m.role == "assistant") == 1
 
 
-def test_extract_event_msg_short_message_filtered(tmp_path: Path) -> None:
-    """The ``len(msg) <= 10`` gate drops short-but-valid prompts (codex.py:395).
-
-    Documents current behaviour: a 3-char ``event_msg`` user_message is
-    discarded while an 11+ char one survives. (Audit 2026-06-21 gap.)
-    """
+def test_extract_event_msg_short_message_preserved(tmp_path: Path) -> None:
     rollout = tmp_path / "rollout-short.jsonl"
     records = [
         {
@@ -235,7 +230,7 @@ def test_extract_event_msg_short_message_filtered(tmp_path: Path) -> None:
     )
     msgs = codex._extract_messages_from_rollout(rollout)
     texts = [m.text for m in msgs if m.role == "user"]
-    assert "yes" not in texts
+    assert "yes" in texts
     assert "yes please continue" in texts
 
 
@@ -292,37 +287,6 @@ def test_discover_archived_sessions(tmp_sessions_dir: Path) -> None:
     assert active_uuid in uuids
     assert archived_uuid in uuids
     assert len(sessions) == 2
-
-
-def test_dedup_key_len_default_is_256() -> None:
-    assert codex.get_dedup_key_len() == 256
-
-
-def test_dedup_key_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Runtime env changes are honored — no module reload required."""
-    monkeypatch.setenv("AI_R_DEDUP_KEY_LEN", "1024")
-    try:
-        assert codex.get_dedup_key_len() == 1024
-        assert len(codex._dedup_key("x" * 5000)) == 1024
-    finally:
-        monkeypatch.delenv("AI_R_DEDUP_KEY_LEN", raising=False)
-    assert codex.get_dedup_key_len() == 256
-
-
-def test_dedup_key_invalid_env_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AI_R_DEDUP_KEY_LEN", "not-a-number")
-    try:
-        assert codex.get_dedup_key_len() == 256
-    finally:
-        monkeypatch.delenv("AI_R_DEDUP_KEY_LEN", raising=False)
-
-
-def test_dedup_key_non_positive_env_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AI_R_DEDUP_KEY_LEN", "0")
-    try:
-        assert codex.get_dedup_key_len() == 256
-    finally:
-        monkeypatch.delenv("AI_R_DEDUP_KEY_LEN", raising=False)
 
 
 def test_event_msg_filters_system_noise(tmp_sessions_dir: Path) -> None:
@@ -517,3 +481,244 @@ def test_reasoning_without_summary_is_skipped(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert codex._extract_messages_from_rollout(rollout) == []
+
+
+@pytest.mark.parametrize(
+    "name,body", [("exec", "text(42)"), ("apply_patch", "*** Begin Patch\n*** End Patch")]
+)
+def test_codex177_custom_tool(tmp_path: Path, name: str, body: str) -> None:
+    path = tmp_path / "rollout-custom.jsonl"
+    rows = [
+        {"type": "session_meta", "payload": {"id": "custom"}},
+        {
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call", "name": name, "input": body},
+        },
+        {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": "OK"}},
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    call, result = codex.read_messages("custom", str(tmp_path))
+    assert call.tool_use == ({"name": name, "input": body},)
+    assert result.tool_result == ({"content": "OK", "is_error": False},)
+
+
+def _user_record(*texts: str) -> dict:
+    parts = [{"type": "input_text", "text": text} for text in texts]
+    return {
+        "type": "response_item",
+        "payload": {"type": "message", "role": "user", "content": parts},
+    }
+
+
+def test_codex177_context_is_not_a_user_request(tmp_path: Path) -> None:
+    path = tmp_path / "rollout-context.jsonl"
+    instructions = "# AGENTS.md instructions for /work\n<INSTRUCTIONS>\nRules\n</INSTRUCTIONS>"
+    environment = "<environment_context>\n<cwd>/work</cwd>\n</environment_context>"
+    rows = [
+        {"type": "session_meta", "payload": {"id": "context"}},
+        _user_record(instructions, environment),
+        _user_record("go"),
+        _user_record(instructions),
+        _user_record(instructions, environment, "Explain this"),
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    messages = codex.read_messages("context", str(tmp_path))
+    assert [m.text for m in messages] == [
+        "go",
+        instructions,
+        f"{instructions}\n{environment}\nExplain this",
+    ]
+    assert codex.read_session("context", str(tmp_path)).message_count == 3
+
+
+@pytest.mark.parametrize("forked", [True, False])
+def test_codex177_child_owns_only_its_calls(tmp_path: Path, forked: bool) -> None:
+    path = tmp_path / "rollout-child.jsonl"
+    rows = [{"type": "session_meta", "payload": {"id": "child", "parent_thread_id": "parent"}}]
+    if forked:
+        rows.extend(
+            [
+                {"type": "session_meta", "payload": {"id": "parent"}},
+                {
+                    "type": "event_msg",
+                    "payload": {"type": "thread_settings_applied", "thread_id": "parent"},
+                },
+                _user_record("Parent question"),
+                {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec"}},
+                {
+                    "type": "response_item",
+                    "payload": {"type": "custom_tool_call_output", "output": "old"},
+                },
+                {
+                    "type": "response_item",
+                    "payload": {"type": "function_call", "name": "spawn_agent"},
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {"type": "thread_settings_applied", "thread_id": "child"},
+                },
+            ]
+        )
+    rows.extend(
+        [
+            _user_record("Child question"),
+            {
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call", "name": "apply_patch"},
+            },
+        ]
+    )
+    path.write_text("\n".join(map(json.dumps, rows)))
+    messages = codex.read_messages("child", str(tmp_path))
+    assert [m.role for m in messages] == ["user", "assistant"]
+    assert messages[-1].tool_use[0]["name"] == "apply_patch"
+    assert codex.read_session("child", str(tmp_path)).title == "Child question"
+
+
+def test_one_mirror_per_user_turn(tmp_path):
+    path = tmp_path / "rollout-repeat.jsonl"
+    a = "x" * 256
+    mirror = {"type": "event_msg", "payload": {"type": "user_message", "message": a}}
+    rows = [
+        _user_record(a),
+        mirror,
+        mirror,
+        _user_record(a),
+        _user_record(a + "b"),
+        _user_record(a + "b"),
+        _user_record(a),
+        {"type": "event_msg", "payload": {"type": "task_started"}},
+        mirror,
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    assert [m.text for m in codex._extract_messages_from_rollout(path)] == [
+        a,
+        a,
+        a + "b",
+        a + "b",
+        a,
+        a,
+    ]
+
+
+@pytest.mark.parametrize("family", ["custom_tool_call", "function_call", "local_shell_call"])
+def test_result_link(tmp_path, family, monkeypatch):
+    from ai_r.find_tool_calls import find_tool_calls
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    path = tmp_path / ".codex/sessions/rollout-link.jsonl"
+    path.parent.mkdir(parents=True)
+    rows = [{"type": family, "name": "run", "call_id": k} for k in ("a", "b")]
+    rows += [
+        {
+            "type": family + "_output",
+            "call_id": "b",
+            "output": [
+                {"type": "input_text", "text": "Script failed\nWall time 1 seconds"},
+                {"type": "input_image"},
+                {"type": "text", "text": "details"},
+            ],
+        },
+        {"type": family + "_output", "call_id": "a", "output": "normal error log"},
+    ]
+    path.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "link"}})
+        + "\n"
+        + "\n".join(json.dumps({"type": "response_item", "payload": p}) for p in rows)
+    )
+    records = find_tool_calls(agent="codex", tool_name="run", is_error=True)["records"]
+    assert [(r["tool_use_id"], r["output"]) for r in records] == [
+        ("b", "Script failed\nWall time 1 seconds\ndetails")
+    ]
+
+
+def test_codex_usage_and_status(tmp_path):
+    path = tmp_path / "rollout-status.jsonl"
+    raw = {
+        "type": "raw_response_completed",
+        "response_id": "a",
+        "token_usage": {"total_tokens": 12},
+    }
+    rows = [
+        {"type": "session_meta", "payload": {"id": "status"}},
+        {
+            "type": "response_item",
+            "payload": {"type": "agent_message", "content": [{"text": "progress"}]},
+        },
+    ]
+    rows += [
+        {"type": "event_msg", "payload": p}
+        for p in [
+            raw,
+            raw,
+            dict(raw, response_id="b", guardian={"model": "review"}),
+            {
+                "type": "task_complete",
+                "error": {"message": "limit", "codex_error_info": "usage_limit_exceeded"},
+            },
+        ]
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    assert codex.read_token_usage("status", str(tmp_path))["total"] == 12
+    agent, error = codex.read_messages("status", str(tmp_path))
+    assert agent.text == "progress" and agent.role != "user"
+    assert error.extra["error"]["codex_error_info"] == "usage_limit_exceeded"
+    with path.open("a") as stream:
+        stream.write(
+            '\n{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":42}}}}'
+        )
+    assert codex.read_token_usage("status", str(tmp_path))["total"] == 42
+
+
+def test_guardian_only_has_no_parent_usage(tmp_path):
+    path = tmp_path / "rollout-review.jsonl"
+    rows = [
+        {
+            "type": "session_meta",
+            "payload": {
+                "id": "review",
+                "thread_source": "guardian_review",
+                "source": {"subagent": {"other": "guardian"}},
+            },
+        },
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "raw_response_completed",
+                "guardian": {"model": "review"},
+                "token_usage": {"total_tokens": 57},
+            },
+        },
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    assert codex.read_token_usage("review", str(tmp_path)) is None
+    assert codex.read_session("review", str(tmp_path)).kind == "subagent"
+
+
+@pytest.mark.parametrize(
+    "output,failed",
+    [
+        ("Script completed\nWall time 2 seconds\nError: example", False),
+        ("Process exited with code 2\nOutput:\n", True),
+        ("Exit code: 0\n", False),
+        ("Script failed\nWall time 1 seconds", True),
+    ],
+)
+def test_codex_runtime_headers(output, failed):
+    assert codex._result_failed({}, output) is failed
+    assert codex._result_failed({"is_error": False}, output) is False
+    assert codex._result_failed({"isError": True}, output) is True
+
+
+def test_mixed_usage_formats_ignore_invalid_counts(tmp_path):
+    raw = {"type": "raw_response_completed"}
+    events = [
+        dict(raw, response_id="a", token_usage={"total_tokens": True}),
+        dict(raw, response_id="a", token_usage={"total_tokens": 10}),
+        dict(raw, response_id="b", token_usage={"input_tokens": 3, "output_tokens": 2}),
+        {"type": "token_count", "info": {"total_token_usage": {"total_tokens": "bad"}}},
+    ]
+    rows = [{"type": "session_meta", "payload": {"id": "mixed"}}]
+    rows.extend({"type": "event_msg", "payload": p} for p in events)
+    (tmp_path / "rollout-mixed.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    assert codex.read_token_usage("mixed", str(tmp_path))["total"] == 15

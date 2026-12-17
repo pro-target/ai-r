@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,31 +141,9 @@ def test_mcp_list_sessions_claude() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _first_claude_uuid() -> str | None:
-    base = Path("~/.claude/projects").expanduser()
-    if not base.is_dir():
-        return None
-    for jsonl in base.glob("*/*.jsonl"):
-        return jsonl.stem
-    return None
-
-
-def test_mcp_read_session_existing() -> None:
-    uuid = _first_claude_uuid()
-    if uuid is None:
-        pytest.skip("no real Claude session on this host")
-    # The autouse ``_isolate_ai_r_home`` fixture points
-    # ``AI_R_HOME`` at an empty fake tree, so the Claude parser
-    # would not find the real session.  Unset it for the duration of
-    # this test.
-    saved_home = os.environ.get("AI_R_HOME")
-    os.environ.pop("AI_R_HOME", None)
-    try:
-        texts = _run(_call("read_session", {"uuid": uuid, "agent": "claude"}))
-    finally:
-        if saved_home is not None:
-            os.environ["AI_R_HOME"] = saved_home
-
+def test_mcp_read_session_existing(claude_read_uuid: str) -> None:
+    uuid = claude_read_uuid
+    texts = _run(_call("read_session", {"uuid": uuid, "agent": "claude"}))
     payload = json.loads(texts[0])
     assert payload["uuid"] == uuid
     assert payload["agent"] == "CLAUDE"
@@ -769,20 +746,17 @@ def test_read_session_unknown_agent_returns_error_dict() -> None:
     assert result.get("error") == "invalid_argument"
 
 
-def test_read_session_not_found_returns_error_dict() -> None:
+def test_read_session_not_found_returns_error_dict(tmp_path, monkeypatch, fake_claude_session) -> None:
     """A nonexistent uuid -> ``not_found`` error dict."""
-    # Disable AI_R_HOME so the parser looks at the real tree,
-    # then ask for a uuid that is not in it.
-    saved_home = os.environ.get("AI_R_HOME")
-    os.environ.pop("AI_R_HOME", None)
-    try:
-        result = read_session(
-            uuid="definitely-not-a-real-uuid-xyzzy",
-            agent="claude",
-        )
-    finally:
-        if saved_home is not None:
-            os.environ["AI_R_HOME"] = saved_home
+    # This id exists only outside the isolated parser root.
+    outside = tmp_path / "outside"
+    monkeypatch.setenv("HOME", str(outside))
+    decoy = outside / ".claude/projects/other/definitely-not-a-real-uuid-xyzzy.jsonl"
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text(fake_claude_session.read_text().replace(
+        fake_claude_session.stem, decoy.stem
+    ))
+    result = read_session(uuid=decoy.stem, agent="claude")
     assert isinstance(result, dict)
     assert result.get("error") == "not_found"
     assert result.get("agent") == "CLAUDE"

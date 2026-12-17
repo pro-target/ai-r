@@ -4,19 +4,30 @@
 # "python: not found"). Override if your venv exposes a different name.
 PYTHON ?= python3
 
+# Resolve the queue before changing HOME. Only the queue can verify nesting.
+# Pass the test command directly and never retry a failed invocation.
+define run_tests
+set -- $(1); \
+queue="$$HOME/.agents/scripts/test_queue.py"; \
+if [ -z "$$CI" ] && [ -f "$$queue" ]; then \
+    exec python3 "$$queue" run --project ai-r --mode "$@" -- "$$@"; \
+fi; \
+exec "$$@"
+endef
+
 # Full suite as developers run it locally (host data is used where present).
 test:
-	pytest --cov=src/ai_r --cov-fail-under=85 --cov-report=term
+	$(call run_tests,pytest --cov=src/ai_r --cov-fail-under=85 --cov-report=term)
 
 # Mimics a clean CI runner: empty HOME + host tests deselected. Any
 # non-host test that secretly needs real session data fails HERE, locally,
 # before it can turn main red. Run this before pushing.
 test-hermetic:
-	HOME=$$(mktemp -d) pytest -m "not host" --cov=src/ai_r --cov-fail-under=85 --cov-report=term
+	$(call run_tests,sh -c 'HOME=$$(mktemp -d) && export HOME && exec "$$@"' sh pytest -m "not host" --cov=src/ai_r --cov-fail-under=85 --cov-report=term)
 
 # Only the host-integration tests (need real ~/.claude, ~/.codex, … data).
 test-host:
-	pytest -m host
+	$(call run_tests,pytest -m host)
 
 # Mirrors the CI `lint` job exactly (import smoke + ruff + mypy) so a red lint
 # is caught HERE, before push — not on CI. Run before every push.

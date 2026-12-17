@@ -264,14 +264,16 @@ def _stringify(value: object) -> str:
 # SQLite layer (canonical)
 # ---------------------------------------------------------------------------
 
-_SELECT_ALL_SESSIONS = (
-    "SELECT id, parent_id, title, directory, time_created, time_updated "
-    "FROM session ORDER BY time_updated DESC"
-)
-_SELECT_SESSION = (
-    "SELECT id, parent_id, title, directory, time_created, time_updated "
-    "FROM session WHERE id = ?"
-)
+def _session_select(conn: sqlite3.Connection) -> str:
+    # Older stores lack task_type. Retain their parent-based classification.
+    has_type = any(row[1] == "task_type" for row in conn.execute("PRAGMA table_info(session)"))
+    task_type = "task_type" if has_type else "NULL AS task_type"
+    return (
+        "SELECT id, parent_id, title, directory, time_created, time_updated, "
+        f"{task_type} FROM session"
+    )
+
+
 _SELECT_MESSAGE_COUNT = "SELECT COUNT(*) FROM message WHERE session_id = ?"
 _SELECT_MESSAGE_DATA = (
     "SELECT data FROM message WHERE session_id = ? "
@@ -322,6 +324,10 @@ def _row_to_session(
         "time_created": row["time_created"],
         "time_updated": row["time_updated"],
     }
+    if parent and row["task_type"] == "selection_side_chat":
+        # parent_uuid describes a spawning agent for noise and token rollups.
+        extra["forked_from"] = parent
+        parent = None
     meta = subagent_meta.get(sid) if (parent and subagent_meta) else None
     if isinstance(meta, dict):
         for key in ("subagent_type", "spawn_tool_use_id"):
@@ -478,6 +484,12 @@ def _input_intent_extras(message_data: Optional[dict]) -> dict:
         }
         if sem:
             extras["semantics"] = sem
+            if message_data.get("role") == "user":
+                source = sem.get("origin")
+                if source == "real_user":
+                    extras["origin"] = "human"
+                elif source in ("agent_runtime", "system"):
+                    extras["origin"] = "harness"
     intent = message_data.get("metadata")
     intent = intent.get("inputIntent") if isinstance(intent, dict) else None
     if not isinstance(intent, dict):
@@ -670,9 +682,19 @@ def _build_message(
         else None
     )
 
+    extra = _input_intent_extras(message_data)
+    text = "\n".join(text_chunks)
+    # A model failure can leave the assistant row without a single part.
+    # Keep its structured metadata, but expose only the recorded message.
+    if role == "assistant" and not text.strip() and "error" in extra:
+        detail = extra["error"].get("data")
+        reason = detail.get("message") if isinstance(detail, dict) else None
+        if isinstance(reason, str) and reason.strip():
+            text = reason
+
     return Message(
         role=role,
-        text="\n".join(text_chunks),
+        text=text,
         tool_use=tuple(tool_use),
         tool_result=tuple(tool_result),
         timestamp=timestamp,
@@ -685,7 +707,7 @@ def _build_message(
             else None
         ),
         user_refs=tuple(user_refs),
-        extra=_input_intent_extras(message_data),
+        extra=extra,
     )
 
 
@@ -1058,13 +1080,12 @@ def _rollout_input_message_to_message(msg: dict) -> Optional[Message]:
 def _extract_messages_from_rollout(path: Path) -> List[Message]:
     """Replay a rollout model-io JSONL into :class:`Message` objects.
 
-    Each record's ``request.messages`` is that call's input; a ``full``
-    snapshot resets the conversation, a ``delta`` appends at
-    ``messageOffset`` (a ``tail`` is lossy — used only until the first
-    ``full``).  The LAST record's ``response`` (never part of any input
-    snapshot) is appended as the final assistant message.
+    Full snapshots reset the conversation. Both deltas and sliding tails
+    replace the suffix at an absolute messageOffset. A rollout may start
+    mid-session or skip positions, so store only observed messages.
+    The final response has not appeared in a subsequent request yet.
     """
-    conversation: List[dict] = []
+    conversation: List[Tuple[int, Any]] = []
     last_record: Optional[dict] = None
     for record in iter_jsonl_records(path):
         req = record.get("request")
@@ -1075,22 +1096,21 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
         msgs = req.get("messages")
         if not isinstance(msgs, list):
             continue
-        if kind == "delta":
-            offset = req.get("messageOffset")
-            if isinstance(offset, int) and 0 <= offset <= len(conversation):
-                # Replace the known tail position onward with the delta.
-                conversation[offset:] = list(msgs)
-            else:
-                conversation.extend(msgs)
-        elif kind == "tail":
-            if not conversation:
-                # No anchor yet — best-effort start of the conversation.
-                conversation = list(msgs)
-        else:  # "full" (or absent) — reset to the authoritative snapshot
-            conversation = list(msgs)
+        offset = req.get("messageOffset")
+        if kind not in ("delta", "tail"):
+            conversation.clear()
+            offset = 0
+        elif not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            # Without an anchor, a tail may repeat arbitrary prior messages.
+            if kind == "tail" and conversation:
+                continue
+            offset = conversation[-1][0] + 1 if conversation else 0
+        while conversation and conversation[-1][0] >= offset:
+            conversation.pop()
+        conversation.extend(enumerate(msgs, start=offset))
 
     messages: List[Message] = []
-    for msg in conversation:
+    for _, msg in conversation:
         if not isinstance(msg, dict):
             continue
         mapped = _rollout_input_message_to_message(msg)
@@ -1219,7 +1239,7 @@ def list_sessions(
             conn.row_factory = sqlite3.Row
             list_cursor = conn.cursor()
             count_cursor = conn.cursor()
-            rows = list_cursor.execute(_SELECT_ALL_SESSIONS).fetchall()
+            rows = list_cursor.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
             subagent_meta = _subagent_meta_map()
             counts_by_sid, models_by_sid, corrupt_sids = (
                 _batch_counts_and_models(count_cursor)
@@ -1337,7 +1357,7 @@ def _read_session_by_uuid(
         try:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            row = cursor.execute(_SELECT_SESSION, (uuid,)).fetchone()
+            row = cursor.execute(_session_select(conn) + " WHERE id = ?", (uuid,)).fetchone()
             if row is None:
                 continue
             count = cursor.execute(

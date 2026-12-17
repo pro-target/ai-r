@@ -564,3 +564,108 @@ def test_mcp_network_invalid_argument_dict() -> None:
     assert "risk" in out["message"]
     out2 = mcp_server.network(kind="upload")
     assert out2["error"] == "invalid_argument"
+
+
+def test_mcp_network_targets_and_unclassified_calls(tmp_sessions_dir: Path) -> None:
+    sid = "sess-network-mcp"
+    tools = [
+        ("mcp__unknown__fetch", {"url": PLAIN_URL}),
+        ("mcp__fetch__fetch", {"url": SECRET_URL}),
+        ("WebSearch", {"query": "weather"}),
+        ("mcp__playwright__browser_navigate", {"url": LOCAL_URL}),
+        ("mcp__claude-in-chrome__navigate", {"url": "about:blank"}),
+        ("mcp__puppeteer__puppeteer_navigate", {"url": PLAIN_URL}),
+        ("mcp__fetch__fetch", {"query": "missing URL"}),
+        ("mcp__claude-in-chrome__navigate", {"url": "https://example.org/"}),
+    ]
+    _write_claude(tmp_sessions_dir, sid, [
+        _user("go", "2026-06-20T10:00:00Z", sid),
+        _assistant([_web(name, data, str(i)) for i, (name, data) in enumerate(tools)],
+                   "2026-06-20T10:00:05Z", sid),
+    ])
+    result = network(agent="claude", session=sid)
+    assert result["unclassified_mcp_calls"] == 3
+    assert result["count"] == 5
+    rows = {row["tool"]: row for row in result["requests"]}
+    assert rows["WebSearch"]["query"] == "weather"
+    assert rows["mcp__playwright__browser_navigate"]["url"] == LOCAL_URL
+    assert "[REDACTED_" in rows["mcp__fetch__fetch"]["url"]
+    assert rows["mcp__claude-in-chrome__navigate"]["url"] == "https://example.org/"
+    limited = network(agent="claude", session=sid, domain="docs.python.org", limit=1)
+    assert limited["count"] == 1
+    assert limited["unclassified_mcp_calls"] == 3
+
+
+def test_network_skips_unrelated_tools_before_serialization(
+    web_session: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from importlib import import_module
+
+    module = import_module("ai_r.events.query")
+    serialize = module._event_to_dict
+
+    def check_event(event):
+        assert not any(ref.get("tool") == "Bash" for ref in event.refs)
+        return serialize(event)
+
+    monkeypatch.setattr(module, "_event_to_dict", check_event)
+    assert network(agent="claude", session=web_session)["count"] == 4
+
+
+@pytest.mark.parametrize("tool", ["WebFetch", "mcp__fetch__fetch"])
+def test_mask_domain_before_rollup_and_limit(tmp_sessions_dir: Path, tool: str) -> None:
+    sid = "sess-host-redaction"
+    keys = ["sk-" + "a1" * 12, "AKIA" + "A1" * 8]
+    _write_claude(tmp_sessions_dir, sid, [
+        _assistant([_web(tool, {"url": "https://" + key + ".invalid/"}, str(i))
+                    for i, key in enumerate(keys)], "2026-06-20T10:00:00Z", sid),
+    ])
+    result = network(agent="claude", session=sid, domain="invalid", limit=1)
+    assert all(key.lower() not in json.dumps(result).lower() for key in keys)
+    assert sum(result["by_domain"].values()) == 2
+    assert result["requests"][0]["domain"] in result["by_domain"]
+    assert sum(result["redactions"].values()) == 1
+
+
+def test_tool_date_filter_preserves_input_identity(tmp_sessions_dir: Path, monkeypatch) -> None:
+    from datetime import datetime, timezone
+
+    from ai_r.parsers import claude
+
+    sid = "sess-tool-date"
+    tool = "mcp__fetch__fetch"
+    _write_claude(tmp_sessions_dir, sid, [
+        _assistant([_web(tool, {"url": "https://" + host + ".invalid/"}, host)
+                    for host in ("wrong", "right")], "2026-01-01T00:00:00Z", sid),
+    ])
+    read = claude.read_messages
+
+    def dated(*args, **kwargs):
+        messages = read(*args, **kwargs)
+        for message in messages:
+            for i, entry in enumerate(message.tool_use):
+                entry["timestamp"] = datetime(2026, i + 1, 1, tzinfo=timezone.utc)
+        return messages
+
+    monkeypatch.setattr(claude, "read_messages", dated)
+    result = network(agent="claude", session=sid, since="2026-01-31")
+    assert [row["url"] for row in result["requests"]] == ["https://right.invalid/"]
+
+
+def test_unknown_mcp_session_read_only_once(tmp_sessions_dir: Path, monkeypatch) -> None:
+    from ai_r.parsers import claude
+
+    sid = "sess-unknown-only"
+    _write_claude(tmp_sessions_dir, sid, [_assistant([
+        _web("mcp__unknown__fetch", {"url": PLAIN_URL}, "unknown"),
+    ], "2026-06-20T10:00:00Z", sid)])
+    read = claude.read_messages
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(claude, "read_messages", counted)
+    assert network(agent="claude", session=sid)["unclassified_mcp_calls"] == 1
+    assert len(calls) == 1

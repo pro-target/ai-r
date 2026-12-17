@@ -19,8 +19,7 @@ import pytest
 # Environment isolation
 # ---------------------------------------------------------------------------
 
-# Markers that may be added later to the package's own pyproject
-pytest_plugins: list[str] = []
+pytest_plugins: list[str] = ["tests.claude_read_fixtures"]
 
 
 # Fixtures that read the *real* user home.  A test requesting any of these
@@ -70,9 +69,9 @@ def _isolate_ai_r_home(
     parsers fall back to it and find nothing.
     """
     monkeypatch.setenv("AI_R_HOME", str(tmp_path / "fake_home"))
-    # OpenCode honours a separate env var.  Wipe it to avoid leaking the
-    # real DB into parser-discovery tests.
+    # Database overrides take precedence over the isolated parser root.
     monkeypatch.delenv("OPENCODE_DB", raising=False)
+    monkeypatch.delenv("ZCODE_DB", raising=False)
     # Neutralize the ``claude agents --json`` pid registry so no test spawns
     # the real CLI or reads live host processes: an empty snapshot means
     # liveness resolves to None everywhere.  Tests that exercise the registry

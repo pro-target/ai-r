@@ -293,13 +293,13 @@ def find_tool_calls(
         ``is_error`` (bool: the correlated call outcome — ``True`` when
         the agent flagged the call as failed; authoritative for Claude,
         OpenCode/ZCode and Antigravity v1.5+ ``transcript_full.jsonl``
-        sessions, best-effort ``False`` for Codex/Pi, legacy Antigravity
+        sessions, Pi (``isError``), best-effort for Codex, legacy Antigravity
         ``overview.txt`` sessions and whenever no result correlates to
         the call) and ``output`` (the
         correlated ``tool_result`` content, ``""`` when none) plus
         ``is_error_reliable`` (bool: ``True`` for
         :data:`~ai_r.outcome.ERROR_FLAG_RELIABLE_AGENTS` —
-        Claude/OpenCode/ZCode/Antigravity —
+        Claude/OpenCode/ZCode/Antigravity/Pi —
         whose outcome flag is authoritative; ``False`` for the other
         agents where ``is_error`` is best-effort) and
         ``truncated_fields`` (list naming any of ``input``/``intent``/
@@ -309,7 +309,7 @@ def find_tool_calls(
         bounded to a per-field char cap; an over-cap value is sliced with
         a ``…[truncated]`` marker.  Call↔result correlation is by
         ``tool_use_id`` (Claude ``tool_use.id`` / OpenCode ``callID`` /
-        Antigravity positional step id);
+        Codex ``call_id`` / Pi ``toolCallId`` / Antigravity positional step id);
         agents whose calls carry no id never correlate and keep
         ``is_error=False`` with an empty ``output``.
 
@@ -398,8 +398,16 @@ def find_tool_calls(
 
     for agent_name in targets:
         parser = PARSERS[agent_name]
-        agent_sessions = cached_list_sessions(agent_name, parser)
-        scanned_sessions[agent_name.value.lower()] = agent_sessions
+        if len(targets) == 1 and wanted_sessions and len(wanted_sessions) == 1:
+            # Match query's direct lookup. Leave the corpus unscanned so that
+            # a zero-match diagnostic can still report its true size.
+            try:
+                agent_sessions = [parser.read_session(next(iter(wanted_sessions)))]
+            except (FileNotFoundError, ValueError, OSError):
+                agent_sessions = []
+        else:
+            agent_sessions = cached_list_sessions(agent_name, parser)
+            scanned_sessions[agent_name.value.lower()] = agent_sessions
         for sess in agent_sessions:
             if wanted_sessions is not None and sess.uuid not in wanted_sessions:
                 continue
@@ -415,13 +423,7 @@ def find_tool_calls(
             session_iso = iso(sess.date)
             session_title = sess.title
             session_ts: Optional[Any] = to_utc_aware(sess.date)
-            # Correlate each tool call with its result (which lives on a
-            # DIFFERENT, following message) by ``tool_use_id``.  Both the
-            # ``tool_use`` call and its ``tool_result`` carry the same id when
-            # the source format exposes one (Claude ``tool_use.id``, OpenCode
-            # ``callID``).  ``is_error`` is authoritative for Claude/OpenCode
-            # and best-effort ``False`` elsewhere; agents whose ``tool_use``
-            # lacks an id simply won't correlate and default to no-outcome.
+            # Results can arrive out of order. Never join on tool name or position.
             result_by_id: dict[str, dict[str, Any]] = {}
             for m in messages:
                 for tr in getattr(m, "tool_result", ()) or ():
@@ -471,10 +473,6 @@ def find_tool_calls(
                         call_ts is None or call_ts > until_dt
                     ):
                         continue
-                    # Correlated outcome (default: no result found → not an
-                    # error, empty output).  ``tool_use_id`` is present on the
-                    # call for Claude/OpenCode; other agents leave it absent so
-                    # this stays a no-op there.
                     tu_id = tool.get("tool_use_id")
                     result = (
                         result_by_id.get(tu_id)
@@ -663,6 +661,16 @@ def find_tool_calls(
         # and mirror ``find_file_edits``.
         from ai_r.diagnostics import empty_result_diagnostics
 
+        # A direct lookup did not enumerate the corpus. Use the shared
+        # inventory for both the corpus size and the missing-UUID check.
+        if not scanned_sessions and len(targets) == 1:
+            target = targets[0]
+            try:
+                scanned_sessions[target.value.lower()] = cached_list_sessions(
+                    target, PARSERS[target]
+                )
+            except (ValueError, OSError):
+                pass  # Let diagnostics report the source failure as usual.
         response["diagnostics"] = empty_result_diagnostics(
             agent=agent,
             since=since,
