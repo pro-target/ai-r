@@ -139,6 +139,14 @@ A single-agent, single-session lookup reads the session directly. Empty
 results retain corpus diagnostics. One-shot CLI listings skip the process-local
 inventory cache and its extra filesystem walk.
 
+The network preset selects web and MCP calls in one query pass. It keeps
+the original event IDs and applies the same risk and redaction rules to
+known MCP URL tools. Other MCP calls contribute only to the unclassified
+count for the selected corpus. The internal tool index links each event
+to its original input even when date filters remove earlier calls in the
+same message. Unknown MCP names require no second read. Domain redaction
+precedes aggregation and pagination.
+
 ZCode selection side chats keep `extra.forked_from` outside the subagent
 cost tree. Antigravity retains system-authored failure notifications from
 the mailbox envelope alongside task calls.

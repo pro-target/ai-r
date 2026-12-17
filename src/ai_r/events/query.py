@@ -321,6 +321,8 @@ def query(
     redact: bool = True,
     redactions_out: Optional[dict[str, int]] = None,
     semantic_out: Optional[dict[str, Any]] = None,
+    _tool_kinds: Optional[frozenset[str]] = None,
+    _include_tool_index: bool = False,
 ) -> List[dict[str, Any]]:
     """Filter/search the normalized Event stream — the Phase-1 workhorse.
 
@@ -603,6 +605,12 @@ def query(
         return []
     kind_needle = tool_kind if tool_kind is not None else kind_from_type
 
+    # Presets can select several kinds in a single corpus traversal.
+    allowed_kinds = _tool_kinds
+    if kind_needle is not None:
+        selected = frozenset((kind_needle,))
+        allowed_kinds = selected if allowed_kinds is None else allowed_kinds & selected
+
     # ``group`` is a plan-only facet: pre-restrict the type gate to
     # plan_event so a non-plan event never survives (and it composes with an
     # explicit ``type`` — a contradictory ``type != plan_event`` then yields an
@@ -667,10 +675,10 @@ def query(
             ]
             if not any(tool_needle in t for t in tools):
                 continue
-        if kind_needle is not None:
-            kinds = [r.get("tool_kind") for r in ev.refs if "tool_kind" in r]
-            if kind_needle not in kinds:
-                continue
+        if allowed_kinds is not None and not any(
+            r.get("tool_kind") in allowed_kinds for r in ev.refs
+        ):
+            continue
         if model_needle is not None:
             # Exact, case-insensitive: model ids are identity-like values
             # (typically taken from an ``aggregate(group_by="model")``
@@ -739,6 +747,9 @@ def query(
     if limit and len(survivors) > limit:
         survivors = survivors[:limit]
     out = [_event_to_dict(ev) for ev in survivors]
+    if _include_tool_index:
+        for ev, row in zip(survivors, out):
+            row["_tool_index"] = ev.tool_index
     if with_intent:
         _attach_intents(out)
     if redact:

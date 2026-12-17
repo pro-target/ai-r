@@ -282,6 +282,7 @@ class Event:
     model: Optional[str] = None
     body: Optional[str] = None
     has_thinking: bool = False
+    tool_index: Optional[int] = None  # Parser entry position, internal only.
 
 
 def _sha256(event_type: str, text: Optional[str], refs: Sequence[dict]) -> str:
@@ -306,6 +307,7 @@ def _mk_event(
     model: Optional[str] = None,
     body: Optional[str] = None,
     has_thinking: bool = False,
+    tool_index: Optional[int] = None,
 ) -> Event:
     refs_tuple = tuple(refs)
     return Event(
@@ -322,6 +324,7 @@ def _mk_event(
         model=model,
         body=body or None,
         has_thinking=has_thinking,
+        tool_index=tool_index,
     )
 
 

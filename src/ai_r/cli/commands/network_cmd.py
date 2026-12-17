@@ -65,6 +65,8 @@ def _run_network(args: argparse.Namespace) -> int:
         return _dump_json(result)
 
     rows = result.get("requests") or []
+    if result.get("unclassified_mcp_calls"):
+        print(f"unclassified MCP calls: {result['unclassified_mcp_calls']}")
     if not rows:
         print("no network requests found")
         return 0

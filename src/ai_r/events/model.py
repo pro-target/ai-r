@@ -878,7 +878,7 @@ def _messages_to_events(
                     has_thinking=had_thinking,
                 ))
                 seq += 1
-            for tool in getattr(msg, "tool_use", ()) or ():
+            for tool_index, tool in enumerate(getattr(msg, "tool_use", ()) or ()):
                 if not isinstance(tool, dict):
                     continue
                 name = tool.get("name", "")
@@ -915,6 +915,7 @@ def _messages_to_events(
                     # Full input body so the ``text`` facet reaches inside a
                     # multi-line command (the name-only ``text`` cannot).
                     body=_input_body_text(payload),
+                    tool_index=tool_index,
                 ))
                 seq += 1
             # Emit any plan_event(s) triggered by this assistant message,

@@ -1903,8 +1903,8 @@ def network(
 
     One call answers "where did an agent reach out to the network — and
     how risky did those requests look?".  A preset over the existing core,
-    not a second engine: ONE ``query`` scan (``type="tool_call"``,
-    ``tool_kind="web"``) supplies the candidates — Claude
+    not a second engine: one ``query`` scan for web and MCP tool calls
+    supplies the candidates — Claude
     ``WebFetch``/``WebSearch``, OpenCode ``webfetch``, Codex ``web_search``
     (surfaced from ``web_search_call`` rollout records),
     Gemini/Antigravity ``web_fetch``/``google_web_search``/``search_web``/
@@ -1935,12 +1935,11 @@ def network(
     (``truncated``).
 
     Honesty caveats (documented, not hidden): risk labels are a
-    deterministic dictionary, not a threat oracle; MCP-mediated network
-    access (browser-automation servers etc.) stays under
-    ``tool_kind="mcp"`` — a name alone cannot prove an MCP server touches
-    the network, so it is never guessed into this audit.  Risk assessment
+    deterministic dictionary, not a threat oracle; known MCP navigation
+    and fetch tools require a recorded HTTP(S) URL. Other MCP calls
+    increment ``unclassified_mcp_calls`` before filters and pagination.  Risk assessment
     runs on the RAW stored strings; ``redact=true`` (default) masks
-    secrets only in the emitted ``url``/``query``/``session_title`` fields
+    secrets in URLs, queries, session titles, domains and domain totals
     (``redactions`` type→count dict when anything was masked).  When
     ``count == 0`` the response carries ``diagnostics`` so an empty result
     is explainable.
