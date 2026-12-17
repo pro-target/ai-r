@@ -44,13 +44,13 @@ Thin wrapper over the parsers. Exits with distinct codes:
 - `3` — `FileNotFoundError` (session missing)
 
 ### `ai-r-mcp` (MCP server)
-Stdio JSON-RPC. Twenty tools in four groups:
+Stdio JSON-RPC. Twenty-one tools in four groups:
 - 7 classic tools: `list_sessions`, `read_session`, `search_sessions`,
   `find_file_edits`, `find_tool_calls`, `session_stats`, `session_diff`.
 - 5 event-core verbs: `query`, `get_body`, `aggregate`, `diff`,
   `detect_current`.
-- 6 presets: `plan`, `incidents`, `network`, `quotes`, `audit_brief`,
-  `locate`.
+- 7 presets: `plan`, `incidents`, `network`, `quotes`, `audit_brief`,
+  `locate`, `dossier`.
 - 2 proof-link tools: `proof_mint`, `proof_verify`.
 
 `list_sessions` and
@@ -833,3 +833,27 @@ keeping the zero-external-dependency core and read-only invariants intact.
   `parent_uuid=None` (`kind="agent"`), `models=()`, `thinking=None`, and
   `source="estimate"` tokens — never crashing and never fabricating missing
   signals.
+
+### ADR: Share user-turn provenance across selection, outcomes and audit inventories
+
+`origin.py` classifies user messages once per consumer from parser metadata
+and the shared marker rules. The event layer enriches references after the
+legacy hash is computed to preserve existing evidence links. The derived
+classification is outside that hash. The query origin filter applies before
+the walk count or ordinary limit. File grouping reuses the event path.
+
+`dossier.py` consumes query events and parsed messages. It compares child
+inventory with recorded task calls and, for Claude, the subagent directory.
+Other agents have a null filesystem count. Recorded project paths and
+lexical file parents provide root hints. The preset never opens a repository
+named by a tool input. `cli/commands/dossier_cmd.py` and the MCP wrapper
+expose the same JSON. Short bodies, previews and optional question or plan
+details are dropped in stages before reporting any remaining budget excess.
+
+`dossier_chain.py` traverses mentions in both directions. It prioritizes
+explicit links, then recent sessions. The sample covers up to 24 additional
+sessions and 5,000 events, scans up to 65,536 characters per text or input,
+and retains up to 1,024 edges and 64 related sessions. These bounds do not
+limit the time spent enumerating the underlying session store. The order
+uses first-event timestamps and flags contradictory mentions. The caller
+decides whether a newer reader continued the work.

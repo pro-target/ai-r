@@ -39,7 +39,7 @@ Each scenario resolves to one of:
 
 ## Acceptance summary
 
-112 LLM-executed end-to-end scenarios validating the whole public surface on a real vault. Kept in English as language-neutral, executable test specs.
+114 LLM-executed end-to-end scenarios validating the whole public surface on a real vault. Kept in English as language-neutral, executable test specs.
 
 | Function | # scenarios | Headline pass criteria |
 |---|---|---|
@@ -71,7 +71,7 @@ Each scenario resolves to one of:
 | [unknown-argument fail-loud (cross-cutting)](#unknown-argument-fail-loud-cross-cutting) | 1 | An undeclared tool argument is rejected with `invalid_argument` (naming it, listing the accepted parameters) **before** the tool runs — the transport would otherwise silently drop it and return an unfiltered result; a fully-declared call passes through untouched. |
 | [subagent cost (cross-cutting)](#subagent-cost-subagent-sidecar--exact-child-tokens) | 2 | A spawn is priced by the model it ACTUALLY resolved to: `find_tool_calls` carries `tool_use_id` + a `subagent` sidecar (`model` / `agent_type` / `status` / `duration_ms` / `tool_uses` and, on a completed spawn, `tokens` with `source="exact"`, never an estimate) — a persona pinned to a cheaper tier reports the pinned model, not the parent's; a background spawn (`status="async_launched"`, sidecar written before the run exists) reports a model with NO token block (absence, never a fabricated zero). Opt-in `with_subagent_cost=True` JOINS each spawn to the child's own files (persona, `models`, exact `tokens`, `child_uuid`) so background spawns become named + priced too. `read_session(include_subagents=True)` → `subagent_rollup.children` reports each child's cost on an HONEST `source` ladder (exact where the child's transcript records usage, labeled estimate / `null` where it does not) — never a fabricated exact or zero. |
 | [`proof_mint` / `proof_verify`](#proof-links-proof_mint--proof_verify) | 2 | `proof_mint("<uuid>:<N>")` mints a `proof:<sid>:<sha16>` token over the raw canonical user turn (folding composite `conversation_quotes` / `qa` / `user_refs`); `proof_verify(token, claim=…)` returns `ANCHORED` when backed by a valid L1 HMAC chain in `history.jsonl`, `TRANSCRIPT` without an anchor, `HMAC_INVALID` on tampered chain/key, `MISMATCH` on edited transcript text, `NOT_FOUND` on unknown sessions, and `ROLE:<role>` when matching a non-user message, keeping output bounded (≤600 chars, ≤400 tokens) and redacting secrets after hashing and `claim_match`. |
-
+| [Audit evidence](#audit-evidence) | 2 | Filter user turns by origin and inspect a bounded `dossier`. |
 
 ---
 
@@ -1317,3 +1317,21 @@ no similarity cut-off (re-order, never drop); tail beyond the pool keeps BM25 or
 - **Pass criteria:** GO when every adverse case resolves to its exact honest verdict and never `ANCHORED`.
 
 </details>
+
+## Audit evidence
+
+### AUD-1 — distinguish user decisions from wrapper records `[hermetic-ok]`
+
+Run `ai-r query --agent claude --session "$SESSION" --origin human --json`
+on a transcript with one plain request, a task notification and two edits to
+the same file. Expect one human turn. Query the tool calls without an origin
+filter and group by `file`. Expect one bucket with count two. A child session
+with no human verdict has outcome `unknown` even when its tools failed.
+
+### AUD-2 — inspect a bounded dossier `[hermetic-ok]`
+
+Run `ai-r dossier "$SESSION" --chain-hops 0 --budget-tokens 1`. Expect
+`dossier_truncated` and `budget.over_budget` with all turn IDs retained.
+Retrieve one with `ai-r get-body "$EVENT_ID"`. With two session IDs and
+conflicting chronology, inspect `proposed_order.conflict` and the evidence
+before treating either as a continuation.

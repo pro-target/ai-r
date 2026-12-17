@@ -4,9 +4,29 @@ All notable changes to this project are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - Unreleased
 
 ### Added
+
+- `dossier` collects turn references, questions, plans, child sessions and
+  bounded cross-session evidence. Small budgets retain every turn ID and
+  report overruns.
+- `query` filters user turns by `origin` (human, harness or ambiguous)
+  and exposes the target `file` on edit and write events. Child sessions
+  no longer treat delegated instructions as user verdicts.
+- Large Claude CLI inventories can scan in parallel with a serial fallback.
+
+- **Cryptographic proof links (`ai_r.proof`, `ai-r proof mint|verify`, MCP
+  `proof_mint` / `proof_verify`).** Canonicalizes user turns across parsers
+  (`canonical_user_text`, folding ZCode `conversation_quotes`, `qa`, and
+  `user_refs` while keeping plain prompts byte-identical to raw
+  `UserPromptSubmit` text), mints compact `proof:<sid>:<sha16>` tokens from
+  `<uuid>:<N>` (plus `--last-user` for hooks), and verifies tokens against both
+  session transcripts and the L1 HMAC-chained `history.jsonl` anchor log
+  (`ANCHORED`, `HMAC_INVALID`, `TRANSCRIPT`, `ROLE:<role>`, `MISMATCH`,
+  `NOT_FOUND`). Supports `--claim` raw-text matching, emission-time redaction
+  before slicing, age reporting, composite-part flags, and a 600-char /
+  400-token output ceiling with `get_body <uuid>:<N>` hint.
 
 - **New `ai-r usage <needle>` subcommand: mentions vs uses for an arbitrary
   entity.** `mentions` counts sessions whose title/body mentions the needle
@@ -215,22 +235,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `tests/test_e2e_scan_invariants.py` (host: the repro trio over a
   byte-frozen view of the real Claude+ZCode stores via the new
   `real_live_stores` fixture).
-
-## [0.5.0] - 2026-12-02
-
-### Added
-
-- **Cryptographic proof links (`ai_r.proof`, `ai-r proof mint|verify`, MCP
-  `proof_mint` / `proof_verify`).** Canonicalizes user turns across parsers
-  (`canonical_user_text`, folding ZCode `conversation_quotes`, `qa`, and
-  `user_refs` while keeping plain prompts byte-identical to raw
-  `UserPromptSubmit` text), mints compact `proof:<sid>:<sha16>` tokens from
-  `<uuid>:<N>` (plus `--last-user` for hooks), and verifies tokens against both
-  session transcripts and the L1 HMAC-chained `history.jsonl` anchor log
-  (`ANCHORED`, `HMAC_INVALID`, `TRANSCRIPT`, `ROLE:<role>`, `MISMATCH`,
-  `NOT_FOUND`). Supports `--claim` raw-text matching, emission-time redaction
-  before slicing, age reporting, composite-part flags, and a 600-char /
-  400-token output ceiling with `get_body <uuid>:<N>` hint.
 
 ## [0.4.2] - 2026-07-14
 

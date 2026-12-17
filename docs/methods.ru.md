@@ -4,7 +4,7 @@
 >
 > **Статус:** Phase 1–3b живые. Событийное ядро `query` + пресеты `intent`/`reaction`, `plan` + `get_body`, вербы `aggregate`/`diff`/`detect_current` (`src/ai_r/events.py`). **Phase 3b:** вербы обогащены (`query(with_intent)`, `aggregate(rank_by, kind_split)`, `diff` над intent-несущими rows) → **`session_stats` и `session_diff` теперь тонкие пресеты над вербами с доказанной byte-parity на РЕАЛЬНЫХ данных** (frozen-snapshot ~/.claude: session_stats 8/8 group_by×top EQUAL; session_diff 12/12 сессий EQUAL). Parity-тесты `tests/test_phase3b_parity.py` + весь legacy-сьют зелёный. `find_file_edits`/`find_tool_calls`/`search_sessions`/`detect-*` остаются отдельными (обоснование ниже). Фасеты `parent` (subtree субагентов) и `group` (plan-задача) в `query` реализованы; дублирующий фасет `kind` убран (`noise` уже разделяет agent/subagent). **F1.1:** ответы с нулём результатов несут `diagnostics`; `read_session` больше не требует `agent`; CLI никогда не отдаёт трейсбек (см. *Пустые результаты и поиск сессии* ниже). **F1.2:** детекция сабагентов покрывает Claude/OpenCode/Codex/Pi/Antigravity (старые `overview.txt`-сессии Antigravity без компаньон-метаданных сигнала не несут), а `query`/`list_sessions`/`search_sessions` принимают session-уровневый фильтр `noise=exclude|include|only` (см. *Фильтр шума* ниже). **F1.3:** claude-парсер сканирует хранилище Claude **Desktop** как второй корень (оверлей метаданных, дедуп по uuid, происхождение в `extra["source_root"]` — см. *Источники Claude-сессий* ниже). **F1.4:** каждая сводка сессии несёт first-class поля происхождения `project_dir` + `launch_surface` (null, когда в формате нет сигнала — никогда не выдумываются), а `list_sessions`/`query` принимают фильтр `project_dir` (точное совпадение или потомок; см. *Происхождение сессии* ниже). **F2.1:** каждый метод, отдающий текст, по умолчанию маскирует секреты на выводе как `[REDACTED_<TYPE>]`, несёт счётчик `redactions` и принимает `redact=false` для сырого вывода (см. *Редакция секретов* ниже). **F2.2:** каждая сводка сессии несёт `resume_command` — готовую shell-команду в одну строку, которая заново открывает сессию в CLI её агента (`null`, если реальной команды нет; только текст, никогда не выполняется — см. *Команда продолжения* ниже). **F2.3:** `read_session` несёт блок `outcome` (исход сессии; см. *Исход сессии* ниже). **F3.1:** каждый tool-вызов классифицируется с учётом обёрток — `tool_kind` + `tool_resolved`, плюс фасет `tool_kind` в `query` (см. *Tool-вызовы под обёртками* ниже). **F3.2:** фасет `session` в `query` принимает список uuid. **F3.3:** `session_stats(with_tokens)` + метрики `tokens`/`component_tokens` в `aggregate`, а также `read_session(with_tokens)` — per-component разбивка токенов по событийной таксономии ai-r (`user_turn`/`assistant_turn`/`thinking`/`plan`/`tool_call.<tool_kind>`) + точные (exact) токены на сообщение, плюс `read_session(include_subagents)` для свёртки родитель+сабагенты и CLI-зеркала — таблица `ai-r read --with-tokens` и `ai-r stats --with-tokens` (свёртка `session_stats` c `--group-by agent|dir|date|kind`) (см. *Расход токенов* ниже); рассуждения модели (reasoning) захватываются в `Message.thinking` (Claude/Codex/OpenCode/Pi/Antigravity). **Q1:** каждый `user_turn` несёт измерение `user_ref` в своих `refs` — файлы/url/картинки/вложения/IDE-контекст, приложенные пользователем — с фасетом `query(user_ref=…)` и агрегацией `group_by="user_ref_kinds"` (см. *Пользовательские ссылки* ниже). **Q2 (thinking opt-in):** `assistant_turn` несёт hint `has_thinking` + фасет `query(has_thinking=…)`, а рассуждения **по умолчанию исключены из поиска по телу** — `search_sessions`/`query`/`read_session`/`get_body` принимают `include_thinking` (дефолт `false`, вывод байт-в-байт как прежде), чтобы вернуть reasoning обратно (см. *Мысли (opt-in)* ниже). **F3.4:** `plan` инлайнит тело финала и возвращает пары «цитата плана → комментарий пользователя» с версиями/якорями секций/раундами (см. *Итерации планов* ниже). **F4.1/F4.3:** аудит-пресеты `incidents` и `network` (см. *Аудит-пресеты* ниже). **F5.1:** `sort="semantic"` на поверхности текстового поиска (см. *Семантическая сортировка* ниже). **Измерение model:** события наследуют породившую `model` (фасет в `query`, `group_by="model"` в `aggregate`), сводки сессий несут `models`, `detect_current` сообщает текущую модель (см. *Измерение model* ниже). **Аудиторские пресеты этапа 4:** `audit_brief` — экономный по токенам, бюджетируемый one-call дайджест сессии (user-turns ДОСЛОВНО, никогда не обрезаются) — и `locate` — найти сессию по всем агентам по uuid/префиксу/заголовку с готовой командой чтения (см. *Аудиторские пресеты* ниже).
 >
-> **Инвариант MCP-поверхности:** 18 тулов = 7 legacy + 5 event-core вербов + 6 пресетов (`plan`, `incidents`, `network`, `quotes`, `audit_brief`, `locate`).
+> **Инвариант MCP-поверхности:** 21 тулов = 7 legacy + 5 event-core вербов + 7 пресетов (`plan`, `incidents`, `network`, `quotes`, `audit_brief`, `locate`, `dossier`) + 2 (`proof_mint`, `proof_verify`).
 > Источник истины — код (`@mcp.tool()` в `mcp_server.py`); стережёт `tests/test_docs_sync.py`.
 >
 > **Аргументы с отказом-закрытием (fail-loud):** каждый тул отвергает **необъявленный** аргумент с `invalid_argument` (перечисляя принятые параметры) до запуска — иначе транспорт молча его дропнет и вернёт неотфильтрованный результат (`_StrictArgsMCPServer`, обобщает `kind`-tombstone на всю поверхность). Стережёт `tests/test_mcp_strict_args.py`.
@@ -89,9 +89,31 @@ Phase 3b обогатила вербы, чтобы старые тулы ста�
 с кодом 124 и пишет ошибку в stderr. При прямом вызове из Python для запуска
 в отдельном процессе укажите `timeout_seconds`.
 
-В событиях ZCode значение `real_user` соответствует `origin=human`,
-а `agent_runtime` и `system` соответствуют `origin=harness`. При неизвестном
-источнике поле события отсутствует.
+## Досье и происхождение реплик
+
+Фильтр `query(origin="human")` или `ai-r query --origin human --json`
+оставляет реплики человека. Ещё два значения — `harness` для служебных
+записей и `ambiguous` для неясного источника. Поле есть только у событий
+`user_turn`. В первую очередь учитываются данные Claude об источнике и метки
+ZCode `real_user`, `agent_runtime`, `system`. При отсутствии данных применяется
+оценка по признакам текста. При противоречии возможна метка `ambiguous`.
+У подагентов и сессий без человеческих реплик итог равен `unknown`.
+Счётчики ошибок инструментов сохраняются. У записей создания и правки файла
+путь доступен в `file` и в ссылках. Для группировки используйте
+`aggregate(rows, group_by="file")`. Маскировка затрагивает обе копии.
+
+`dossier(session, agent=None, chain_hops=2, budget_tokens=30000, redact=True)`
+принимает один идентификатор или список. Команда для терминала —
+`ai-r dossier ID [ID ...] --chain-hops 2 --budget-tokens 30000`.
+В ответе JSON есть идентификаторы и отрывки реплик, вопросы и ответы,
+дочерние сессии, пути проектов, планы, связи по упоминаниям и предполагаемый
+порядок работы. Если `body_required` истинен, запросите полный текст через
+`get_body` по полному идентификатору события. Оценка бюджета исходит из
+четырёх символов на токен. Обязательные идентификаторы могут превысить лимит.
+Проверяйте `budget.over_budget`, `dossier_truncated`, `chain_truncated` и
+`flags`. Глубина от 0 до 8, ноль выключает поиск связанных сессий.
+Проверяются до 24 дополнительных сессий. Более свежая сессия может оказаться
+аудитором. При конфликте свидетельств порядок помечается как неоднозначный.
 
 ## Plan-атом (нормализованный, различия агентов скрыты)
 

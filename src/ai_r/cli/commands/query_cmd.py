@@ -35,6 +35,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         help="Wrapper-aware tool kind: edit|write|read|bash|task|skill|mcp|web|other.",
     )
     q_p.add_argument("--model", default=None, help="Exact (case-insensitive) model id match.")
+    q_p.add_argument("--origin", help="User-turn provenance: human, harness or ambiguous.")
     q_p.add_argument("--user-ref", dest="user_ref", default=None, help="Filter user_turn by attached user_ref.")
     q_p.add_argument(
         "--has-thinking",
@@ -89,6 +90,7 @@ def _run_query(args: argparse.Namespace) -> int:
             tool_kind=args.tool_kind,
             model=args.model,
             user_ref=args.user_ref,
+            origin=args.origin,
             has_thinking=args.has_thinking,
             text=args.text,
             sort=args.sort,

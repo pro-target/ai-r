@@ -1,0 +1,41 @@
+import pytest
+
+from ai_r.events._common import _sha256
+from ai_r.events.model import _messages_to_events
+from ai_r.origin import classify_origin
+from ai_r.parsers.claude import _message_from_record
+from ai_r.parsers.models import Message
+
+
+@pytest.mark.parametrize(("text", "extra", "origin"), [
+    ("hello", {}, "human"),
+    ("<task-notification> done", {}, "harness"),
+    ("<USER_REQUEST>hi</USER_REQUEST>", {}, "human"),
+    ("generated summary", {"semantics": {"origin": "agent_runtime"}}, "harness"),
+    ("<command-name>x", {"origin": "human"}, "ambiguous"),
+    ("unmarked", {"origin": "harness"}, "harness"),
+])
+def test_classify(text, extra, origin):
+    assert classify_origin(Message(role="user", text=text, extra=extra)) == origin
+
+
+@pytest.mark.parametrize(("kind", "text", "origin"), [
+    ("human", "hello", "human"),
+    ("task-notification", "generated summary", "harness"),
+    ("human", "<task-notification> text", "ambiguous"),
+])
+def test_claude_raw_origin_keeps_historical_hash(kind, text, origin):
+    msg = _message_from_record({"type": "user", "origin": {"kind": kind},
+                                "message": {"role": "user", "content": text}})
+    event, = _messages_to_events([msg], session_id="s", agent="claude", session_ts=None)
+    assert {"origin": origin} in event.refs
+    assert event.id == "s:0"
+    assert event.sha256 == _sha256("user_turn", text, ())
+
+
+def test_zcode_preserves_previous_origin_hash_on_conflict():
+    text = "<command-name>clear"
+    msg = Message(role="user", text=text, extra={"origin": "human"})
+    event, = _messages_to_events([msg], session_id="z", agent="zcode", session_ts=None)
+    assert event.refs == ({"origin": "ambiguous"},)
+    assert event.sha256 == _sha256("user_turn", text, ({"origin": "human"},))

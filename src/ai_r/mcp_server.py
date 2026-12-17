@@ -1427,7 +1427,9 @@ def read_session(
     # signal exists.  The block carries only ai-r-authored strings and
     # dictionary marker labels (never raw session text), so it stays
     # outside the redaction pass by construction (SSOT ai_r.outcome).
-    summary["outcome"] = _session_outcome(raw_messages, session.agent)
+    summary["outcome"] = _session_outcome(
+        raw_messages, session.agent, kind=session.kind, parent_uuid=session.parent_uuid
+    )
     # Session token usage (F3.3, only when requested): the flat block (exact
     # where the agent records it, labeled estimate otherwise) plus a separate
     # per-component estimate breakdown.  Both reuse the already-parsed
@@ -2553,6 +2555,31 @@ def search_sessions(
 
 
 @mcp.tool()
+def dossier(
+    session: Union[str, List[str]],
+    agent: Optional[str] = None,
+    chain_hops: int = 2,
+    budget_tokens: int = 30000,
+    redact: bool = True,
+) -> dict[str, Any]:
+    """Inventory user turns, questions, subagents, edits, plans and session mentions.
+
+    Pass one session ID or a list. Set chain_hops=0 to skip mention expansion.
+    Check dossier_truncated, chain_truncated and flags before assuming coverage.
+    Use get_body with a turn ID to retrieve omitted text.
+    """
+    from ai_r.dossier import dossier as build_dossier
+
+    try:
+        return build_dossier(session, agent=agent, chain_hops=chain_hops,
+                             budget_tokens=budget_tokens, redact=redact)
+    except FileNotFoundError as exc:
+        return {"error": "not_found", "message": str(exc)}
+    except ValueError as exc:
+        return {"error": "invalid_argument", "message": str(exc)}
+
+
+@mcp.tool()
 def query(
     type: Optional[str] = None,
     agent: Optional[str] = None,
@@ -2579,6 +2606,7 @@ def query(
     group: Optional[str] = None,
     kind: Optional[str] = None,
     redact: bool = True,
+    origin: Optional[str] = None,
 ) -> dict[str, Any]:
     """Filter/search the unified session **event** stream — the workhorse verb.
 
@@ -2625,6 +2653,8 @@ def query(
       ``"(unknown)"``).  Model ids are agent-defined strings (no fixed
       vocabulary); events without a signal never match; an empty string
       is a fail-loud ``invalid_argument``.
+    * ``origin`` — select user turns classified as human, harness or ambiguous.
+      Edit/write calls also expose their file path as ``file`` for aggregation.
     * ``user_ref`` — filter ``user_turn`` events by the entity the user
       referenced.  A string with special values: ``"any"`` matches every
       user turn that referenced *some* target; a bare kind
@@ -2748,6 +2778,7 @@ def query(
             tool_kind=tool_kind,
             model=model,
             user_ref=user_ref,
+            origin=origin,
             has_thinking=has_thinking,
             text=text,
             sort=sort,
@@ -2807,6 +2838,7 @@ def query(
                 "tool_kind": tool_kind,
                 "model": model,
                 "user_ref": user_ref,
+                "origin": origin,
                 "has_thinking": has_thinking,
                 "text": text,
                 "relative_to": relative_to,

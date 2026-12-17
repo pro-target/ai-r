@@ -30,7 +30,7 @@ def test_opencode_isolates_default_and_snap_roots(tmp_path, tmp_sessions_dir, mo
 
 @pytest.mark.parametrize(("source", "expected"), [
     ("system", "harness"), ("agent_runtime", "harness"),
-    ("real_user", "human"), ("unknown", None), (True, None),
+    ("real_user", "human"), ("unknown", "ambiguous"), (True, "ambiguous"),
 ])
 def test_zcode_user_turn_origin(fake_zcode_db, source, expected):
     sid = "sess_test-zc-2-sub"

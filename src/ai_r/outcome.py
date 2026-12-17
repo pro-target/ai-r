@@ -51,6 +51,7 @@ from __future__ import annotations
 import re
 from typing import Any, Optional, Sequence
 
+from ai_r.origin import classify_origin, is_verdict_text, unwrap_user_request
 from ai_r.parsers.models import AgentName, Message
 
 __all__ = [
@@ -80,32 +81,6 @@ _TAIL_USER_TURNS = 3
 # Calibrated error-rate thresholds (see module docstring).
 _MIN_RESULTS_FOR_ERROR_SIGNAL = 4
 _ERROR_RATE_DOMINANT = 0.5
-
-# User-turn texts that are not human speech: XML-ish tool wrappers
-# (``<command-name>``, ``<system-reminder>``), harness placeholders
-# (``[Request interrupted by user]``) and the IDE caveat preamble.
-_NON_HUMAN_PREFIXES = ("<", "[", "Caveat:")
-
-# Harness wrapper markers that identify a non-human turn ANYWHERE in the
-# text, not only at position 0: real Claude Code user records prepend the
-# caveat / a timestamp / concatenated content blocks before the wrapper, so
-# a prefix check alone lets a ``<local-command-stdout>`` dump (full of words
-# like "error"/"failed") pass as a human verdict and flip the outcome.
-_NON_HUMAN_MARKERS = (
-    "<local-command-",
-    "<task-notification>",
-    "<command-name>",
-    # ZCode harness insertion (system-reminder style, mid-conversation):
-    # a TodoWrite nudge, never the user's own words.
-    "The TodoWrite tool hasn't been used recently",
-)
-
-# A "user turn" longer than this is pasted/injected content (a log, a diff,
-# a whole document), not the user's own closing words — a human verdict is
-# a short reaction.  Such turns are skipped entirely: they neither occupy a
-# tail slot nor contribute markers.
-_MAX_HUMAN_TEXT_CHARS = 10_000
-
 
 def _marker(label: str, pattern: str) -> tuple[str, "re.Pattern[str]"]:
     return label, re.compile(pattern, re.IGNORECASE)
@@ -234,66 +209,16 @@ _ADMISSION_MARKERS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
 )
 
 
-_USER_REQUEST_RE = re.compile(
-    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL
-)
-
-
-def _unwrap_user_request(text: str) -> str:
-    """Extract inner human speech from Antigravity ``<USER_REQUEST>`` wrappers."""
-    stripped = text.lstrip()
-    if stripped.startswith("<USER_REQUEST>"):
-        match = _USER_REQUEST_RE.search(stripped)
-        if match:
-            return match.group(1).strip()
-    return text
-
-
-def _is_human_text(text: str) -> bool:
-    """Whether a stripped user-turn text reads as the user's own words.
-
-    Rejected as non-human (each is skipped entirely — it neither occupies
-    a tail slot nor contributes verdict markers):
-
-    * a tool wrapper / harness placeholder / IDE caveat *prefix*
-      (:data:`_NON_HUMAN_PREFIXES`);
-    * a harness wrapper marker anywhere in the text
-      (:data:`_NON_HUMAN_MARKERS`) — wrappers are not always at char 0;
-    * text over :data:`_MAX_HUMAN_TEXT_CHARS` — a paste/injection, not a
-      closing human verdict.
-    """
-    candidate = _unwrap_user_request(text)
-    if not candidate or candidate.startswith(_NON_HUMAN_PREFIXES):
-        return False
-    if len(candidate) > _MAX_HUMAN_TEXT_CHARS:
-        return False
-    return not any(marker in candidate for marker in _NON_HUMAN_MARKERS)
-
-
-def _is_agent_runtime_turn(msg: Message) -> bool:
-    """Whether ``msg`` is a synthetic harness/runtime turn (e.g. compact summary)."""
-    extra = msg.extra if isinstance(msg.extra, dict) else {}
-    semantics = extra.get("semantics")
-    return isinstance(semantics, dict) and semantics.get("origin") in ("agent_runtime", "system")
-
-
 def _tail_user_texts(messages: Sequence[Message]) -> list[str]:
     """The last :data:`_TAIL_USER_TURNS` *human* user-turn texts.
 
-    Human = ``role == "user"`` with non-empty text that passes
-    :func:`_is_human_text` (not a tool wrapper / harness placeholder /
-    over-long paste) and is not an ``agent_runtime`` turn.  Tool-result-only
-    user records (Claude embeds results in user records) have empty ``text``
-    and drop out naturally.
+    Only confirmed human turns contribute verdict markers.
     """
-    texts: list[str] = []
-    for msg in messages:
-        if msg.role != "user" or _is_agent_runtime_turn(msg):
-            continue
-        text = (msg.text or "").strip()
-        if not _is_human_text(text):
-            continue
-        texts.append(_unwrap_user_request(text))
+    texts = [
+        unwrap_user_request((msg.text or "").strip())
+        for msg in messages if msg.role == "user" and classify_origin(msg) == "human"
+        and is_verdict_text((msg.text or "").strip())
+    ]
     return texts[-_TAIL_USER_TURNS:]
 
 
@@ -327,8 +252,8 @@ def _detect_tail_exchange(
         i
         for i, msg in enumerate(tail)
         if msg.role == "user"
-        and not _is_agent_runtime_turn(msg)
-        and _is_human_text((msg.text or "").strip())
+        and classify_origin(msg) == "human"
+        and is_verdict_text((msg.text or "").strip())
     ]
     if not user_indices:
         return None
@@ -339,7 +264,7 @@ def _detect_tail_exchange(
         return None
 
     for ui in user_indices:
-        user_text = _unwrap_user_request(tail[ui].text or "")
+        user_text = unwrap_user_request(tail[ui].text or "")
         sq_hits = [
             label
             for label, pat in _SCOPE_QUESTION_MARKERS
@@ -363,6 +288,9 @@ def _detect_tail_exchange(
 def session_outcome(
     messages: Sequence[Message],
     agent: Optional[AgentName],
+    *,
+    kind: Optional[str] = None,
+    parent_uuid: Optional[str] = None,
 ) -> dict[str, Any]:
     """Classify the outcome of a session from its parsed messages.
 
@@ -407,14 +335,14 @@ def session_outcome(
         if n_results:
             error_rate = round(n_errors / n_results, 4)
 
+    tail = [] if kind == "subagent" or parent_uuid else _tail_user_texts(messages)
     errors_dominant = (
-        reliable
+        bool(tail) and reliable
         and n_results >= _MIN_RESULTS_FOR_ERROR_SIGNAL
         and error_rate is not None
         and error_rate >= _ERROR_RATE_DOMINANT
     )
 
-    tail = _tail_user_texts(messages)
     positive = _match_markers(tail, _POSITIVE_MARKERS)
     negative = _match_markers(tail, _NEGATIVE_MARKERS)
     if len(positive) > len(negative):
@@ -455,7 +383,7 @@ def session_outcome(
     # final exchange in which the agent admitted the primary goal was not
     # closed — without this signal the classifier masked the unfinished
     # priority.
-    tail_exchange = _detect_tail_exchange(messages)
+    tail_exchange = _detect_tail_exchange(messages) if tail else None
     if tail_exchange is not None:
         sq_labels, adm_labels = tail_exchange
         if status != "failure":

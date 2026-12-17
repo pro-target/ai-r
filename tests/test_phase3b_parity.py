@@ -234,9 +234,10 @@ def test_find_file_edits_record_shape_richer_than_query_event(tmp_path: Path) ->
     rec = find_file_edits(path="/repo/src/mod.py", agent="claude", limit=1)["records"][0]
     ev = query(type="tool_call(edit)", session=uuid, agent="claude", with_intent=True)[0]
     for legacy_key in ("session_title", "session_date", "assistant", "input",
-                       "file", "tool", "session_uuid"):
+                       "tool", "session_uuid"):
         assert legacy_key in rec, legacy_key
         assert legacy_key not in ev, legacy_key
+    assert rec["file"] == ev["file"] == "/repo/src/mod.py"
     # ``intent`` IS reproducible via with_intent — so it is present on both.
     assert "intent" in rec and "intent" in ev
 
