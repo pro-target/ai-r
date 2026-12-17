@@ -563,3 +563,14 @@ def test_calibration_sanity_on_real_history(real_claude_dir: Path) -> None:
         f"calibration regressed: {failures}/{len(statuses)} real sessions "
         "classify as failure"
     )
+
+
+def test_no_human_or_child_keeps_error_metrics_without_verdict():
+    for kwargs, turn in [
+        ({}, _user("<system-reminder>broken")),
+        ({"kind": "subagent"}, _user("still broken, revert")),
+        ({"parent_uuid": "parent"}, _user("still broken, revert")),
+    ]:
+        out = session_outcome([turn, *_results(5, 5)], AgentName.CLAUDE, **kwargs)
+        assert (out["status"], out["signals"], out["user_verdict"]) == ("unknown", [], "neutral")
+        assert out["tool_errors"] == 5

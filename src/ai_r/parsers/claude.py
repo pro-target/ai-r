@@ -1702,8 +1702,11 @@ def _message_from_record(record: dict) -> Optional[Message]:
                     request_id if isinstance(request_id, str) else "",
                 ),
             }
+    origin = record.get("origin")
+    origin_kind = origin.get("kind") if isinstance(origin, dict) else None
     return Message(
         role=rec_type,
+        extra={"claude_origin_kind": origin_kind} if rec_type == "user" and isinstance(origin_kind, str) else {},
         text="\n".join(text_chunks),
         tool_use=tuple(tool_use),
         tool_result=tuple(tool_result),
@@ -1806,19 +1809,11 @@ def _link_ask_user_questions(messages: List[Message]) -> List[Message]:
             out.append(msg)
             continue
         out.append(
-            Message(
-                role=msg.role,
-                text=msg.text,
+            dataclasses.replace(
+                msg,
                 tool_use=_scrub_tool_use(msg.tool_use),
                 tool_result=_scrub_tool_result(msg.tool_result),
-                timestamp=msg.timestamp,
                 qa=tuple(qa),
-                # Reconstruction MUST carry every remaining field —
-                # dropping ``thinking``/``tokens``/``model`` here would
-                # silently lose them on any qa-bearing message.
-                thinking=msg.thinking,
-                tokens=msg.tokens,
-                model=msg.model,
             )
         )
     return out

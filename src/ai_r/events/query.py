@@ -13,6 +13,7 @@ from __future__ import annotations
 import warnings
 from typing import Any, List, Optional, Sequence
 
+from ai_r.origin import ORIGIN_VALUES
 from ai_r.find_file_edits import parse_iso_bound, previous_user_intent
 from ai_r.parsers import PARSERS, Message, target_agents
 from ai_r.parsers._common import _cached_agent_sessions, cached_read_messages
@@ -120,6 +121,9 @@ def _event_to_dict(event: Event) -> dict[str, Any]:
     kind = _ref_value(event.refs, "tool_kind")
     if kind is not None:
         out["tool_kind"] = kind
+    path = _ref_value(event.refs, "file")
+    if path is not None and kind in ("edit", "write"):
+        out["file"] = path
     resolved = _ref_value(event.refs, "tool_resolved")
     if resolved is not None:
         out["tool_resolved"] = resolved
@@ -224,8 +228,8 @@ def _redact_events(
                 # Keep the refs mirror consistent with the hoisted field.
                 if field == "tool_resolved":
                     for ref in ev.get("refs") or ():
-                        if isinstance(ref, dict) and "tool_resolved" in ref:
-                            ref["tool_resolved"] = new_val
+                        if isinstance(ref, dict) and field in ref:
+                            ref[field] = new_val
         # A ``user_ref.target`` can carry a secret (a URL with a token), so
         # run it through the SAME ``redact_text``.  The ``refs`` mirror and the
         # hoisted ``user_refs`` list share ONE payload object (see
@@ -233,9 +237,17 @@ def _redact_events(
         # double pass, no double count.  ``kind``/``origin`` are closed
         # vocabularies and never masked.
         for ref in ev.get("refs") or ():
-            if not isinstance(ref, dict) or "user_ref" not in ref:
+            if not isinstance(ref, dict):
                 continue
-            _redact_user_ref_target(ref["user_ref"], redactions_out)
+            if isinstance(ref.get("file"), str):
+                safe, counts = redact_text(ref["file"])
+                ref["file"] = safe
+                if "file" in ev:
+                    ev["file"] = safe
+                if counts and redactions_out is not None:
+                    merge_redaction_counts(redactions_out, counts)
+            if "user_ref" in ref:
+                _redact_user_ref_target(ref["user_ref"], redactions_out)
 
 
 def _redact_user_ref_target(
@@ -263,6 +275,7 @@ def _walk_relative(
     n: int,
     *,
     step_type: str = "user_turn",
+    origin: Optional[str] = None,
 ) -> List[Event]:
     """Timeline walk from ``anchor_id`` in ``direction`` collecting turns.
 
@@ -283,7 +296,9 @@ def _walk_relative(
     j = pos + step
     while 0 <= j < len(events):
         ev = events[j]
-        if _type_matches(ev.type, step_type):
+        if _type_matches(ev.type, step_type) and (
+            origin is None or _ref_value(ev.refs, "origin") == origin
+        ):
             out.append(ev)
             if not n_all and len(out) >= n:
                 break
@@ -304,6 +319,7 @@ def query(
     tool_kind: Optional[str] = None,
     model: Optional[str] = None,
     user_ref: Optional[str] = None,
+    origin: Optional[str] = None,
     has_thinking: Optional[bool] = None,
     text: Optional[str] = None,
     sort: str = "date",
@@ -340,6 +356,7 @@ def query(
       empty list or a non-string item raises :class:`ValueError` —
       never a silent unfiltered scan.
     * ``since`` / ``until`` — ISO-8601 bounds (inclusive) on ``ts``.
+    * ``origin`` — user turns classified as human, harness or ambiguous.
     * ``file`` — substring matched against any ``refs[*].file``.
     * ``tool`` — substring (pattern) matched against any ``refs[*].tool``
       OR ``refs[*].tool_resolved`` (case-insensitive) — so ``tool="commit"``
@@ -461,6 +478,8 @@ def query(
             f"sort must be 'relevance', 'date' or 'semantic', got {sort!r}"
         )
     validate_noise(noise)
+    if origin is not None and (not isinstance(origin, str) or origin not in ORIGIN_VALUES):
+        raise ValueError(f"origin must be one of {sorted(ORIGIN_VALUES)}, got {origin!r}")
     if tool_kind is not None:
         if not isinstance(tool_kind, str) or tool_kind not in TOOL_KIND:
             raise ValueError(
@@ -562,7 +581,7 @@ def query(
             scanned_sessions_out=scanned_sessions_out,
         ))
         walked = _walk_relative(
-            stream, relative_to, direction, n_all, n_int, step_type=step_type
+            stream, relative_to, direction, n_all, n_int, step_type=step_type, origin=origin
         )
         out = [_event_to_dict(ev) for ev in walked]
         if with_intent:
@@ -630,6 +649,8 @@ def query(
         parent=parent,
         scanned_sessions_out=scanned_sessions_out,
     ):
+        if origin is not None and _ref_value(ev.refs, "origin") != origin:
+            continue
         if group is not None and ev.type != "plan_event":
             continue
         if type_needle is not None and not _type_matches(ev.type, type_needle):

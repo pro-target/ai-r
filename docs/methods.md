@@ -4,7 +4,7 @@
 >
 > **Status:** Phase 1–3b live. Event core `query` + presets `intent`/`reaction`, `plan` + `get_body`, verbs `aggregate`/`diff`/`detect_current` (`src/ai_r/events.py`). **Phase 3b:** verbs enriched (`query(with_intent)`, `aggregate(rank_by, kind_split)`, `diff` over intent-carrying rows) → **`session_stats` and `session_diff` are now thin presets over verbs, with byte-parity proven on REAL data** (frozen snapshot ~/.claude: session_stats 8/8 group_by×top EQUAL; session_diff 12/12 sessions EQUAL). Parity tests `tests/test_phase3b_parity.py` + the full legacy suite are green. `find_file_edits`/`find_tool_calls`/`search_sessions`/`detect-*` remain separate (rationale below). The `query` `parent` (subagent-subtree) and `group` (plan-task) facets are implemented; the duplicate `kind` facet was dropped (`noise` already scopes agent vs subagent). **F1.1:** zero-result responses carry `diagnostics`; `read_session` no longer requires `agent`; the CLI never leaks a traceback (see *Empty results & session lookup* below). **F1.2:** subagent detection covers Claude/OpenCode/Codex/Pi/Antigravity (legacy `overview.txt`-only Antigravity brains without companion metadata carry no signal) and `query`/`list_sessions`/`search_sessions` take a session-level `noise=exclude|include|only` filter (see *Noise filter* below). **F1.3:** the Claude parser scans the Claude **Desktop** session store as a second root (metadata overlay, dedup by uuid, origin in `extra["source_root"]` — see *Claude session sources* below). **F1.4:** every session summary carries first-class `project_dir` + `launch_surface` origin fields (null when the format has no signal — never fabricated), and `list_sessions`/`query` take a `project_dir` filter (exact-or-descendant; see *Session origin* below). **F2.1:** every text-emitting method masks secrets on output as `[REDACTED_<TYPE>]` by default, carries a `redactions` counter, and takes `redact=false` for raw output (see *Redaction* below). **F2.2:** every session summary carries `resume_command` — the ready-to-run shell one-liner that reopens the session in its agent's CLI (`null` where no real command exists; text only, never executed — see *Resume command* below). **F2.3:** `read_session` carries a session `outcome` block (see *Session outcome* below). **F3.1:** every tool call is classified wrapper-aware — `tool_kind` + `tool_resolved`, plus a `tool_kind` facet on `query` (see *Tool calls under wrappers* below). **F3.2:** the `session` facet of `query` accepts a list of uuids. **F3.3:** `session_stats(with_tokens)` + the `tokens`/`component_tokens` metrics on `aggregate`, and `read_session(with_tokens)` — a per-component token breakdown on ai-r's event taxonomy (`user_turn`/`assistant_turn`/`thinking`/`plan`/`tool_call.<tool_kind>`) + per-message exact tokens, plus `read_session(include_subagents)` for a parent+subagents rollup and CLI mirrors — the `ai-r read --with-tokens` table and `ai-r stats --with-tokens` (the `session_stats` rollup with `--group-by agent|dir|date|kind`) (see *Token usage* below); model reasoning is captured into `Message.thinking` (Claude/Codex/OpenCode/Pi/Antigravity). **Q1:** every `user_turn` carries a `user_ref` dimension in its `refs` — the files/urls/images/attachments/IDE-context the user attached — with a `query(user_ref=…)` facet and a `group_by="user_ref_kinds"` aggregate (see *User references* below). **Q2 (thinking opt-in):** `assistant_turn` carries a `has_thinking` hint + a `query(has_thinking=…)` facet, and thinking is **excluded from body-search by default** — `search_sessions`/`query`/`read_session`/`get_body` take `include_thinking` (default `false`, output byte-identical to before) to opt reasoning back in (see *Thinking (opt-in)* below). **F3.4:** `plan` inlines the final body and returns «plan quote → user comment» feedback pairs with versions/section anchors/rounds (see *Plan iterations* below). **F4.1/F4.3:** audit presets `incidents` and `network` (see *Audit presets* below). **F5.1:** `sort="semantic"` on the text-search surface (see *Semantic sort* below). **Model dimension:** events inherit the producing `model` (facet on `query`, `group_by="model"` on `aggregate`), session summaries carry `models`, `detect_current` reports the current model (see *Model dimension* below). **Stage-4 auditor presets:** `audit_brief` — a token-lean, budgeted one-call session digest (user turns VERBATIM, never truncated) — and `locate` — find a session across all agents by uuid/prefix/title with the ready-to-run read command (see *Auditor presets* below).
 >
-> **MCP surface invariant:** 18 tools = 7 legacy + 5 event-core verbs + 6 presets (`plan`, `incidents`, `network`, `quotes`, `audit_brief`, `locate`).
+> **MCP surface invariant:** 21 tools = 7 legacy + 5 event-core verbs + 7 presets (`plan`, `incidents`, `network`, `quotes`, `audit_brief`, `locate`, `dossier`) + 2 (`proof_mint`, `proof_verify`).
 > Source of truth is the code (`@mcp.tool()` in `mcp_server.py`); guarded by `tests/test_docs_sync.py`.
 >
 > **Fail-loud arguments:** every tool rejects an **undeclared** argument with `invalid_argument` (listing the accepted parameters) before running — the transport would otherwise silently drop it and return an unfiltered result (`_StrictArgsMCPServer`, generalizing the `kind` tombstone to the whole surface). Guarded by `tests/test_mcp_strict_args.py`.
@@ -92,8 +92,29 @@ Timeout returns error `timeout` with no partial results. The CLI exits
 124 and writes the error to stderr. Direct Python callers can pass
 `timeout_seconds` to opt into the same isolated execution.
 
-ZCode user turns carry `origin=human` for `real_user` and `origin=harness`
-for `agent_runtime` or `system`. Unknown values leave the event field unset.
+## Audit inventory and user-turn provenance
+
+Use `query(origin="human")` or `ai-r query --origin human --json` to select
+human turns. The other values are `harness` and `ambiguous`. Only user
+turns have this field. Claude's recorded origin and ZCode's `real_user`,
+`agent_runtime` and `system` signals take priority. Without metadata, marker
+rules provide an estimate. Conflicting evidence can produce `ambiguous`.
+Session outcomes stay `unknown` for subagents and sessions with no human
+turns. Tool-error counts remain available. Edit and write calls expose
+`file` alongside the reference, so `aggregate(rows, group_by="file")`
+works directly. Redaction applies to both copies after filtering.
+
+`dossier(session, agent=None, chain_hops=2, budget_tokens=30000, redact=True)`
+accepts one ID or a list. The CLI equivalent is
+`ai-r dossier ID [ID ...] --chain-hops 2 --budget-tokens 30000`.
+The JSON result includes user-turn IDs and previews, question/answer pairs,
+child sessions, edit roots, plans, a mention graph and proposed order.
+Use `get_body` on the full event ID when `body_required` is true.
+The estimate uses four characters per token. Mandatory IDs can exceed the
+budget. Check `budget.over_budget`, `dossier_truncated`, `chain_truncated`
+and `flags` before drawing conclusions. Depth is 0–8. Zero disables expansion.
+Up to 24 other sessions are sampled. A fresher reader may be an auditor.
+The proposed order is marked ambiguous when evidence conflicts.
 
 ## Plan atom (normalized, agent differences hidden)
 

@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
+from ai_r.origin import classify_origin
 from ai_r.find_file_edits import to_utc_aware
 from ai_r.parsers import PARSERS, Message, iso, target_agents
 from ai_r.parsers._common import (
@@ -857,11 +858,14 @@ def _messages_to_events(
                     origin = extra.get("origin")
                     if isinstance(origin, str) and origin:
                         refs_list.append({"origin": origin})
-                events.append(_mk_event(
+                event = _mk_event(
                     session_id=session_id, agent=agent, seq=seq, ts=ts_iso,
                     event_type="user_turn", text=text, refs=tuple(refs_list),
                     message_index=idx, model=msg_model,
-                ))
+                )
+                # Provenance enrichment keeps previously published content hashes stable.
+                user_refs = tuple(ref for ref in refs_list if "origin" not in ref)
+                events.append(replace(event, refs=(*user_refs, {"origin": classify_origin(msg)})))
                 seq += 1
             continue
 

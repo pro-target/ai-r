@@ -17,6 +17,7 @@ from ai_r.cli.commands import (
     audit_brief_cmd,
     detect_agent,
     detect_session,
+    dossier_cmd,
     export,
     file_frequency,
     find_file_edits,
@@ -75,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     network_cmd.register(sub)
     quotes_cmd.register(sub)
     audit_brief_cmd.register(sub)
+    dossier_cmd.register(sub)
     usage_cmd.register(sub)
     struggle_cmd.register(sub)
     locate_cmd.register(sub)

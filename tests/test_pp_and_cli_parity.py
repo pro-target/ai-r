@@ -876,5 +876,5 @@ def test_antigravity_d6_mid_text_user_request_not_origin_human(
 
     user_evs = query_core(agent="antigravity", session=uid, type="user_turn")
     assert len(user_evs) == 1
-    assert "origin" not in user_evs[0]
+    assert user_evs[0]["origin"] == "ambiguous"
     assert {"origin": "human"} not in user_evs[0]["refs"]
