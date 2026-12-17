@@ -74,3 +74,50 @@ def test_empty_project_can_gain_and_lose_nested_sessions(tmp_path):
 
     new.unlink()
     assert claude.list_sessions(str(root)) == []
+
+
+def test_cli_parallel_inventory_matches_serial(tmp_path, monkeypatch):
+    import dataclasses
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = tmp_path / ".claude" / "projects"
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    record = '{"type":"user","message":{"role":"user","content":"hello"}}\n'
+    for i in range(8):
+        (root / str(i) / "memory").mkdir(parents=True)
+    (root / "1" / "main.jsonl").write_text(record)
+    nested = root / "7" / "memory" / "parent" / "subagents"
+    nested.mkdir(parents=True)
+    (nested / "agent-child.jsonl").write_text(record)
+    (nested / "agent-child.meta.json").write_text('{"agentType":"reader"}')
+    (root / "alias").symlink_to(root / "1")
+    expected = [dataclasses.asdict(s) for s in claude.list_sessions()]
+    calls = []
+
+    class Pool(ThreadPoolExecutor):
+        def map(self, fn, *args, **kwargs):
+            calls.append(fn.__name__)
+            return super().map(fn, *args, **kwargs)
+
+    monkeypatch.setattr(claude, "_PROJECT_BATCH", 1)
+    monkeypatch.setattr(claude, "_PARALLEL_BYTES", 1)
+    monkeypatch.setattr(claude, "_inventory_pool", lambda: Pool(2))
+    assert [dataclasses.asdict(s) for s in claude.list_sessions_cli()] == expected
+    assert "_scan_file" in calls and "_nonempty_projects" in calls
+
+    for error in (NotImplementedError, PermissionError):
+        def denied(exc=error):
+            raise exc("no multiprocessing")
+
+        monkeypatch.setattr(claude, "_inventory_pool", denied)
+        assert [dataclasses.asdict(s) for s in claude.list_sessions_cli()] == expected
+
+
+def test_small_cli_listing_never_starts_pool(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+
+    def unexpected():
+        raise AssertionError("empty listing allocated worker resources")
+
+    monkeypatch.setattr(claude, "_inventory_pool", unexpected)
+    assert claude.list_sessions_cli() == []
