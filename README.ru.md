@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/pro-target/ai-r/workflows/CI/badge.svg)](https://github.com/pro-target/ai-r/actions)
 [![coverage](https://img.shields.io/badge/coverage-90%25-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
-[![tests](https://img.shields.io/badge/tests-1760+-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
+[![tests](https://img.shields.io/badge/tests-1895+-brightgreen.svg)](https://github.com/pro-target/ai-r/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
@@ -14,12 +14,14 @@
 агенту холодно проверить то, на что `git` не ответит:
 
 - не наврал ли, не наломал ли — сдержал ли слово, не запускал ли опасного
-  (и откатил ли, если запустил), что реально изменил, во сколько обошёлся;
+  (и как отреагировал, если запустил), что реально изменил, во сколько обошёлся;
 - почему именно так — под каким планом, с каким намерением и чьей рукой правка.
 
-> На своём же корпусе — 1600+ сессий шести агентов в 20+ проектах — так нашли
-> 312 рискованных команд (`rm -rf`, `curl|sh`, `git push --force`): две агент
-> спохватился и откатил сам, остальные 310 прошли молча — `git` их не покажет.
+> До добавления ZCode в выборке из 1600+ сессий пяти агентов в 20+ проектах мы нашли
+> 312 потенциально опасных команд (`rm -rf`, `curl|sh`, `git push --force`).
+> В двух случаях в следующих сообщениях нашлись признаки сожаления или
+> извинения. Чтобы узнать, отменил ли агент изменения, нужно проверить его
+> дальнейшие действия.
 
 `git` показывает, **что** уехало в код; `ai-r` — можно ли доверять тому, **как**
 агент к этому пришёл. Только чтение: без LLM-вызовов и без сети.
@@ -98,12 +100,16 @@ networks»](https://github.com/resources/articles/software-development-with-retr
 
 Каждый пункт — вопрос доверия с первого экрана и верб, что на него отвечает:
 
+- **Что написал сам пользователь?** В одной сессии Codex у 18 сообщений стояла
+  роль пользователя. `dossier` отнёс 8 к репликам человека, 9 к служебным
+  сообщениям, а у одного источник остался неясным. [Как проверить
+  результат](./docs/examples/showcase-gallery.ru.md#18-какие-сообщения-написал-человек--queryorigin-и-dossier).
 - **Сдержал ли слово — план vs факт.** Достаёт финальный план (отдельно от
   выброшенных `dropped_drafts`) и сверяет с тем, что реально уехало в правки —
   ловит «сделал X по плану Y», где Y уже не тот. (`plan`, `session_diff`)
-- **Не запускал ли опасного — и откатил ли.** Помечает рискованные команды
-  (`rm -rf`, `curl|sh`, `git push --force`) и по следующим репликам видит:
-  спохватился и откатил — или прошло молча. (`incidents`, `query tool_kind=bash`)
+- **Как агент отреагировал на рискованную команду?** `incidents` находит
+  такие вызовы и ищет в следующих сообщениях признаки сожаления или извинения.
+  Последующие команды можно проверить через `query` с фильтром `tool_kind=bash`.
 - **Что реально изменил и чьей рукой.** Любая правка/вызов → агент, что её
   сделал, плюс запустивший её запрос; включая правки через shell (`> файл` у
   codex), которые обычный дифф пропускает. (`find-file-edits`, `find-tool-calls`)
@@ -123,11 +129,9 @@ networks»](https://github.com/resources/articles/software-development-with-retr
 - **опасная команда** — паттерн по строке вызова (`rm -rf`, `curl|sh`,
   `git push --force`, …). Обфусцированное (`exec(input())`) шаблон не ловит — это
   заявленная граница, не тихий провал.
-- **откат** — помечается «подтверждён» ТОЛЬКО если рядом (в окне следующих
-  реплик) есть маркер сожаления/апологии агента (сам маркер — двуязычный ру/en
-  паттерн, не LLM-оценка настроения). Нет маркера → остаётся неподтверждённым
-  кандидатом: `ai-r` **не додумывает молчаливый откат**, а честно говорит «не
-  подтверждён».
+- **реакция на команду** — `confirmed: true` означает, что в следующих
+  сообщениях совпал русский или английский шаблон сожаления или извинения.
+  Само совпадение не доказывает, что агент отменил изменения.
 - **соврал про план** — `ai-r` не решает за тебя. Кладёт рядом сущность-план и
   реально реконструированные правки сессии (`session_diff`) — расхождение видно
   тебе или проверяющему агенту. Это сведение evidence, а не семантический вердикт.
@@ -216,7 +220,7 @@ networks»](https://github.com/resources/articles/software-development-with-retr
 
 `ai-r` даёт одну и ту же силу чтения тремя способами:
 
-- **MCP-сервер** (`ai-r-mcp`) — 20 инструментов через JSON-RPC, так что
+- **MCP-сервер** (`ai-r-mcp`) — 21 инструмент через JSON-RPC, так что
   любой MCP-агент дёргает его напрямую (рекомендуется). По умолчанию — **stdio**;
   опционально — **общий http-сервер** (один тёплый процесс на всех агентов
   вместо роя stdio по процессу на агента), см. дополнение `http` в «Быстром
@@ -225,7 +229,7 @@ networks»](https://github.com/resources/articles/software-development-with-retr
 - **CLI** (`ai-r`) — субкоманды для скриптов и ручного использования
   (`list` / `read` / `get-body` / `search` / `find-file-edits` /
   `find-tool-calls` / `file-frequency` / `stats` / `query` / `plan` /
-  `incidents` / `network` / `quotes` / `audit-brief` / `usage` / `struggle` /
+  `incidents` / `network` / `quotes` / `audit-brief` / `dossier` / `usage` / `struggle` /
   `locate` / `detect-agent` / `detect-session` / `proof` / `export rounds`).
   Операторы поиска — [docs/search-operators.md](./docs/search-operators.md).
 - **Python SDK** (`from ai_r.parsers import ...`) — парсеры, типизированные
@@ -387,7 +391,7 @@ CLI и скилла Pi. Именно этого автопатча `uvx` не д
 
 - Словарь методов (вербы + пресеты) — [`docs/methods.md`](./docs/methods.md)
   (англ. SSOT) · [`docs/methods.ru.md`](./docs/methods.ru.md) (рус. зеркало)
-- Приёмочные сценарии (112 e2e) — [`docs/scenarios.md`](./docs/scenarios.md)
+- Приёмочные сценарии (114 e2e) — [`docs/scenarios.md`](./docs/scenarios.md)
 - Архитектура и слои — [`docs/architecture.md`](./docs/architecture.md)
 - Операторы поиска — [`docs/search-operators.md`](./docs/search-operators.md)
 - Регистрация MCP по агентам — [`docs/mcp-registration.md`](./docs/mcp-registration.md)
@@ -404,7 +408,7 @@ pip install -e ".[dev]"
 pytest --cov=src/ai_r
 ```
 
-- 1760+ тестов, CI требует покрытие ≥85%
+- 1895+ тестов, CI требует покрытие ≥85%
 - Версионирование: [SemVer](https://semver.org); пока `0.x`, minor-релиз может
   ломать совместимость — где возможно, даётся путь миграции (громкое
   предупреждение об устаревании (deprecation) до удаления); изменения — в
