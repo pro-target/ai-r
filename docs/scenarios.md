@@ -1171,6 +1171,7 @@ behaviour spec: `docs/methods.md` → *Redaction*.
 - **Steps:** `ai-r read <uuid> --messages` and `--json`; `ai-r export rounds <uuid>` (stdout and `--output <file>`); `ai-r list --json`; then repeat `ai-r read <uuid> --messages --no-redact`.
 - **Expected:** Every default CLI path prints `[REDACTED_GITHUB_TOKEN]` and NO raw token (including the `--output` file and the `list` title); `--no-redact`/`--raw` prints the raw token.
 - **Pass criteria:** GO when no default CLI surface leaks the secret and the opt-out flag round-trips raw. A raw secret in any default CLI output is NO-GO.
+- **Publication check** `[hermetic-ok]` — Run `ai-r scan PATH --json` on a directory containing a single UTF-8 file. Plain prose should exit 0. Replace the text with `assistant: sample` and expect exit 1 with one `TRANSCRIPT_ROLE` match. Add a symlink and expect exit 2 while retaining the finding. Neither output stream should disclose the name or the sample text.
 
 </details>
 

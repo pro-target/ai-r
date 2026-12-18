@@ -10,7 +10,7 @@ import argparse
 import json
 import os
 import sys
-from typing import Optional, Sequence
+from typing import NoReturn, Optional, Sequence
 
 from ai_r import __version__
 from ai_r.cli.commands import (
@@ -32,11 +32,19 @@ from ai_r.cli.commands import (
     query_cmd,
     quotes_cmd,
     read_cmd,
+    scan_cmd,
     search_cmd,
     stats_cmd,
     struggle_cmd,
     usage_cmd,
 )
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        if self.prog == "ai-r scan":
+            message = "invalid scan arguments"
+        super().error(message)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -48,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     (it drives ``--help`` output) and is kept identical to the previous
     monolithic implementation.
     """
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="ai-r",
         description=(
             "Inspect Claude, Codex, OpenCode, Antigravity, Pi and ZCode "
@@ -66,6 +74,7 @@ def build_parser() -> argparse.ArgumentParser:
     read_cmd.register(sub)
     get_body_cmd.register(sub)
     search_cmd.register(sub)
+    scan_cmd.register(sub)
     find_file_edits.register(sub)
     find_tool_calls.register(sub)
     file_frequency.register(sub)
@@ -102,7 +111,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     re-raise and see the full traceback while debugging.
     """
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, extras = parser.parse_known_args(argv)
+    if extras:
+        if args.command == "scan":
+            parser.error("invalid scan arguments")
+        parser.error("unrecognized arguments: " + " ".join(extras))
     func = getattr(args, "func", None)
     if func is None:
         parser.print_help(sys.stderr)

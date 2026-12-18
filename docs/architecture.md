@@ -226,6 +226,7 @@ Several cross-cutting modules sit beside the core:
 
 | Module | Responsibility |
 |---|---|
+| `privacy_scan.py` | `cli/commands/scan_cmd.py` runs a local publication check on an explicit path. The scanner reuses secret detection from `redact.py`, counts home paths, dialogue labels and optional literal terms, and reports incomplete reads separately. No MCP tool or automatic session discovery. |
 | `redact.py` | Secret redaction on every emitting surface (title, message content, intent, qa) as `[REDACTED_<TYPE>]`, with a `redactions` type→count report. On by default. |
 | `activity.py` | A3 session **recency**: the pure `session_activity` classifier (`now` injected, never read) → `age_sec` + `activity` (`fresh`/`stale` vs `AI_R_STALL_SEC`). An honest statement about the last written record only — deliberately NOT a process-liveness claim (F1.1). |
 | `liveness.py` | Session **process-liveness** (see ADR below): fuses the `claude agents --json` pid registry (TTL-cached, sampled once per `list_sessions`) with `/proc` probes into `session_liveness` (`fresh`/`paused`/`zombie`/`dead`, honest `null` without a pid signal). The OS-derived complement to `activity.py`'s recency — Claude only, best-effort, never fabricated. |

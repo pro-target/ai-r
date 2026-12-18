@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ai-r scan PATH` checks local publication files for possible privacy leaks
+  and reports counts without revealing filenames or matching text.
+
 - `dossier` collects turn references, questions, plans, child sessions and
   bounded cross-session evidence. Small budgets retain every turn ID and
   report overruns.
