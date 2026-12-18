@@ -92,7 +92,17 @@ Timeout returns error `timeout` with no partial results. The CLI exits
 124 and writes the error to stderr. Direct Python callers can pass
 `timeout_seconds` to opt into the same isolated execution.
 
+### Partial histories
+
+For OpenCode, check `extra.history_warning` in `ai-r read --json`.
+`legacy_tail_recovered` reports a longer legacy history with a matching
+ordered prefix. `extra.recovered_messages` counts appended messages.
+`schemas_diverge` means the histories disagree and only v2 was used.
+The shared JSONL reader logs aggregate skip counts on incomplete reads.
+
 ## Audit inventory and user-turn provenance
+
+Without explicit provenance, a standalone workspace instruction block is preserved as `ambiguous`. For Codex selections, use `quotes`. A selected passage and comment do not establish a plan approval by themselves.
 
 Use `query(origin="human")` or `ai-r query --origin human --json` to select
 human turns. The other values are `harness` and `ambiguous`. Only user
@@ -281,7 +291,7 @@ Surfaces: every MCP session summary (`list_sessions` / `read_session` / `search_
 
 **Filtering `find_tool_calls` (all optional, composed by AND):** beyond `tool_name`/`tool_name_pattern`, records can be narrowed by `input_contains` (case-insensitive substring over the serialized tool input / command text), `output_contains` (ci substring over the correlated `output`), `output_excludes` (drop a record whose `output` contains the marker — a caller-supplied noise filter, e.g. a harness security-gate line, `"user rejected"`, `"MANUAL COMMIT BLOCKED"`; **no such list is hard-coded in the core**), and `is_error` (tri-state: `None` = all, `True` = errors only, `False` = successes only). All filters intersect (AND). There is **no** dedicated "error + domain" verb: that pairing is a *composition* — e.g. `find_tool_calls(input_contains="git", is_error=True)` returns the real command failures of a chosen domain (`git` is just an example domain, not a special case). A name filter is itself **optional**: omit both `tool_name` and `tool_name_pattern` to select purely by content filters (the "any tool with this signal" composition). Setting **both** name filters is rejected, and a call with **no name and no content filter at all** is rejected as `invalid_argument` — never a silent full-corpus scan.
 
-**Tool outcomes.** `find_tool_calls(is_error=True)` joins calls to results by `tool_use_id`. Codex supplies `call_id`, Pi supplies call `id` and result `toolCallId`. Text blocks are joined with newlines. Pi uses `isError`, OpenCode and ZCode use status, Claude uses its error flag or tool error envelope, and Antigravity uses step order and status. Codex checks explicit flags and runtime failure headers. Its `is_error_reliable=false` reflects incomplete evidence. Unmatched calls default to empty `output` and `is_error=false`.
+**Tool outcomes.** `find_tool_calls(is_error=True)` joins calls to results by `tool_use_id`. Codex supplies `call_id`, Pi supplies call `id` and result `toolCallId`. Text blocks are joined with newlines. Pi uses `isError`, OpenCode and ZCode use status, Claude uses its error flag or tool error envelope, and Antigravity uses step order and status. Codex checks explicit flags and runtime failure headers. Codex also detects the exact invalid agent name rejection when the response ID matches a pending `spawn_agent` call. Its `is_error_reliable=false` reflects incomplete evidence. Unmatched calls default to empty `output` and `is_error=false`.
 
 ## Redaction (secrets masked on output)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from ai_r.parsers._common import is_workspace_rules
 from ai_r.parsers.models import Message
 
 ORIGIN_VALUES = frozenset({"human", "harness", "ambiguous"})
@@ -62,7 +63,7 @@ def is_verdict_text(text: str) -> bool:
       closing human verdict.
     """
     candidate = unwrap_user_request(text)
-    if not candidate or candidate.startswith(_NON_HUMAN_PREFIXES):
+    if not candidate or candidate.startswith(_NON_HUMAN_PREFIXES) or is_workspace_rules(candidate):
         return False
     if len(candidate) > _MAX_HUMAN_TEXT_CHARS:
         return False

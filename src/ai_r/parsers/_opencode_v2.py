@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -55,14 +56,14 @@ def _v2_bulk_meta(
         sid: int(cnt)
         for sid, cnt in cur.execute(
             f"SELECT m.session_id, COUNT(*) FROM session_message m{join} "
-            f"WHERE m.type IN ('user', 'assistant', 'tool'){where_c} GROUP BY m.session_id",
+            f"WHERE lower(m.type) IN ('user', 'assistant', 'tool'){where_c} GROUP BY m.session_id",
             p,
         )
     }
     models: Dict[str, List[str]] = {}
     q = (
         f"SELECT m.session_id, m.data FROM session_message m{join} "
-        f"WHERE m.type = 'assistant'{where_c} "
+        f"WHERE lower(m.type) = 'assistant'{where_c} "
         "ORDER BY m.session_id, m.seq, m.time_created, m.id"
     )
     for sid, blob in cur.execute(q, p):
@@ -104,6 +105,72 @@ def v2_session_exists(conn: sqlite3.Connection, uuid: str) -> bool:
     return conn.execute("SELECT 1 FROM session_v2 WHERE id = ?", (uuid,)).fetchone() is not None
 
 
+def _reconcile_histories(conn: sqlite3.Connection, sessions: List[Session], has_msg: bool) -> List[Session]:
+    """Recover a legacy suffix only after matching the ordered visible prefix."""
+    if not has_table(conn, "message"):
+        return sessions
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(message)")}
+    if not {"id", "session_id", "data", "time_created"} <= columns:
+        return sessions
+    updated_column = "time_updated" if "time_updated" in columns else "time_created"
+    result = []
+    for start in range(0, len(sessions), 400):
+        batch = sessions[start:start + 400]
+        ids = [s.uuid for s in batch]
+        placeholders = ",".join("?" for _ in ids)
+        prefix: dict[str, list[tuple[str, str]]] = {}
+        if has_msg:
+            for sid, mid, role in conn.execute(
+                f"SELECT session_id,id,lower(type) FROM session_message WHERE session_id IN ({placeholders}) "
+                "AND lower(type) IN ('user','assistant','tool') ORDER BY session_id,seq,time_created,id", ids
+            ):
+                prefix.setdefault(sid, []).append((mid, role))
+        legacy: dict[str, list[tuple[str, str, Optional[str], int]]] = {}
+        # Project only role/model in SQLite. Keep the Python decoder as a
+        # fallback for installations built without JSON support.
+        source = (f" FROM message WHERE session_id IN ({placeholders}) "
+                  "ORDER BY session_id,time_created,id")
+        try:
+            metadata = conn.execute(
+                "SELECT session_id,id,CASE WHEN json_valid(data) THEN lower(json_extract(data,'$.role')) END,"
+                f"CASE WHEN json_valid(data) THEN json_extract(data,'$.modelID') END,{updated_column}" + source,
+                ids,
+            )
+            for sid, mid, role, model, updated in metadata:
+                if role in _V2_ROLES:
+                    name = _extract_model(model) if role == "assistant" else None
+                    legacy.setdefault(sid, []).append((mid, role, name, updated))
+        except sqlite3.OperationalError as exc:
+            if "no such function" not in str(exc):
+                raise
+            for sid, mid, blob, updated in conn.execute(
+                f"SELECT session_id,id,data,{updated_column}" + source, ids
+            ):
+                data = _json_or_none(blob) or {}
+                role = data.get("role")
+                if isinstance(role, str) and role.lower() in _V2_ROLES:
+                    model = _extract_model(data.get("modelID")) if role.lower() == "assistant" else None
+                    legacy.setdefault(sid, []).append((mid, role.lower(), model, updated))
+        for item in batch:
+            old = legacy.get(item.uuid, [])
+            new = prefix.get(item.uuid, [])
+            common = min(len(old), len(new))
+            agrees = all(old[i][:2] == new[i] for i in range(common))
+            if old and not agrees:
+                item.extra["history_warning"] = "schemas_diverge"
+            elif len(old) > len(new):
+                tail = old[len(new):]
+                models = tuple(dict.fromkeys((*item.models, *(row[2] for row in tail if row[2]))))
+                updated = max((r[3] for r in tail if isinstance(r[3], int)), default=0)
+                date = max(item.date, _epoch_ms_to_datetime(updated) or item.date)
+                item.extra.update(history_warning="legacy_tail_recovered", recovered_messages=len(tail))
+                if date > item.date:
+                    item.extra["time_updated"] = updated
+                item = replace(item, models=models, date=date, message_count=len(old))
+            result.append(item)
+    return result
+
+
 def _v2_fetch_sessions(
     conn: sqlite3.Connection, db_path: str, *, where: str = "", params: tuple = (),
     meta_col: str = "", meta_val: Optional[str] = None,
@@ -124,7 +191,7 @@ def _v2_fetch_sessions(
         sid = r["id"]
         models = tuple(models_map.get(sid) or (([fb] if (fb := _extract_model(r["model"])) else [])))
         out.append(_row_to_v2_session(r, db_path, counts.get(sid, 0), models))
-    return out
+    return _reconcile_histories(conn, out, has_msg)
 
 
 def v2_list_sessions(

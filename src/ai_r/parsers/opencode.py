@@ -617,13 +617,13 @@ _SELECT_MESSAGES_WITH_PARTS = (
     "p.id AS pid, p.data AS pdata, p.time_created AS ptime "
     "FROM message m "
     "LEFT JOIN part p ON p.message_id = m.id "
-    "WHERE m.session_id = ? "
+    "WHERE m.session_id = ? {tail_filter} "
     "ORDER BY m.time_created, m.id, p.time_created, p.id"
 )
 _SELECT_MESSAGES_ONLY = (
     "SELECT id AS mid, time_created AS mtime, data AS mdata, "
     "NULL AS pid, NULL AS pdata, NULL AS ptime "
-    "FROM message WHERE session_id = ? "
+    "FROM message AS m WHERE session_id = ? {tail_filter} "
     "ORDER BY time_created, id"
 )
 
@@ -875,22 +875,61 @@ def _build_message(
     )
 
 
-def _extract_messages_from_db(db_path: str, uuid: str) -> List[Message]:
+def _completed_boundary(conn: sqlite3.Connection, sid: str) -> Optional[str]:
+    """Find a newer, finished legacy copy of the last shared assistant turn."""
+    if any("time_updated" not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+           for table in ("message", "session_message")):
+        return None
+    row = conn.execute(
+        "SELECT v.id,v.type,v.time_updated,v.data,m.time_updated,m.data FROM session_message v "
+        "JOIN message m ON m.id=v.id AND m.session_id=v.session_id WHERE v.session_id=? "
+        "AND lower(v.type) IN ('user','assistant','tool') ORDER BY v.seq DESC,v.time_created DESC,v.id DESC LIMIT 1",
+        (sid,),
+    ).fetchone()
+    if row is None or row[1].lower() != "assistant":
+        return None
+    if not (isinstance(row[4], int) and isinstance(row[2], int) and row[4] > row[2]):
+        return None
+    new, old = (_json_or_none(row[i]) or {} for i in (3, 5))
+    new_time, old_time = new.get("time"), old.get("time")
+    if (isinstance(old_time, dict) and isinstance(old_time.get("completed"), int)
+            and not (isinstance(new_time, dict) and isinstance(new_time.get("completed"), int))):
+        return str(row[0])
+    return None
+
+
+_LEGACY_TAIL = (
+    "AND (m.id = ? OR m.id NOT IN (SELECT id FROM session_message WHERE session_id = ? "
+    "AND lower(type) IN ('user','assistant','tool')))"
+)
+
+
+def _extract_messages_from_db(session: Session) -> List[Message]:
     """Read all messages for ``uuid`` from an OpenCode SQLite DB (v2 or v1)."""
+    uuid = session.uuid
     messages: List[Message] = []
     try:
-        cm = _pooled_conn(db_path)
+        cm = _pooled_conn(session.path)
         with cm as conn:
             v2_msgs = _v2_extract_messages(conn, uuid)
             if v2_msgs is not None:
-                return v2_msgs
+                if not session.extra.get("recovered_messages"):
+                    return v2_msgs
+                messages.extend(v2_msgs)
             if not _has_table(conn, "message"):
                 return messages
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
             has_parts = _has_table(conn, "part")
             sql = _SELECT_MESSAGES_WITH_PARTS if has_parts else _SELECT_MESSAGES_ONLY
-            rows = cursor.execute(sql, (uuid,)).fetchall()
+            params: tuple[Optional[str], ...] = (uuid,)
+            tail_filter = ""
+            boundary = None
+            if v2_msgs is not None:
+                boundary = _completed_boundary(conn, uuid) if v2_msgs else None
+                tail_filter = _LEGACY_TAIL
+                params = (uuid, boundary, uuid)
+            rows = cursor.execute(sql.format(tail_filter=tail_filter), params).fetchall()
     except _PoolOpenError:
         return messages
     except sqlite3.Error:
@@ -917,7 +956,10 @@ def _extract_messages_from_db(db_path: str, uuid: str) -> List[Message]:
             ts = _epoch_ms_to_datetime(current_mtime)
         msg = _build_message(current_data, current_parts, timestamp=ts)
         if msg is not None:
-            messages.append(msg)
+            if current_mid == boundary:
+                messages[-1] = msg
+            else:
+                messages.append(msg)
         current_mid = None
         current_data = None
         current_parts = []
@@ -965,7 +1007,7 @@ def read_messages(
     """
     session = read_session(uuid, base_dir, override)
     return fold_orphan_thinking(
-        _extract_messages_from_db(session.path, session.uuid)
+        _extract_messages_from_db(session)
     )
 
 
@@ -1004,15 +1046,30 @@ def read_token_usage(
         cm = _pooled_conn(session.path)
         with cm as conn:
             handled, v2_usage = _v2_read_token_usage(conn, session.uuid)
-            if handled:
+            recovered = bool(session.extra.get("recovered_messages"))
+            if handled and not recovered:
                 return v2_usage
             if not _has_table(conn, "message"):
-                return None
-            cursor = conn.cursor()
-            rows = cursor.execute(
-                "SELECT data FROM message WHERE session_id = ?",
-                (session.uuid,),
-            ).fetchall()
+                return v2_usage
+            rows = []
+            params: tuple[Optional[str], ...] = (session.uuid,)
+            tail_filter = ""
+            if recovered and _has_table(conn, "session_message"):
+                boundary = _completed_boundary(conn, session.uuid)
+                tail_filter = _LEGACY_TAIL
+                params = (session.uuid, boundary, session.uuid)
+                if boundary is not None:
+                    # The aggregate cannot distinguish the replaced row's usage.
+                    rows.extend(conn.execute(
+                        "SELECT data FROM session_message WHERE session_id=? AND id<>?",
+                        (session.uuid, boundary),
+                    ))
+                elif v2_usage:
+                    totals.update({key: v2_usage[key] for key in totals})
+                    found = True
+            rows.extend(conn.execute(
+                f"SELECT m.data FROM message m WHERE m.session_id=? {tail_filter}", params
+            ))
     except _PoolOpenError:
         return None
     except sqlite3.Error:

@@ -55,12 +55,26 @@ def test_pure_newline_free_blob_yields_nothing(tmp_path) -> None:
     assert list(iter_jsonl_records(p, max_line_bytes=1024)) == []
 
 
-def test_total_cap_stops_reading(tmp_path) -> None:
-    """The cumulative cap stops reading (coarse, at 1 MiB read-chunk
-    granularity): a file whose single chunk already exceeds the cap yields
-    nothing rather than being slurped."""
-    p = _write(tmp_path, '{"a":1}\n{"b":2}\n{"c":3}\n')
-    assert list(iter_jsonl_records(p, max_total_bytes=8)) == []
+def test_total_cap_keeps_complete_lines_and_drops_partial_line(tmp_path, caplog) -> None:
+    p = _write(tmp_path, '{"a":1}\n{} trailing-data')
+    assert list(iter_jsonl_records(p, max_total_bytes=8)) == [{"a": 1}]
+    assert list(iter_jsonl_records(p, max_total_bytes=10)) == [{"a": 1}]
+    assert len(caplog.records) == 2
+    assert all("total_limit=True" in record.message for record in caplog.records)
+
+
+def test_exact_limit_at_eof_is_clean(tmp_path, caplog) -> None:
+    p = _write(tmp_path, '{"a":1}')
+    assert list(iter_jsonl_records(p, max_total_bytes=7)) == [{"a": 1}]
+    assert not caplog.records
+
+
+def test_skips_reported_once_without_content_or_filename(tmp_path, caplog) -> None:
+    p = _write(tmp_path, "secret\n[]\n" + "x" * (2 * 1024 * 1024) + "\n{}\n")
+    assert list(iter_jsonl_records(p, max_line_bytes=8)) == [{}]
+    assert [r.message for r in caplog.records] == [
+        "JSONL read incomplete: malformed=1 non_object=1 oversized=1 total_limit=False"
+    ]
 
 
 def test_newline_free_file_does_not_regrow_buffer(tmp_path) -> None:

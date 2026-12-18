@@ -980,6 +980,12 @@ Cross-agent tool-call search by exact name or substring pattern; the name filter
 
 ---
 
+### Partially migrated OpenCode sessions `[hermetic-ok]`
+
+- Use the mixed SQLite fixture in `tests/test_opencode_v24.py`.
+- Compare list, read and token usage with matching message IDs and roles followed by a legacy tail.
+- Expect every message once, the completed boundary response and a recovery warning. A conflicting prefix must keep v2 and report divergence.
+
 ## `read_session`
 
 Read one session by `uuid`+`agent`, projected to the compact `{role, content}` MCP shape, paginated.

@@ -47,6 +47,7 @@ from ._common import (
     _qa_from_codex,
     _tool_link,
     fold_orphan_thinking,
+    is_workspace_rules,
     iter_jsonl_records,
 )
 from .models import AgentName, Message, Session
@@ -115,8 +116,7 @@ def _is_workspace_context(payload: dict) -> bool:
     rules, env = (p.get("text") for p in parts)
     return (
         isinstance(rules, str) and isinstance(env, str)
-        and rules.startswith("# AGENTS.md instructions for ")
-        and "<INSTRUCTIONS>" in rules and rules.rstrip().endswith("</INSTRUCTIONS>")
+        and is_workspace_rules(rules)
         and env.startswith("<environment_context>") and env.rstrip().endswith("</environment_context>")
     )
 
@@ -449,12 +449,14 @@ def _safe_json(blob: object) -> object:
         return None
 
 
-def _result_failed(payload: dict, output: str) -> bool:
+def _result_failed(payload: dict, output: str, *, spawn_result: bool = False) -> bool:
     """Only interpret structured flags and runtime headers, never arbitrary stderr."""
     for key in ("is_error", "isError"):
         if isinstance(payload.get(key), bool):
             return bool(payload[key])
     if payload.get("status") in ("failed", "error") or payload.get("error"):
+        return True
+    if spawn_result and output == "agent_name must use only lowercase letters, digits, and underscores":
         return True
     if output.startswith(("Script failed\n", "exec_command failed:", "apply_patch verification failed:")):
         return True
@@ -484,6 +486,7 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
     # so we buffer the questions and pair them by call_id when the output
     # lands (the answer text is keyed by question id, not positional).
     pending_questions: dict[str, list] = {}
+    pending_spawns: set[str] = set()
     # The active model: Codex records it on ``turn_context`` records (one
     # per turn, BEFORE the turn's response items), not per message — every
     # assistant item until the next ``turn_context`` was produced by it.
@@ -554,6 +557,12 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                 ))
             elif ptype in ("function_call", "local_shell_call", "custom_tool_call"):
                 name = payload.get("name") or ptype
+                call_id = payload.get("call_id")
+                if isinstance(call_id, str) and call_id:
+                    if name == "spawn_agent":
+                        pending_spawns.add(call_id)
+                    else:
+                        pending_spawns.discard(call_id)
                 input_key = "input" if ptype == "custom_tool_call" else "arguments"
                 arguments = payload.get(input_key, "")
                 if isinstance(arguments, str):
@@ -654,6 +663,9 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                         output = str(output)
                 call_id = payload.get("call_id")
                 qa: tuple = ()
+                spawn_result = isinstance(call_id, str) and call_id in pending_spawns
+                if spawn_result:
+                    pending_spawns.discard(call_id)
                 if isinstance(call_id, str) and call_id in pending_questions:
                     questions = pending_questions.pop(call_id)
                     answers_obj = _safe_json(output)
@@ -662,7 +674,7 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
                     Message(
                         role="tool",
                         text="",
-                        tool_result=({"content": output, "is_error": _result_failed(payload, output),
+                        tool_result=({"content": output, "is_error": _result_failed(payload, output, spawn_result=spawn_result),
                                       **_tool_link(call_id)},),
                         timestamp=env_ts,
                         qa=qa,

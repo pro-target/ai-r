@@ -521,3 +521,111 @@ def test_read_messages_v2_inline_content_and_events_query(
         "tool_call(bash)",
     ]
     assert rows[1]["model"] == "glm-5.4"
+
+
+def test_partial_migration_recovers_only_proven_tail(mixed_v24_db: Path) -> None:
+    sid = "ses_overlap"
+    with sqlite3.connect(mixed_v24_db) as db:
+        db.execute("UPDATE session_message SET id='ov-v1-m0' WHERE id='ov-v2-m0'")
+        db.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)", (
+            "sys", sid, "system", -1, 3000, 3000, "{}",
+        ))
+        db.execute("INSERT INTO message VALUES (?, ?, ?, ?, ?)", (
+            "tail", sid, 5000, 5000,
+            json.dumps({"role": "assistant", "modelID": "tail-model", "tokens": {"output": 7}}),
+        ))
+        db.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)", (
+            "tail-part", "tail", sid, 5000, 5000, json.dumps({"type": "text", "text": "tail body"}),
+        ))
+    path = str(mixed_v24_db)
+    assert [m.text for m in opencode.read_messages(sid, override=path)] == ["fresh v2 body", "tail body"]
+    item = opencode.read_session(sid, override=path)
+    assert item.message_count == 2
+    assert item.date.timestamp() == 5
+    assert "tail-model" in item.models
+    assert item.extra["history_warning"] == "legacy_tail_recovered"
+    assert next(s for s in opencode.list_sessions(override=path) if s.uuid == sid) == item
+    usage = opencode.read_token_usage(sid, override=path)
+    assert usage and (usage["input"], usage["output"], usage["total"]) == (10, 27, 37)
+
+@pytest.mark.parametrize("legacy_id", ["ov-v1-m0", "ov-v2-m0"])
+def test_incompatible_legacy_history_keeps_v2(mixed_v24_db: Path, legacy_id: str) -> None:
+    sid = "ses_overlap"
+    with sqlite3.connect(mixed_v24_db) as db:
+        # Same ID with a different role is also an incompatible prefix.
+        db.execute("UPDATE message SET id=?, data=? WHERE session_id=?",
+                   (legacy_id, json.dumps({"role": "assistant"}), sid))
+        db.execute("INSERT INTO message VALUES (?, ?, ?, ?, ?)",
+                   ("extra", sid, 5000, 5000, json.dumps({"role": "user"})))
+    path = str(mixed_v24_db)
+    session = opencode.read_session(sid, override=path)
+    assert session.extra["history_warning"] == "schemas_diverge"
+    assert session.message_count == 1
+    assert [m.text for m in opencode.read_messages(sid, override=path)] == ["fresh v2 body"]
+
+
+def test_legacy_metadata_fallback(mixed_v24_db: Path) -> None:
+    with sqlite3.connect(mixed_v24_db) as db:
+        db.execute("ALTER TABLE message DROP COLUMN time_updated")
+        db.execute("DROP TABLE session_message")
+    path = str(mixed_v24_db)
+    session = opencode.read_session("ses_overlap", override=path)
+    assert session.message_count == 1
+    assert session.extra["recovered_messages"] == 1
+    assert [m.text for m in opencode.read_messages(session.uuid, override=path)] == ["stale v1 body"]
+
+
+def test_recovered_unmetered_tail_keeps_session_token_fallback(mixed_v24_db: Path) -> None:
+    sid = "ses_overlap"
+    with sqlite3.connect(mixed_v24_db) as db:
+        db.execute("UPDATE session_message SET id='ov-v1-m0' WHERE session_id=?", (sid,))
+        db.execute("UPDATE session_v2 SET tokens_input=40, tokens_output=0 WHERE id=?", (sid,))
+        db.execute("INSERT INTO message VALUES (?,?,?,?,?)", ("tail", sid, 5000, 5000, '{"role":"user"}'))
+    usage = opencode.read_token_usage(sid, override=str(mixed_v24_db))
+    assert usage and usage["total"] == usage["input"] == 40
+
+
+def test_recovered_tail_with_mixed_case_shared_role(mixed_v24_db: Path) -> None:
+    sid = "ses_overlap"
+    with sqlite3.connect(mixed_v24_db) as db:
+        db.execute("UPDATE session_message SET id='ov-v1-m0',type='Assistant' WHERE session_id=?", (sid,))
+        db.execute("UPDATE message SET data=? WHERE session_id=?", ('{"role":"assistant"}', sid))
+        db.execute("INSERT INTO message VALUES (?,?,?,?,?)", ("tail", sid, 5000, 5000, '{"role":"user"}'))
+    path = str(mixed_v24_db)
+    assert [m.role for m in opencode.read_messages(sid, override=path)] == ["assistant", "user"]
+    assert opencode.read_session(sid, override=path).message_count == 2
+
+
+def test_shared_ids_with_conflicting_roles_warn(mixed_v24_db: Path) -> None:
+    sid = "ses_overlap"
+    with sqlite3.connect(mixed_v24_db) as db:
+        db.execute("UPDATE session_message SET id='ov-v1-m0',type='assistant' WHERE session_id=?", (sid,))
+    session = opencode.read_session(sid, override=str(mixed_v24_db))
+    assert session.extra.get("history_warning") == "schemas_diverge"
+
+
+@pytest.mark.parametrize("v2_completed", [None, 3100])
+def test_newer_completed_shared_assistant(mixed_v24_db: Path, v2_completed: int | None) -> None:
+    sid = "ses_overlap"
+    with sqlite3.connect(mixed_v24_db) as db:
+        db.execute("UPDATE session_message SET id='ov-v1-m0',type='assistant',data=? WHERE session_id=?",
+                   (json.dumps({"text": "v2", "time": {"completed": v2_completed}}), sid))
+        db.execute("UPDATE message SET time_updated=4999, data=? WHERE session_id=?",
+                   (json.dumps({"role": "assistant", "tokens": {"input": 77},
+                                "time": {"completed": 4999}}), sid))
+        db.execute("INSERT INTO part VALUES (?,?,?,?,?,?)", ("tool", "ov-v1-m0", sid, 4900, 4999,
+                   json.dumps({"type": "tool", "tool": "Read", "state": {"status": "completed"}})))
+        db.execute("INSERT INTO message VALUES (?,?,?,?,?)", ("tail", sid, 5000, 5000, '{"role":"user"}'))
+    path = str(mixed_v24_db)
+    first, last = opencode.read_messages(sid, override=path)
+    assert last.role == "user"
+    if v2_completed is None:
+        assert first.text == "stale v1 body"
+        assert [t["name"] for t in first.tool_use] == ["Read"]
+        assert opencode.read_token_usage(sid, override=path)["input"] == 77
+        with sqlite3.connect(mixed_v24_db) as db:
+            db.execute("ALTER TABLE part RENAME COLUMN time_created TO unknown_time")
+        # A failing legacy part query must leave the last readable v2 row intact.
+        assert [m.text for m in opencode.read_messages(sid, override=path)] == ["v2"]
+    else:
+        assert first.text == "v2"

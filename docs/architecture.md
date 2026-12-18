@@ -100,6 +100,19 @@ Path resolution per agent:
 | Pi | `~/.pi/agent/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl` |
 | ZCode | `~/.zcode/cli/db/db.sqlite` and rollout files |
 
+OpenCode compares visible message IDs and roles in source order within each
+SQLite database. The v2 reader batches metadata checks. A shorter v2 prefix
+can be extended with legacy messages without reusing shared IDs. A newer,
+completed legacy copy of the last shared assistant message can replace an
+unfinished copy at that boundary. Conflicting histories keep v2. Session
+metadata records recovery or divergence. Token accounting excludes replaced
+rows and uses a v2 aggregate only when it can be attributed to the prefix.
+
+The shared JSONL reader keeps complete records within its decoded character
+budget. A partial final record at the limit is discarded. A warning reports
+counts of malformed, non-object and oversized records and whether the total
+limit was reached. It contains neither file paths nor transcript contents.
+
 Claude discovery and exact lookups check for empty project directories
 before sorting candidate paths and tracking directory identities. A project
 containing only an empty `memory/` directory is skipped for that scan.

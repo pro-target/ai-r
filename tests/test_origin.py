@@ -39,3 +39,16 @@ def test_zcode_preserves_previous_origin_hash_on_conflict():
     event, = _messages_to_events([msg], session_id="z", agent="zcode", session_ts=None)
     assert event.refs == ({"origin": "ambiguous"},)
     assert event.sha256 == _sha256("user_turn", text, ({"origin": "human"},))
+
+
+def test_standalone_workspace_rules_preserve_text_without_inventing_human_provenance():
+    rules = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nOK\n</INSTRUCTIONS>"
+    messages = [Message(role="user", text=text) for text in (
+        rules, rules + "\nPlease explain", "# AGENTS.md instructions for /repo",
+    )]
+    events = _messages_to_events(messages, session_id="s", agent="codex", session_ts=None)
+    assert [e.id for e in events] == ["s:0", "s:1", "s:2"]
+    assert events[0].text == rules
+    assert events[0].sha256 == _sha256("user_turn", rules, ())
+    assert [classify_origin(m) for m in messages] == ["ambiguous", "human", "human"]
+    assert {"origin": "ambiguous"} in events[0].refs
