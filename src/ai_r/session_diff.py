@@ -2,7 +2,7 @@
 
 The data is already in the session transcript: ``Edit`` / ``MultiEdit``
 tool calls carry ``old_string`` → ``new_string``, ``Write`` carries the
-full ``content``, and codex routes writes through a shell-exec tool whose
+full ``content``, and Codex and Antigravity can write through a shell-exec tool whose
 redirection target + mode (``write`` / ``append``) is recovered by
 :mod:`ai_r.find_file_edits`. Stitching those edits together per file, in
 chronological order, yields a precise picture of the agent's editing
@@ -42,7 +42,7 @@ from ai_r.find_file_edits import (
     previous_user_intent,
     to_utc_aware,
 )
-from ai_r.find_file_edits import (
+from ai_r.shell_edits import (
     _SHELL_EXEC_TOOLS,
     _extract_shell_command,
     _shell_redirect_targets,
@@ -109,7 +109,7 @@ def _scan_session(
             edit_ts = tool_ts if tool_ts is not None else msg_ts
 
             # Build (file, input) candidates — identical shaping to
-            # find_file_edits so codex shell-exec multi-writes split too.
+            # find_file_edits so shell-exec multi-writes split too.
             if is_shell:
                 cmd = _extract_shell_command(tool.get("input", ""))
                 candidates: List[tuple[str, dict[str, Any]]] = [
@@ -263,19 +263,10 @@ def session_diff(
     # exactly the contract the MCP/CLI wrappers expect — let it propagate.
     agent_name = coerce_agent(agent)
 
-    # Structured-edit agents (claude / opencode / antigravity / pi) route their
-    # edits through real ``Edit`` / ``Write`` tool_use entries, which the
-    # unified event stream normalizes to ``tool_call(edit)`` / ``(write)``
-    # events carrying a ``file`` ref.  For those we DELEGATE to the ``diff``
-    # verb over ``query(with_intent=True)`` — byte-identical on real data
-    # (proven across the host vault).  Codex is the one exception: it writes
-    # files through a shell-exec tool whose redirect targets are recovered by a
-    # command-string scan the event stream does NOT run, so a codex session's
-    # shell-redirect edits would vanish from a ``query`` fold.  Codex therefore
-    # keeps the legacy ``_scan_session`` path, preserving byte-parity for every
-    # agent.
+    # Shell redirects are not structured edit events. Scan both kinds of
+    # tools in one pass for agents that can mix them in a single session.
     agent_lc = agent_name.value.lower()
-    if agent_lc != "codex":
+    if agent_lc not in {"codex", "antigravity"}:
         result = _diff_via_verb(
             session_uuid.strip(), agent_lc, path if path else None
         )

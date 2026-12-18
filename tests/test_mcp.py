@@ -32,7 +32,6 @@ from ai_r.mcp_server import (
     _extract_snippet,
     _iso,
     _match,
-    _MESSAGES_CAP,
     _MESSAGES_HARD_CAP,
     _parse_query,
     _pi_text,
@@ -805,20 +804,7 @@ def test_read_session_returns_capped_role_content_list(
     # Pagination fields.
     assert result["total"] == 2
     assert result["offset"] == 0
-    assert result["limit"] == _MESSAGES_CAP
-
-
-def test_read_session_pagination_default_returns_all(
-    fake_claude_session: Path, tmp_sessions_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Default offset=0/limit=_MESSAGES_CAP returns the full list."""
-    base = str(tmp_sessions_dir / ".claude" / "projects")
-    monkeypatch.setattr(
-        "ai_r.parsers.claude._resolve_base_dir", lambda bd=None: Path(base)
-    )
-    result = read_session(uuid="test-claude-1", agent="claude")
-    assert result["total"] == len(result["messages"])
-    assert result["offset"] == 0
+    assert result["limit"] == 100
 
 
 def test_read_session_pagination_offset_limit_slice(
@@ -867,9 +853,10 @@ def test_read_session_pagination_limit_caps_at_more_than_100(
 
     default_capped = read_session(uuid="big-1", agent="claude")
     assert default_capped["total"] == 150
-    assert len(default_capped["messages"]) == _MESSAGES_CAP  # 100
+    assert default_capped["limit"] == 100
+    assert len(default_capped["messages"]) == 100
     assert default_capped["messages"][0]["content"] == "msg-0"
-    assert default_capped["messages"][-1]["content"] == f"msg-{_MESSAGES_CAP - 1}"
+    assert default_capped["messages"][-1]["content"] == "msg-99"
 
     # Raise the limit → get everything.
     all_msgs = read_session(uuid="big-1", agent="claude", limit=0)
@@ -1043,12 +1030,6 @@ def test_message_and_read_messages_reexported() -> None:
     assert sample.tool_result == ()
     for mod in (claude, codex, opencode, antigravity, pi):
         assert callable(getattr(mod, "read_messages"))
-
-
-def test_messages_cap_constant_unchanged() -> None:
-    from ai_r.mcp_server import _MESSAGES_CAP
-
-    assert _MESSAGES_CAP == 100
 
 
 def test_extract_messages_hard_caps_projection(

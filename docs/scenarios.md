@@ -544,8 +544,11 @@ projected to the legacy totals shape.
 
 ## `session_diff` (preset)
 
-Thin preset: `diff(query(edit|write, session=<uuid>, with_intent=true))` for non-codex; codex keeps
-the legacy shell-scan branch.
+Thin preset: `diff(query(edit|write, session=<uuid>, with_intent=true))` for structured edits.
+Codex and Antigravity use the shell-aware scan. For an isolated Antigravity
+history, run `pytest tests/test_antigravity_shell_edits.py`. Both search and
+diff must recover a write and an append for the same path and session, exclude
+mentions and a Pi namesake in another directory, and retain structured edits.
 
 <details>
 <summary>Show 3 scenarios (SDIFF-1…SDIFF-3)</summary>
@@ -563,7 +566,7 @@ the legacy shell-scan branch.
 - **Goal:** A codex session reconstructs edit targets from shell redirects, with the known blind spots skipped.
 - **Preconditions:** A codex session that writes files via shell-exec (RISK-3). `[needs-real-vault]`.
 - **Steps:** `mcp__ai-r__session_diff("<codex-uuid>", "codex")`.
-- **Expected:** Targets recovered from `printf … > path` and `cat > path <<EOF`; edits via `tee` / `sed -i` / `cp` / `mv` are **silently skipped** (documented blind spots).
+- **Expected:** Targets recovered from `printf … > path` and `cat > path <<EOF`; a redirect to `report".bak"` must not appear as a write to `report`, and edits via `tee` / `sed -i` / `cp` / `mv` are **silently skipped** (documented blind spots).
 - **Pass criteria:** GO when `printf >` / `cat > <<EOF` targets appear correctly. GO-with-caveats is the expected verdict when the session also contains `tee`/`sed -i`/`cp`/`mv` edits — their absence is a documented limitation, not a defect. An undocumented missing edit is NO-GO.
 
 ### SDIFF-3 — size-bounded MCP output: one big `Write` cannot blow the response `[hermetic-ok]`

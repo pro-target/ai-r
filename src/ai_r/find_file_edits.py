@@ -32,6 +32,7 @@ from ai_r.parsers import (
     zcode as _zcode_parser,
 )
 from ai_r.redact import merge_redaction_counts, redact_value
+from ai_r.shell_edits import _SHELL_EXEC_TOOLS, _extract_shell_command, _shell_redirect_targets
 
 __all__ = [
     "EDIT_TOOLS",
@@ -67,12 +68,6 @@ EDIT_PATH_KEYS: tuple[str, ...] = (
     "file_path", "notebook_path", "path", "Path", "TargetFile",
 )
 
-
-# Codex CLI routes file writes through a shell-exec tool (``exec_command`` /
-# ``local_shell_call``) instead of a structured edit tool, so the target path
-# lives inside the shell command string. These tool names trigger a
-# conservative quote-aware redirection scan (see :func:`_shell_redirect_targets`).
-_SHELL_EXEC_TOOLS: frozenset[str] = frozenset({"exec_command", "local_shell_call"})
 
 
 # --- Per-record field caps (chars) + total-response byte budget ------------
@@ -241,92 +236,6 @@ def edit_path_from_input(payload: object) -> Optional[str]:
     return None
 
 
-def _extract_shell_command(raw_input: object) -> str:
-    """Best-effort recovery of the command string from a shell-exec tool input.
-
-    Handles the dict shapes codex ``exec_command`` / ``local_shell_call`` use
-    (``cmd`` / ``command`` / ``args`` / ``argv``; ``command``/``args`` may be
-    an argv list joined into one line) and bare strings. Returns ``""`` when
-    no command can be recovered.
-    """
-    payload: object = raw_input
-    if isinstance(raw_input, str) and raw_input.strip():
-        try:
-            payload = json.loads(raw_input)
-        except (ValueError, TypeError):
-            return raw_input
-    if isinstance(payload, str):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("cmd", "command", "args", "argv"):
-            val = payload.get(key)
-            if isinstance(val, str) and val:
-                return val
-            if isinstance(val, list) and val:
-                return " ".join(str(v) for v in val)
-    return ""
-
-
-def _shell_redirect_targets(cmd: str) -> list[tuple[str, bool]]:
-    """Return ``(path, is_append)`` for file-write redirections in a shell cmd.
-
-    Quote-aware: ``>`` inside single/double quotes — e.g. regex or grep
-    patterns like ``"<h[^>]*>"`` — is ignored. Only stdout redirections
-    count (``>`` / ``>>`` / ``&>`` / ``&>>``); numeric fd redirects
-    (``2>`` / ``1>``) and arrows inside words (``->`` / ``=>``) are skipped.
-
-    Conservative by design: ``find_file_edits`` is an audit tool, so false
-    negatives are preferred over false positives. Writes via ``tee`` /
-    ``sed -i`` / ``cp`` / ``mv`` are NOT detected (documented limitation) —
-    redirect-head writes like ``printf '...' > path`` and ``cat > path
-    <<EOF`` are.
-    """
-    targets: list[tuple[str, bool]] = []
-    i, n = 0, len(cmd)
-    in_s = in_d = False
-    # A redirection is suppressed when the char before the '>' looks like a
-    # fd marker (``2>``), a chained '>' (``>>`` handled separately), or an
-    # in-word arrow (``->`` / ``=>`` / ``:>`` / path sep).
-    skip_prev = set("0123456789>-=:/")
-    stops = set(" \t\n;|&<>()'\"")
-    while i < n:
-        c = cmd[i]
-        if not in_d and c == "'":
-            in_s = not in_s
-            i += 1
-            continue
-        if not in_s and c == '"':
-            in_d = not in_d
-            i += 1
-            continue
-        if in_s or in_d:
-            i += 1
-            continue
-        is_amp = c == "&" and i + 1 < n and cmd[i + 1] == ">"
-        if c == ">" or is_amp:
-            op_start = i
-            gt = i + 1 if is_amp else i  # index of the '>' itself
-            prev = cmd[op_start - 1] if op_start > 0 else ""
-            append = gt + 1 < n and cmd[gt + 1] == ">"
-            last = gt + 1 if append else gt
-            if prev in skip_prev:
-                i = last + 1
-                continue
-            k = last + 1
-            while k < n and cmd[k] in " \t":
-                k += 1
-            start = k
-            while k < n and cmd[k] not in stops:
-                k += 1
-            path = cmd[start:k].strip()
-            if path and not path.startswith("&"):
-                targets.append((path, append))
-            i = k
-            continue
-        i += 1
-    return targets
-
-
 def _input_reference(input_obj: Any) -> tuple[str, int]:
     """Return ``(sha256, chars)`` for an edit's ``input`` payload.
 
@@ -461,8 +370,7 @@ def find_file_edits(
     """Find every file edit across sessions, cross-agent by default.
 
     Args:
-        path: Substring matched against ``file_path`` / ``notebook_path``
-            / ``path`` fields in the tool input (case-sensitive).
+        path: Case-sensitive substring of a structured edit path or a shell redirect target.
         agent: Optional filter, one of ``"claude"``, ``"codex"``,
             ``"opencode"``, ``"antigravity"``, ``"pi"``, ``"zcode"``. ``None``
             = all agents.
@@ -514,8 +422,7 @@ def find_file_edits(
         ValueError: on invalid arguments (``path`` empty, ``limit`` negative,
             unparseable ``since``/``until``, unknown ``agent``).
 
-    Codex CLI note: codex writes files through a shell-exec tool
-    (``exec_command`` / ``local_shell_call``), so the target path is recovered
+    For Codex shell calls and Antigravity ``run_command``, recover the target
     from the command string via a conservative redirection scan
     (:func:`_shell_redirect_targets`). One such tool call can yield several
     records when it writes multiple files (``a > f1 && b > f2``).

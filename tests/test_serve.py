@@ -1,25 +1,22 @@
 """Hermetic tests for the shared-http transport helpers (``ai_r.serve``).
 
-The decisions are pure predicates — ``now`` / ``env`` / ``pid`` are arguments,
-never the real clock or real process — so every case feeds fixed inputs and
-asserts exact output.  The imperative ``run_http`` (uvicorn wiring) is not
-exercised here; only the logic that decides transport, idle-exit, and
-socket-activation.
+Exercise HTTP configuration up to the server boundary without binding a socket.
 """
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from ai_r.serve import (
     DEFAULT_HOST,
     DEFAULT_IDLE_SEC,
-    DEFAULT_PORT,
-    VALID_TRANSPORTS,
     resolve_host,
     resolve_transport,
+    run_http,
     should_exit_idle,
     systemd_listen_sockets,
 )
@@ -45,14 +42,16 @@ def test_transport_http_aliases(value: str) -> None:
     assert resolve_transport({"AI_R_MCP_TRANSPORT": value}) == "http"
 
 
-def test_transport_unknown_fails_closed() -> None:
+@pytest.mark.parametrize("invalid", ["grpc", "sse"])
+def test_transport_unknown_fails_closed(invalid: str) -> None:
     """An unknown transport is a hard error, never a silent fallback."""
-    with pytest.raises(ValueError, match="unknown AI_R_MCP_TRANSPORT"):
-        resolve_transport({"AI_R_MCP_TRANSPORT": "grpc"})
+    with pytest.raises(ValueError, match="unknown AI_R_MCP_TRANSPORT") as exc:
+        resolve_transport({"AI_R_MCP_TRANSPORT": invalid})
+    assert "expected one of ('stdio', 'http')" in str(exc.value)
 
 
-def test_valid_transports_are_stdio_and_http() -> None:
-    assert VALID_TRANSPORTS == ("stdio", "http")
+def test_explicit_stdio_transport() -> None:
+    assert resolve_transport({"AI_R_MCP_TRANSPORT": "stdio"}) == "stdio"
 
 
 # --- resolve_host ----------------------------------------------------------
@@ -142,9 +141,16 @@ def test_listen_fds_zero_returns_none() -> None:
     assert systemd_listen_sockets({"LISTEN_FDS": "0"}) is None
 
 
-def test_default_port_is_documented_value() -> None:
-    """Guard the documented default so docs/config stay in sync."""
-    assert DEFAULT_PORT == 8756
+@pytest.mark.parametrize("env, expected", [({}, 8756), ({"AI_R_MCP_PORT": "9081"}, 9081)])
+def test_http_port_reaches_server(monkeypatch: pytest.MonkeyPatch, env: dict, expected: int) -> None:
+    """Check the effective bind port even when the optional HTTP extra is absent."""
+    uvicorn = Mock()
+    monkeypatch.setitem(sys.modules, "uvicorn", uvicorn)
+    uvicorn.Server.side_effect = RuntimeError("stop before binding")
+    with pytest.raises(RuntimeError, match="stop before binding"):
+        run_http(Mock(), env=env)
+    assert uvicorn.Config.call_args.kwargs["port"] == expected
+    uvicorn.Server.assert_called_once_with(uvicorn.Config.return_value)
 
 
 # --- systemd unit hardening claims -----------------------------------------

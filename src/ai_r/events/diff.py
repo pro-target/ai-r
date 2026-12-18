@@ -59,14 +59,14 @@ def _resolve_edit_input(
     Pure in-memory resolver: given an ALREADY-materialized ``messages`` list,
     find the ``tool_use`` at ``message_index`` matching ``tool_name`` (and, for
     a real edit, the ``target_file``), and shape its input exactly like
-    ``session_diff`` does — parse JSON, recover codex shell-redirect
+    ``session_diff`` does — parse JSON, recover shell-redirect
     ``{cmd, edit}``.  Returns ``{}`` when nothing matches (the caller keeps the
     resolved ``tool_name`` and renders an empty hunk).
 
     This carries NO I/O: the single per-session parse happens once in the
     caller (:func:`diff`), so N edit rows of one session cost ONE parse, not N.
     """
-    from ai_r.find_file_edits import (
+    from ai_r.shell_edits import (
         _SHELL_EXEC_TOOLS,
         _extract_shell_command,
         _shell_redirect_targets,
@@ -143,7 +143,7 @@ def _edit_input_from_event(
     tool NAME + refs (no body).  To stitch a real hunk we read the owning
     session, find the tool_use at the event's ``message_index`` matching the
     referenced file, and shape its input exactly like ``session_diff`` does
-    (parse JSON, recover codex shell-redirect ``{cmd, edit}``).  Returns
+    (parse JSON, recover shell-redirect ``{cmd, edit}``).  Returns
     ``("", {})`` when the event/tool cannot be resolved.
 
     When the caller already holds the row's ``refs`` + ``agent`` +
