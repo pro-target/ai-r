@@ -333,12 +333,14 @@ def test_cli_search_empty_query_rejected() -> None:
 
 
 def test_cli_search_json(tmp_sessions_dir: Path) -> None:
-    _write_claude_session(tmp_sessions_dir, "match-1", "Claude search example")
-    p = _run_cli("search", "claude", "--json")
+    # Retain an end-to-end check that a non-default sort reaches the worker.
+    _make_claude_session(tmp_sessions_dir, "match-1", "2026-06-01T00:00:00Z", "claude claude")
+    _make_claude_session(tmp_sessions_dir, "match-2", "2026-06-02T00:00:00Z", "claude example")
+    p = _run_cli("search", "claude absent", "--operator", "or", "--sort", "date", "--json")
     assert p.returncode == 0, p.stderr
     payload = json.loads(p.stdout)
     assert isinstance(payload, list)
-    assert [item["uuid"] for item in payload] == ["match-1"]
+    assert [item["uuid"] for item in payload] == ["match-2", "match-1"]
 
 
 # ---------------------------------------------------------------------------
@@ -583,22 +585,38 @@ def test_cli_list_all_flag_accepted(
     assert len(payload) == 1
 
 
-def test_cli_search_limit_and_days(
-    tmp_sessions_dir: Path,
-) -> None:
-    """``--limit``/``--days`` apply to search results too."""
+@pytest.fixture
+def local_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise real ranking without starting a timeout worker per flag.
+
+    The subprocess CLI tests above and test_search_timeout.py cover worker
+    startup, serialization, deadlines and cancellation.
+    """
+    from ai_r.cli.commands import search_cmd
+    from ai_r.mcp_server import search_sessions
+
+    def search(timeout_seconds, **kwargs):
+        return search_sessions(**kwargs)
+
+    monkeypatch.setattr(search_cmd, "timed_search", search)
+
+
+@pytest.mark.usefixtures("local_search")
+def test_cli_search_limit_and_days(tmp_sessions_dir: Path) -> None:
+    """Filter out the strongest old hit before applying the result limit."""
     now = datetime.now()
-    for n in range(3):
-        iso = now.strftime("%Y-%m-%dT10:00:00Z")
-        _make_claude_session(
-            tmp_sessions_dir, f"src-{n}", iso, title="searchme"
-        )
+    for name, age, title in [
+        ("old", 30, "searchme searchme searchme"),
+        ("recent", 1, "searchme"),
+        ("weak", 2, "searchme " + "noise " * 30),
+    ]:
+        _make_claude_session(tmp_sessions_dir, name, (now - timedelta(days=age)).isoformat(), title)
     rc, out, err = _run_inproc(
-        ["search", "searchme", "--agent", "claude", "--limit", "1", "--json"],
+        ["search", "searchme", "--agent", "claude", "--days", "7", "--limit", "1", "--json"],
         env={"AI_R_HOME": str(tmp_sessions_dir)},
     )
     assert rc == 0, err
-    assert len(json.loads(out)) == 1
+    assert [item["uuid"] for item in json.loads(out)] == ["recent"]
 
 
 # ---------------------------------------------------------------------------
@@ -815,7 +833,8 @@ def _write_claude_session_with_body(
     home: Path,
     uuid: str,
     body_lines: list[str],
-    title: str = "",
+    *,
+    timestamp: str | None = None,
 ) -> None:
     """Write a Claude session whose message bodies carry ``body_lines``.
 
@@ -831,7 +850,7 @@ def _write_claude_session_with_body(
             {
                 "type": role,
                 "message": {"role": role, "content": line},
-                "timestamp": f"2026-06-14T10:00:0{i}Z",
+                "timestamp": timestamp or f"2026-06-14T10:00:0{i}Z",
                 "sessionId": uuid,
             }
         )
@@ -840,6 +859,7 @@ def _write_claude_session_with_body(
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
+@pytest.mark.usefixtures("local_search")
 def test_cli_search_scope_body_finds_session(
     tmp_sessions_dir: Path,
 ) -> None:
@@ -847,8 +867,7 @@ def test_cli_search_scope_body_finds_session(
     _write_claude_session_with_body(
         tmp_sessions_dir,
         "ses-pwa-1",
-        ["How do I add a pwa manifest to my project?"],
-        title="pwa manifest help",
+        ["Project setup", "How do I add a pwa manifest to my project?"],
     )
     rc, out, err = _run_inproc(
         [
@@ -868,6 +887,7 @@ def test_cli_search_scope_body_finds_session(
     assert "ses-pwa-1" in uuids
 
 
+@pytest.mark.usefixtures("local_search")
 def test_cli_search_scope_body_no_results(
     tmp_sessions_dir: Path,
 ) -> None:
@@ -890,60 +910,24 @@ def test_cli_search_scope_body_no_results(
     assert "no sessions match" in err.lower()
 
 
-def test_cli_search_operator_or(
-    tmp_sessions_dir: Path,
-) -> None:
-    """``--operator or`` matches if ANY term appears in the body."""
-    _write_claude_session_with_body(
-        tmp_sessions_dir, "ses-or-1", ["foo bar", "ok"]
-    )
+@pytest.mark.usefixtures("local_search")
+@pytest.mark.parametrize(
+    "operator, query, expected",
+    [("or", "foo baz", ["match"]), ("not", "foo", ["other"])],
+)
+def test_cli_search_operator(tmp_sessions_dir: Path, operator: str, query: str, expected: list[str]) -> None:
+    """OR keeps a partial match and NOT keeps only the unrelated session."""
+    _write_claude_session_with_body(tmp_sessions_dir, "match", ["foo bar", "ok"])
+    _write_claude_session_with_body(tmp_sessions_dir, "other", ["unrelated"])
     rc, out, err = _run_inproc(
-        [
-            "search",
-            "foo baz",
-            "--operator",
-            "or",
-            "--scope",
-            "body",
-            "--agent",
-            "claude",
-            "--json",
-        ],
+        ["search", query, "--operator", operator, "--scope", "body", "--agent", "claude", "--json"],
         env={"AI_R_HOME": str(tmp_sessions_dir)},
     )
     assert rc == 0, err
-    payload = json.loads(out)
-    uuids = [item["uuid"] for item in payload]
-    assert "ses-or-1" in uuids
+    assert [item["uuid"] for item in json.loads(out)] == expected
 
 
-def test_cli_search_operator_not(
-    tmp_sessions_dir: Path,
-) -> None:
-    """``--operator not`` excludes sessions whose body contains the term."""
-    _write_claude_session_with_body(
-        tmp_sessions_dir, "ses-not-1", ["foo and more"]
-    )
-    rc, out, err = _run_inproc(
-        [
-            "search",
-            "foo",
-            "--operator",
-            "not",
-            "--scope",
-            "body",
-            "--agent",
-            "claude",
-            "--json",
-        ],
-        env={"AI_R_HOME": str(tmp_sessions_dir)},
-    )
-    assert rc == 0, err
-    payload = json.loads(out)
-    uuids = [item["uuid"] for item in payload]
-    assert "ses-not-1" not in uuids
-
-
+@pytest.mark.usefixtures("local_search")
 def test_cli_search_negative_prefix(
     tmp_sessions_dir: Path,
 ) -> None:
@@ -973,6 +957,7 @@ def test_cli_search_negative_prefix(
     assert "ses-neg-miss" in uuids
 
 
+@pytest.mark.usefixtures("local_search")
 def test_cli_search_limit_body(
     tmp_sessions_dir: Path,
 ) -> None:
@@ -999,7 +984,8 @@ def test_cli_search_limit_body(
     )
     assert rc == 0, err
     payload = json.loads(out)
-    assert len(payload) <= 2
+    assert len(payload) == 2
+    assert len({item["uuid"] for item in payload}) == 2
 
 
 def test_cli_search_invalid_scope(
@@ -1038,30 +1024,22 @@ def test_cli_search_invalid_limit(
     assert "--limit" in err.lower()
 
 
-def test_cli_search_sort_flag_parses(
-    tmp_sessions_dir: Path,
-) -> None:
-    """``--sort relevance`` and ``--sort date`` both parse and exit 0."""
+@pytest.mark.usefixtures("local_search")
+def test_cli_search_sort_order(tmp_sessions_dir: Path) -> None:
+    """The strongest match is older, so ignoring either sort changes the order."""
     _write_claude_session_with_body(
-        tmp_sessions_dir, "ses-sort-1", ["kafka pipeline notes"]
+        tmp_sessions_dir, "dense", ["kafka kafka kafka stream"], timestamp="2026-06-01T10:00:00Z"
     )
-    for mode in ("relevance", "date"):
+    _write_claude_session_with_body(
+        tmp_sessions_dir, "recent", ["kafka " + "noise " * 60], timestamp="2026-06-12T10:00:00Z"
+    )
+    for mode, expected in [("relevance", ["dense", "recent"]), ("date", ["recent", "dense"])]:
         rc, out, err = _run_inproc(
-            [
-                "search",
-                "kafka",
-                "--scope",
-                "body",
-                "--sort",
-                mode,
-                "--agent",
-                "claude",
-                "--json",
-            ],
+            ["search", "kafka", "--scope", "body", "--sort", mode, "--agent", "claude", "--json"],
             env={"AI_R_HOME": str(tmp_sessions_dir)},
         )
         assert rc == 0, err
-        assert isinstance(json.loads(out), list)
+        assert [row["uuid"] for row in json.loads(out)] == expected
     # An unknown choice is rejected by argparse (exit 2).
     rc, out, err = _run_inproc(
         ["search", "kafka", "--sort", "bogus", "--agent", "claude"],
@@ -1109,6 +1087,7 @@ def test_cli_search_json_order_matches_mcp(
     assert cli_uuids[0] == "ord-dense"
 
 
+@pytest.mark.usefixtures("local_search")
 def test_cli_search_body_with_date_filter(
     tmp_sessions_dir: Path,
 ) -> None:
@@ -1116,11 +1095,11 @@ def test_cli_search_body_with_date_filter(
     now = datetime.now()
     old_iso = (now - timedelta(days=30)).strftime("%Y-%m-%dT10:00:00Z")
     recent_iso = now.strftime("%Y-%m-%dT10:00:00Z")
-    _write_claude_session_at(
-        tmp_sessions_dir, "ses-old", old_iso, ["deploy auth token"]
+    _write_claude_session_with_body(
+        tmp_sessions_dir, "ses-old", ["deploy auth token"], timestamp=old_iso
     )
-    _write_claude_session_at(
-        tmp_sessions_dir, "ses-recent", recent_iso, ["deploy auth token"]
+    _write_claude_session_with_body(
+        tmp_sessions_dir, "ses-recent", ["deploy auth token"], timestamp=recent_iso
     )
     rc, out, err = _run_inproc(
         [
@@ -1143,28 +1122,7 @@ def test_cli_search_body_with_date_filter(
     assert "ses-recent" in uuids
 
 
-def _write_claude_session_at(
-    home: Path, uuid: str, timestamp: str, body_lines: list[str]
-) -> None:
-    """Like :func:`_write_claude_session_with_body` but with a custom timestamp."""
-    path = home / ".claude" / "projects" / "proj-a" / f"{uuid}.jsonl"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    records: list[dict] = []
-    for i, line in enumerate(body_lines):
-        role = "user" if i % 2 == 0 else "assistant"
-        records.append(
-            {
-                "type": role,
-                "message": {"role": role, "content": line},
-                "timestamp": timestamp,
-                "sessionId": uuid,
-            }
-        )
-    with path.open("w", encoding="utf-8") as fh:
-        for r in records:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-
-
+@pytest.mark.usefixtures("local_search")
 def test_cli_search_backward_compat(
     tmp_sessions_dir: Path,
 ) -> None:
@@ -1185,6 +1143,7 @@ def test_cli_search_backward_compat(
     assert "ses-compat-1" in uuids
 
 
+@pytest.mark.usefixtures("local_search")
 def test_cli_search_short_op_alias(
     tmp_sessions_dir: Path,
 ) -> None:
