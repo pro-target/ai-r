@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -525,7 +526,7 @@ def test_read_messages_v2_inline_content_and_events_query(
 
 def test_partial_migration_recovers_only_proven_tail(mixed_v24_db: Path) -> None:
     sid = "ses_overlap"
-    with sqlite3.connect(mixed_v24_db) as db:
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
         db.execute("UPDATE session_message SET id='ov-v1-m0' WHERE id='ov-v2-m0'")
         db.execute("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)", (
             "sys", sid, "system", -1, 3000, 3000, "{}",
@@ -551,7 +552,7 @@ def test_partial_migration_recovers_only_proven_tail(mixed_v24_db: Path) -> None
 @pytest.mark.parametrize("legacy_id", ["ov-v1-m0", "ov-v2-m0"])
 def test_incompatible_legacy_history_keeps_v2(mixed_v24_db: Path, legacy_id: str) -> None:
     sid = "ses_overlap"
-    with sqlite3.connect(mixed_v24_db) as db:
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
         # Same ID with a different role is also an incompatible prefix.
         db.execute("UPDATE message SET id=?, data=? WHERE session_id=?",
                    (legacy_id, json.dumps({"role": "assistant"}), sid))
@@ -565,7 +566,7 @@ def test_incompatible_legacy_history_keeps_v2(mixed_v24_db: Path, legacy_id: str
 
 
 def test_legacy_metadata_fallback(mixed_v24_db: Path) -> None:
-    with sqlite3.connect(mixed_v24_db) as db:
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
         db.execute("ALTER TABLE message DROP COLUMN time_updated")
         db.execute("DROP TABLE session_message")
     path = str(mixed_v24_db)
@@ -577,7 +578,7 @@ def test_legacy_metadata_fallback(mixed_v24_db: Path) -> None:
 
 def test_recovered_unmetered_tail_keeps_session_token_fallback(mixed_v24_db: Path) -> None:
     sid = "ses_overlap"
-    with sqlite3.connect(mixed_v24_db) as db:
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
         db.execute("UPDATE session_message SET id='ov-v1-m0' WHERE session_id=?", (sid,))
         db.execute("UPDATE session_v2 SET tokens_input=40, tokens_output=0 WHERE id=?", (sid,))
         db.execute("INSERT INTO message VALUES (?,?,?,?,?)", ("tail", sid, 5000, 5000, '{"role":"user"}'))
@@ -587,7 +588,7 @@ def test_recovered_unmetered_tail_keeps_session_token_fallback(mixed_v24_db: Pat
 
 def test_recovered_tail_with_mixed_case_shared_role(mixed_v24_db: Path) -> None:
     sid = "ses_overlap"
-    with sqlite3.connect(mixed_v24_db) as db:
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
         db.execute("UPDATE session_message SET id='ov-v1-m0',type='Assistant' WHERE session_id=?", (sid,))
         db.execute("UPDATE message SET data=? WHERE session_id=?", ('{"role":"assistant"}', sid))
         db.execute("INSERT INTO message VALUES (?,?,?,?,?)", ("tail", sid, 5000, 5000, '{"role":"user"}'))
@@ -598,7 +599,7 @@ def test_recovered_tail_with_mixed_case_shared_role(mixed_v24_db: Path) -> None:
 
 def test_shared_ids_with_conflicting_roles_warn(mixed_v24_db: Path) -> None:
     sid = "ses_overlap"
-    with sqlite3.connect(mixed_v24_db) as db:
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
         db.execute("UPDATE session_message SET id='ov-v1-m0',type='assistant' WHERE session_id=?", (sid,))
     session = opencode.read_session(sid, override=str(mixed_v24_db))
     assert session.extra.get("history_warning") == "schemas_diverge"
@@ -607,7 +608,7 @@ def test_shared_ids_with_conflicting_roles_warn(mixed_v24_db: Path) -> None:
 @pytest.mark.parametrize("v2_completed", [None, 3100])
 def test_newer_completed_shared_assistant(mixed_v24_db: Path, v2_completed: int | None) -> None:
     sid = "ses_overlap"
-    with sqlite3.connect(mixed_v24_db) as db:
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
         db.execute("UPDATE session_message SET id='ov-v1-m0',type='assistant',data=? WHERE session_id=?",
                    (json.dumps({"text": "v2", "time": {"completed": v2_completed}}), sid))
         db.execute("UPDATE message SET time_updated=4999, data=? WHERE session_id=?",
@@ -623,7 +624,7 @@ def test_newer_completed_shared_assistant(mixed_v24_db: Path, v2_completed: int 
         assert first.text == "stale v1 body"
         assert [t["name"] for t in first.tool_use] == ["Read"]
         assert opencode.read_token_usage(sid, override=path)["input"] == 77
-        with sqlite3.connect(mixed_v24_db) as db:
+        with closing(sqlite3.connect(mixed_v24_db)) as db, db:
             db.execute("ALTER TABLE part RENAME COLUMN time_created TO unknown_time")
         # A failing legacy part query must leave the last readable v2 row intact.
         assert [m.text for m in opencode.read_messages(sid, override=path)] == ["v2"]
