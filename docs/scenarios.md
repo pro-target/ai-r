@@ -980,12 +980,6 @@ Cross-agent tool-call search by exact name or substring pattern; the name filter
 
 ---
 
-### Partially migrated OpenCode sessions `[hermetic-ok]`
-
-- Use the mixed SQLite fixture in `tests/test_opencode_v24.py`.
-- Compare list, read and token usage with matching message IDs and roles followed by a legacy tail.
-- Expect every message once, the completed boundary response and a recovery warning. A conflicting prefix must keep v2 and report divergence.
-
 ## `read_session`
 
 Read one session by `uuid`+`agent`, projected to the compact `{role, content}` MCP shape, paginated.
@@ -1000,6 +994,7 @@ Read one session by `uuid`+`agent`, projected to the compact `{role, content}` M
 - **Steps:** `mcp__ai-r__read_session(uuid="<uuid>", agent="claude", offset=0, limit=20)`.
 - **Expected:** `{uuid, agent, title, date, message_count, kind, parent_uuid, messages:[{role, content, timestamp?}], total, offset, limit, messages_truncated}`; each message `role` is `user`/`assistant`; assistant tool-call turns surface a `[tool_use: <name> …]` summary in `content`; tool results render as `[tool_result ok: <snippet>]` or `[tool_result ERROR: <snippet>]` (not a bare `[tool_result]`); `messages` is the slice `[offset:offset+limit]` and `total` is the full projected count.
 - **Pass criteria:** GO when the metadata block is present, every message role is `user`/`assistant`, tool results render with an `ok`/`ERROR` outcome (never the bare `[tool_result]` placeholder), the slice honors `offset`/`limit`, and `total >= len(messages)`.
+- **OpenCode fixture variant** `[hermetic-ok]` — Use the mixed SQLite fixture in `tests/test_opencode_v24.py`. Compare list, read and token usage with matching message IDs and roles followed by a legacy tail. Expect every message once, the completed boundary response and a recovery warning. A conflicting prefix must keep v2 and report divergence.
 
 ### READ-2 — pagination slice + `total` invariance
 - **Function:** `read_session`
