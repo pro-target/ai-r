@@ -79,6 +79,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ..user_refs import make_user_ref
+from ._opencode_db import _RowLoss, _json_or_none, _sqlite_text
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -219,6 +220,7 @@ def _open_db(db_path: str) -> Optional[sqlite3.Connection]:
         try:
             uri = f"file:{db_path}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+            conn.text_factory = _sqlite_text
             conn.execute("PRAGMA busy_timeout = 10000")
             return conn
         except sqlite3.Error:
@@ -236,16 +238,6 @@ def _epoch_ms_to_datetime(ms: object) -> Optional[datetime]:
         return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
         return None
-
-
-def _json_or_none(blob: object) -> Optional[dict]:
-    if not isinstance(blob, str) or not blob.strip():
-        return None
-    try:
-        rec = json.loads(blob)
-    except (TypeError, ValueError, RecursionError):
-        return None
-    return rec if isinstance(rec, dict) else None
 
 
 def _stringify(value: object) -> str:
@@ -715,6 +707,7 @@ def _extract_messages_from_db(
     conn: sqlite3.Connection, sid: str
 ) -> List[Message]:
     """Read all messages for ``sid`` from an open ZCode DB connection."""
+    loss = _RowLoss()
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     try:
@@ -743,7 +736,7 @@ def _extract_messages_from_db(
             current_data, current_parts, timestamp=ts,
             tool_usage_by_call=tool_usage_by_call,
         )
-        if msg is not None:
+        if msg is not None and loss.keep(current_mid, msg):
             messages.append(msg)
         current_mid = None
         current_data = None
@@ -755,13 +748,14 @@ def _extract_messages_from_db(
         if mid != current_mid:
             flush()
             current_mid = mid
-            current_data = _json_or_none(row["mdata"])
+            current_data = loss.message(row["mdata"])
             current_parts = []
             current_mtime = row["mtime"]
-        part = _json_or_none(row["pdata"])
+        part = loss.part(row["pdata"], mid) if row["pid"] is not None else None
         if part is not None:
             current_parts.append((part, row["ptime"]))
     flush()
+    loss.report("ZCode")
     return messages
 
 

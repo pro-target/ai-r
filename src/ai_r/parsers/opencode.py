@@ -94,6 +94,8 @@ from typing import List, Optional, Tuple
 from ._opencode_db import (
     _EPOCH_ZERO,  # noqa: F401  re-export
     _PoolOpenError,  # noqa: F401  re-export
+    _RowLoss,
+    _sqlite_text,
     _close_pooled,  # noqa: F401  re-export
     _epoch_ms_to_datetime,
     _iter_dbs,
@@ -349,6 +351,7 @@ def _open_db(db_path: str) -> Optional[sqlite3.Connection]:
         try:
             uri = f"file:{db_path}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+            conn.text_factory = _sqlite_text
             conn.execute("PRAGMA busy_timeout = 30000")
             return conn
         except sqlite3.OperationalError as exc:
@@ -375,6 +378,7 @@ def _open_db(db_path: str) -> Optional[sqlite3.Connection]:
         )
         conn._ai_r_temp_path = tmp_path
         _track_temp_connection(conn)
+        conn.text_factory = _sqlite_text
         conn.execute("PRAGMA busy_timeout = 30000")
         return conn
     except Exception:
@@ -906,16 +910,25 @@ _LEGACY_TAIL = (
 
 def _extract_messages_from_db(session: Session) -> List[Message]:
     """Read all messages for ``uuid`` from an OpenCode SQLite DB (v2 or v1)."""
+    loss = _RowLoss()
+    try:
+        return _read_history(session, loss)
+    finally:
+        loss.report("OpenCode")
+
+
+def _read_history(session: Session, loss: _RowLoss) -> List[Message]:
     uuid = session.uuid
     messages: List[Message] = []
     try:
         cm = _pooled_conn(session.path)
         with cm as conn:
-            v2_msgs = _v2_extract_messages(conn, uuid)
+            v2_msgs = _v2_extract_messages(conn, uuid, loss)
             if v2_msgs is not None:
                 if not session.extra.get("recovered_messages"):
-                    return v2_msgs
-                messages.extend(v2_msgs)
+                    return list(v2_msgs.values())
+                messages.extend(v2_msgs.values())
+                loss.damaged_bodies.clear()
             if not _has_table(conn, "message"):
                 return messages
             conn.row_factory = sqlite3.Row
@@ -926,7 +939,7 @@ def _extract_messages_from_db(session: Session) -> List[Message]:
             tail_filter = ""
             boundary = None
             if v2_msgs is not None:
-                boundary = _completed_boundary(conn, uuid) if v2_msgs else None
+                boundary = _completed_boundary(conn, uuid)
                 tail_filter = _LEGACY_TAIL
                 params = (uuid, boundary, uuid)
             rows = cursor.execute(sql.format(tail_filter=tail_filter), params).fetchall()
@@ -955,8 +968,8 @@ def _extract_messages_from_db(session: Session) -> List[Message]:
         elif current_mtime is not None:
             ts = _epoch_ms_to_datetime(current_mtime)
         msg = _build_message(current_data, current_parts, timestamp=ts)
-        if msg is not None:
-            if current_mid == boundary:
+        if msg is not None and loss.keep(current_mid, msg):
+            if current_mid == boundary and v2_msgs is not None and boundary in v2_msgs:
                 messages[-1] = msg
             else:
                 messages.append(msg)
@@ -971,12 +984,12 @@ def _extract_messages_from_db(session: Session) -> List[Message]:
         if mid != current_mid:
             flush()
             current_mid = mid
-            current_data = _json_or_none(row["mdata"])
+            current_data = loss.message(row["mdata"])
             current_parts = []
             current_mtime = row["mtime"]
             current_min_ptime = None
         pdata_blob = row["pdata"] if "pdata" in row.keys() else None
-        part = _json_or_none(pdata_blob)
+        part = loss.part(pdata_blob, mid) if row["pid"] is not None else None
         ptime = row["ptime"] if "ptime" in row.keys() else None
         if isinstance(ptime, int) and (
             current_min_ptime is None or ptime < current_min_ptime

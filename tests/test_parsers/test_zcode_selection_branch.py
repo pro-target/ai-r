@@ -1,13 +1,14 @@
 """Selection side chats are user branches rather than spawned workers."""
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from ai_r.parsers import zcode
 
 
 def test_selection_branch_preserves_origin(fake_zcode_db: Path) -> None:
-    with sqlite3.connect(fake_zcode_db) as conn:
+    with closing(sqlite3.connect(fake_zcode_db)) as conn, conn:
         conn.execute(
             "UPDATE session SET task_type='selection_side_chat' WHERE id=?",
             ("sess_test-zc-2-sub",),

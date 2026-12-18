@@ -108,6 +108,12 @@ unfinished copy at that boundary. Conflicting histories keep v2. Session
 metadata records recovery or divergence. Token accounting excludes replaced
 rows and uses a v2 aggregate only when it can be attributed to the prefix.
 
+OpenCode and ZCode count invalid JSON objects separately for SQLite
+messages and parts. A warning gives the parser name and both counts.
+Valid parts survive. Corrupt parts alone cannot create an empty turn.
+Claude incremental reads checkpoint each consumed line and retry an
+incomplete final record from its first byte.
+
 The shared JSONL reader keeps complete records within its decoded character
 budget. A partial final record at the limit is discarded. A warning reports
 counts of malformed, non-object and oversized records and whether the total

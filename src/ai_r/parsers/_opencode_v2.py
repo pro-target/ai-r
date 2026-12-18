@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ._common import _qa_from_structured_answers
 from ._opencode_db import (
-    _EPOCH_ZERO, _epoch_ms_to_datetime, _json_or_none, _normalize_tokens, _stringify,
+    _EPOCH_ZERO, _RowLoss, _epoch_ms_to_datetime, _json_or_none, _normalize_tokens, _stringify,
 )
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
@@ -273,7 +273,8 @@ def _build_v2_message(
     tool_use: List[Dict[str, Any]] = []
     tool_result: List[Dict[str, Any]] = []
     qa: List[Dict[str, Any]] = []
-    user_refs = [_file_ref(f) for f in (data.get("files") or ()) if isinstance(f, dict)] if role == "user" else []
+    files = data.get("files")
+    user_refs = [_file_ref(f) for f in files if isinstance(f, dict)] if role == "user" and isinstance(files, list) else []
     if isinstance(data.get("text"), str) and data["text"]:
         texts.append(data["text"])
     raw_content = data.get("content")
@@ -308,7 +309,7 @@ def _build_v2_message(
     )
 
 
-def v2_extract_messages(conn: sqlite3.Connection, uuid: str) -> Optional[List[Message]]:
+def v2_extract_messages(conn: sqlite3.Connection, uuid: str, loss: _RowLoss) -> Optional[Dict[str, Message]]:
     if not v2_session_exists(conn, uuid) or not has_table(conn, "session_message"):
         return None
     conn.row_factory = sqlite3.Row
@@ -322,14 +323,24 @@ def v2_extract_messages(conn: sqlite3.Connection, uuid: str) -> Optional[List[Me
             "SELECT message_id, call_id, time_created, data FROM session_part WHERE session_id = ? ORDER BY message_id, ordinal, time_created",
             (uuid,),
         ):
-            p = _json_or_none(pr["data"])
+            p = loss.part(pr["data"], pr["message_id"])
             if p is not None:
                 pt = pr["time_created"] if isinstance(pr["time_created"], int) else None
                 parts_by_mid.setdefault(pr["message_id"], []).append((p, pt, pr["call_id"]))
-    return [
-        _build_v2_message(r["type"].lower(), _json_or_none(r["data"]) or {}, parts_by_mid.get(r["id"], []), r["time_created"])
-        for r in msg_rows if isinstance(r["type"], str) and r["type"].lower() in _V2_ROLES
-    ]
+    messages = {}
+    for row in msg_rows:
+        role = row["type"]
+        if not isinstance(role, str) or role.lower() not in _V2_ROLES:
+            continue
+        mid = row["id"]
+        data = loss.message(row["data"])
+        msg = _build_v2_message(role.lower(), data or {}, parts_by_mid.get(mid, []), row["time_created"])
+        if data is None:
+            loss.damaged_bodies.add(mid)
+        if loss.keep(mid, msg):
+            messages[mid] = msg
+    return messages
+
 
 
 def v2_read_token_usage(conn: sqlite3.Connection, uuid: str) -> Tuple[bool, Optional[dict]]:

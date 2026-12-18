@@ -99,6 +99,8 @@ For OpenCode, check `extra.history_warning` in `ai-r read --json`.
 ordered prefix. `extra.recovered_messages` counts appended messages.
 `schemas_diverge` means the histories disagree and only v2 was used.
 The shared JSONL reader logs aggregate skip counts on incomplete reads.
+When OpenCode or ZCode skips invalid SQLite JSON, the warning includes
+message and part counts without IDs or content. Valid siblings remain readable.
 
 ## Audit inventory and user-turn provenance
 

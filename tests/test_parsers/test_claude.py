@@ -1201,3 +1201,24 @@ def test_qa_linker_passes_thinking_and_tokens_through(
     # And the qa pairing itself still works on the answer message.
     answer = msgs[2]
     assert answer.qa and answer.qa[0]["answer"] == "Option B"
+
+
+def test_incremental_retries_split_utf8_and_accepts_complete_eof(tmp_sessions_dir: Path) -> None:
+    base = tmp_sessions_dir / ".claude" / "projects"
+    project = base / "partial-project"
+    project.mkdir(parents=True)
+    path = project / "partial.jsonl"
+    record = json.dumps({"type": "user", "message": {"role": "user", "content": "ёж"}},
+                        ensure_ascii=False).encode()
+    split = record.index("ё".encode()) + 1
+    # A terminated invalid row is consumed, the unfinished row is retried.
+    prefix = b"invalid\n"
+    path.write_bytes(prefix + record[:split])
+    msgs, offset = claude.read_session_incremental("partial", base_dir=str(base))
+    assert (msgs, offset) == ([], len(prefix))
+    with path.open("ab") as stream:
+        stream.write(record[split:])
+    msgs, offset = claude.read_session_incremental("partial", offset, str(base))
+    assert [msg.text for msg in msgs] == ["ёж"]
+    assert offset == path.stat().st_size
+    assert claude.read_session_incremental("partial", offset, str(base)) == ([], offset)
