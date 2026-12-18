@@ -113,6 +113,7 @@ from ._opencode_v2 import (
     v2_session_exists as _v2_session_exists,
 )
 from ._common import _qa_from_structured_answers, fold_orphan_thinking
+from ..redact import truncate_title
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -419,7 +420,7 @@ def _row_to_session(row: sqlite3.Row, db_path: str) -> Session:
     return Session(
         uuid=sid,
         agent=AgentName.OPENCODE,
-        title=clean_title[:_TITLE_MAX_LEN],
+        title=truncate_title(clean_title, _TITLE_MAX_LEN),
         date=date,
         path=db_path,
         message_count=0,  # filled by the caller with a per-row count

@@ -119,6 +119,11 @@ budget. A partial final record at the limit is discarded. A warning reports
 counts of malformed, non-object and oversized records and whether the total
 limit was reached. It contains neither file paths nor transcript contents.
 
+The rounds exporter masks message text before deriving shortened fields.
+Title length limits stop before a recognized secret if the cut would split it.
+The note validator checks the template UUID header and the Session ID in
+a Session section. Conflicting declarations fail identity validation.
+
 Claude discovery and exact lookups check for empty project directories
 before sorting candidate paths and tracking directory identities. A project
 containing only an empty `memory/` directory is skipped for that scan.

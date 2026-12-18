@@ -9,8 +9,8 @@ template is the only edit needed.
 Layer 4 — session_id authenticity
 ---------------------------------
 
-When a note carries a ``## Session`` section with a ``Session ID:``
-line, the validator re-derives the running session_id from the cascade
+When a note carries a template UUID header or a Session ID in a Session
+section, the validator re-derives the running session_id from the cascade
 (see :mod:`ai_r.session`) and reports any mismatch.  The cascade
 returns a *list* of :class:`~ai_r.session.SessionCandidate` so the
 validator can match against any one of them — the typical use case
@@ -110,34 +110,26 @@ def _clean_session_id_value(raw: str) -> str:
     return raw.strip().strip("`").strip()
 
 
-def extract_session_id_from_note(note_path: Path) -> Optional[str]:
-    """Return the ``Session ID`` declared in the note, or ``None``.
+_UUID_LINE_RE = re.compile(r"^\*\*UUID\*\*:\s*(.+)$", re.IGNORECASE)
 
-    Locates the first ``## Session`` heading (also matches
-    ``## Session Identity`` / ``## Session Metadata`` / etc.) and parses
-    the first line of the form ``Session ID: <value>`` within that
-    section's body.  Tolerant of markdown bold (``**Session ID:**``)
-    and inline backticks.  Returns ``None`` when no ``## Session``
-    section is present, when no ``Session ID:`` line is found, or when
-    the value fails ``session._is_valid_session_id`` validation.
-    """
-    text = note_path.read_text(encoding="utf-8")
-    bodies = _section_body_map(text)
-    session_body: Optional[str] = None
-    for name, body in bodies.items():
-        if _SESSION_SECTION_RE.match(f"## {name}"):
-            session_body = body
-            break
-    if session_body is None:
-        return None
-    for line in session_body.splitlines():
-        m = _SESSION_ID_LINE_RE.match(line.strip())
-        if not m:
-            continue
-        value = _clean_session_id_value(m.group(1))
-        if _is_valid_session_id(value):
-            return value
-    return None
+
+def _declared_ids(note_path: Path) -> set[str]:
+    ids: set[str] = set()
+    field_pattern: re.Pattern[str] | None = _UUID_LINE_RE
+    for line in note_path.read_text(encoding="utf-8").splitlines():
+        if _HEADING_RE.match(line):
+            field_pattern = _SESSION_ID_LINE_RE if _SESSION_SECTION_RE.match(line) else None
+        elif field_pattern and (match := field_pattern.match(line.strip())):
+            value = _clean_session_id_value(match.group(1))
+            if _is_valid_session_id(value):
+                ids.add(value)
+    return ids
+
+
+def extract_session_id_from_note(note_path: Path) -> Optional[str]:
+    """Return the unique ID from the UUID header and Session metadata."""
+    ids = _declared_ids(note_path)
+    return next(iter(ids)) if len(ids) == 1 else None
 
 
 def _missing_sections_for_note(
@@ -245,8 +237,8 @@ def validate_session_note_with_identity(
     Combines the legacy missing-sections check with the Layer-4
     ``Session ID`` authenticity check.  Contract:
 
-    * **No claim** (no ``## Session`` section, or no ``Session ID:``
-      line): identity is a no-op — ``identity_ok`` is ``True`` and
+    * **Conflicting declarations**: identity fails when valid IDs disagree.
+    * **No claim** (no valid header or section ID): identity is a no-op — ``identity_ok`` is ``True`` and
       ``errors`` is empty regardless of what the cascade returns.
     * **Match** (declared matches any candidate's ``session_id``):
       ``identity_ok`` is ``True``, ``errors`` is empty.
@@ -264,13 +256,17 @@ def validate_session_note_with_identity(
     missing = _missing_sections_for_note(
         note_path, template_path or _DEFAULT_TEMPLATE
     )
-    declared = extract_session_id_from_note(note_path)
+    ids = _declared_ids(note_path)
+    declared = next(iter(ids)) if len(ids) == 1 else None
     candidates = detect_session_candidates()
     actual, source, agent = _first_candidate_values(candidates)
 
-    if declared is None:
+    if len(ids) > 1:
+        identity_ok = False
+        errors = ["conflicting session IDs declared in note"]
+    elif declared is None:
         identity_ok = True
-        errors: list[str] = []
+        errors = []
     else:
         matches = [c for c in candidates if c.session_id == declared]
         if matches:

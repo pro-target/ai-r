@@ -80,6 +80,7 @@ from ._common import (
 )
 from ..user_refs import make_user_ref
 from ._opencode_db import _RowLoss, _json_or_none, _sqlite_text
+from ..redact import truncate_title
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -329,7 +330,7 @@ def _row_to_session(
     return Session(
         uuid=sid if isinstance(sid, str) else "",
         agent=AgentName.ZCODE,
-        title=clean_title[:_TITLE_MAX_LEN],
+        title=truncate_title(clean_title, _TITLE_MAX_LEN),
         date=date,
         path=db_path,
         message_count=0,  # filled by the caller

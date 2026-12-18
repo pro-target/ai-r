@@ -11,6 +11,7 @@ from ._common import _qa_from_structured_answers
 from ._opencode_db import (
     _EPOCH_ZERO, _RowLoss, _epoch_ms_to_datetime, _json_or_none, _normalize_tokens, _stringify,
 )
+from ..redact import truncate_title
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -91,7 +92,7 @@ def _row_to_v2_session(
     if isinstance(outcome, str) and outcome.strip():
         extra["idle_outcome"] = outcome.strip()
     return Session(
-        uuid=row["id"], agent=AgentName.OPENCODE, title=clean_title[:_TITLE_MAX_LEN],
+        uuid=row["id"], agent=AgentName.OPENCODE, title=truncate_title(clean_title, _TITLE_MAX_LEN),
         date=_epoch_ms_to_datetime(tu or tc or 0) or _EPOCH_ZERO, path=db_path,
         message_count=msg_count, parent_uuid=parent,
         kind="subagent" if parent else "agent", project_dir=directory,

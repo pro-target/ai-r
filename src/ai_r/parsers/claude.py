@@ -101,6 +101,7 @@ from ._common import (
     fold_orphan_thinking,
     iter_jsonl_records,
 )
+from ..redact import truncate_title
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -208,7 +209,7 @@ def _normalise_title(raw: str) -> str:
     """Collapse newlines and truncate to ``_TITLE_MAX_LEN`` chars."""
     if not raw:
         return "Untitled"
-    return raw.replace("\n", " ").replace("\r", " ").strip()[:_TITLE_MAX_LEN]
+    return truncate_title(raw.replace("\n", " ").replace("\r", " ").strip(), _TITLE_MAX_LEN)
 
 
 def _scan_titles_from_jsonl(

@@ -249,3 +249,58 @@ def test_list_no_redact_shows_raw_title(
     )
     assert rc == 0
     assert _SECRET in json.dumps(json.loads(out))
+
+
+def test_export_masks_before_shortening(secret_session: str, tmp_sessions_dir: Path) -> None:
+    path = next(tmp_sessions_dir.rglob(f"{secret_session}.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    body = "Will use docker " + "x" * 144 + " " + _SECRET
+    rows[0]["message"]["content"] = body
+    rows[1]["message"]["content"][0]["text"] = body
+    rows.append(rows[0])
+    path.write_text("\n".join(map(json.dumps, rows)) + "\n")
+    rc, out, _ = _run_inproc(
+        ["export", "rounds", secret_session, "--agent", "claude", "--include-round"],
+        {"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc == 0
+    for section in ("Goal", "Open", "Next actions", "Decisions"):
+        block = out.split(f"### {section}\n")[1].split("\n### ")[0]
+        assert _SECRET[:12] not in block
+        assert _REDACTED in block
+
+
+def test_export_read_error_preserves_output(
+    secret_session: str, tmp_sessions_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_r.parsers import claude
+
+    def fail(*args, **kwargs):
+        raise ValueError(_SECRET)
+
+    monkeypatch.setattr(claude, "read_messages", fail)
+    output = tmp_sessions_dir / "rounds.md"
+    output.write_text("keep")
+    rc, out, err = _run_inproc(
+        ["export", "rounds", secret_session, "--agent", "claude", "--include-round",
+         "--output", str(output)],
+        {"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc != 0
+    assert out == ""
+    assert err and _SECRET not in err
+    assert output.read_text() == "keep"
+
+
+def test_title_boundary_does_not_expose_token_prefix(
+    secret_session: str, tmp_sessions_dir: Path
+) -> None:
+    path = next(tmp_sessions_dir.rglob(f"{secret_session}.jsonl"))
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[0]["message"]["content"] = "a" * 70 + " " + _SECRET
+    path.write_text("\n".join(map(json.dumps, rows)) + "\n")
+    for argv in (["list", "--agent", "claude"], ["export", "rounds", secret_session]):
+        rc, out, _ = _run_inproc(argv, {"AI_R_HOME": str(tmp_sessions_dir)})
+        assert rc == 0
+        assert "a" * 20 in out
+        assert _SECRET[:12] not in out

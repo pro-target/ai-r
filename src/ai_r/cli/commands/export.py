@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -11,6 +12,7 @@ from ai_r.cli.shared import (
     _add_redact_flag,
     _AGENT_CHOICES,
     _redact_str,
+    _want_redact,
     resolve_session,
 )
 
@@ -64,15 +66,15 @@ def _run_export_rounds(args: argparse.Namespace) -> int:
                 f"ai-r: read_messages unavailable for {agent_name.value}",
                 file=sys.stderr,
             )
-        else:
-            try:
-                messages = list(read_messages(uuid))
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    f"ai-r: failed to read messages: {exc}",
-                    file=sys.stderr,
-                )
-                messages = []
+            return 1
+        try:
+            messages = list(read_messages(uuid))
+        except Exception:  # Parser errors can contain raw transcript text.
+            print("ai-r: failed to read messages", file=sys.stderr)
+            return 1
+        if _want_redact(args):
+            # Mask full text before the renderer truncates goals and decisions.
+            messages = [replace(msg, text=_redact_str(msg.text, args)) for msg in messages]
 
     from ai_r.exporters.rounds import session_to_rounds
 

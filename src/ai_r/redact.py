@@ -41,6 +41,7 @@ __all__ = [
     "redact_text",
     "redact_value",
     "secret_like_types",
+    "truncate_title",
 ]
 
 # Prefix every replacement token starts with — also the cheap probe for
@@ -165,6 +166,24 @@ REDACTION_TYPES: Tuple[str, ...] = tuple(t for t, _ in _PATTERNS)
 _VALUE_GROUPS = frozenset(t for t, p in _PATTERNS if f"(?P<{t}_v>" in p)
 
 _COMBINED = re.compile("|".join(f"(?P<{t}>{p})" for t, p in _PATTERNS))
+
+
+def truncate_title(text: str, limit: int) -> str:
+    """End a raw title before a secret that would straddle its length cap.
+
+    A partial token may no longer match at emission. Keep whole tokens raw
+    for the normal output policy and only inspect starts within the title.
+    """
+    if len(text) <= limit:
+        return text
+    for start in range(limit):
+        match = _COMBINED.match(text, start)
+        if not match or match.end() < limit:
+            continue
+        # The next character can be required context, e.g. @ in a URL.
+        if match.end() > limit or not _COMBINED.fullmatch(text, start, limit):
+            return text[:start].rstrip() + "…"
+    return text[:limit]
 
 
 def _replace(match: "re.Match[str]", counts: Dict[str, int]) -> str:
