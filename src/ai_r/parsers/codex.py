@@ -50,6 +50,7 @@ from ._common import (
     is_workspace_rules,
     iter_jsonl_records,
 )
+from ..redact import truncate_title
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -249,11 +250,9 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         return None
 
     if title:
-        final_title = title.replace("\n", " ").replace("\r", " ").strip()[
-            :_TITLE_MAX_LEN
-        ]
+        final_title = truncate_title(title.replace("\n", " ").replace("\r", " ").strip(), _TITLE_MAX_LEN)
     elif cwd:
-        final_title = cwd[:_TITLE_MAX_LEN]
+        final_title = truncate_title(cwd, _TITLE_MAX_LEN)
     else:
         final_title = "Untitled"
 

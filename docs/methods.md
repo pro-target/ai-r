@@ -99,6 +99,8 @@ For OpenCode, check `extra.history_warning` in `ai-r read --json`.
 ordered prefix. `extra.recovered_messages` counts appended messages.
 `schemas_diverge` means the histories disagree and only v2 was used.
 The shared JSONL reader logs aggregate skip counts on incomplete reads.
+When OpenCode or ZCode skips invalid SQLite JSON, the warning includes
+message and part counts without IDs or content. Valid siblings remain readable.
 
 ## Audit inventory and user-turn provenance
 
@@ -294,6 +296,8 @@ Surfaces: every MCP session summary (`list_sessions` / `read_session` / `search_
 **Tool outcomes.** `find_tool_calls(is_error=True)` joins calls to results by `tool_use_id`. Codex supplies `call_id`, Pi supplies call `id` and result `toolCallId`. Text blocks are joined with newlines. Pi uses `isError`, OpenCode and ZCode use status, Claude uses its error flag or tool error envelope, and Antigravity uses step order and status. Codex checks explicit flags and runtime failure headers. Codex also detects the exact invalid agent name rejection when the response ID matches a pending `spawn_agent` call. Its `is_error_reliable=false` reflects incomplete evidence. Unmatched calls default to empty `output` and `is_error=false`.
 
 ## Redaction (secrets masked on output)
+
+`export rounds` masks message text before shortening it. If reading a requested round fails, the command exits with an error and leaves the output file untouched. A title that would split a recognized secret ends before that secret, even in a raw listing.
 
 Real transcripts routinely contain pasted secrets, so **every method that emits session-derived text masks them on output by default** (F2.1). Emitting surfaces: `query` (`text`/`intent`), `get_body` (`text`/`body`/`title`/`steps`), `plan` (title/steps/refs), `diff` & `session_diff` (diff text/hunks/intents), `read_session` (title + message content), `search_sessions` (title/snippet), `list_sessions` (title), `find_file_edits` & `find_tool_calls` (title/intent/assistant/input/output). Each replacement is `[REDACTED_<TYPE>]`; when anything was masked the response carries a `redactions` type→count dict (absent = nothing masked). `redact=false` on any of these returns the raw content. The CLI shares the default: `ai-r read`/`export`/`list` (and the search/find commands) mask on output exactly like the MCP verbs, with `--no-redact` (alias `--raw`) as the symmetric opt-out — the CLI mirror of `redact=false`, never the default. `session_stats`/`aggregate` emit only counts/labels derived from rows the caller already holds — no session text of their own, hence no `redact` parameter; `detect_current` reads the runtime env, not transcripts.
 

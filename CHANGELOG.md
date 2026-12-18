@@ -57,6 +57,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- OpenCode and ZCode retain readable SQLite messages and parts around
+  damaged records and report skip counts without transcript content.
+- Incremental Claude reads retry incomplete records on the next call.
+- Round exports mask secrets before shortening text and leave existing
+  files untouched on read errors. Title previews avoid splitting credentials.
+- Session note validation checks the template UUID and rejects conflicting IDs.
 - OpenCode restores messages missing after a partial migration and reports conflicting histories.
 - Codex recognizes invalid agent name rejections linked to spawn calls. Standalone workspace rules without provenance remain available as ambiguous turns.
 - JSONL readers preserve complete records up to the size limit and report skipped records without exposing their contents.

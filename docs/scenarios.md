@@ -996,6 +996,8 @@ Read one session by `uuid`+`agent`, projected to the compact `{role, content}` M
 - **Pass criteria:** GO when the metadata block is present, every message role is `user`/`assistant`, tool results render with an `ok`/`ERROR` outcome (never the bare `[tool_result]` placeholder), the slice honors `offset`/`limit`, and `total >= len(messages)`.
 - **OpenCode fixture variant** `[hermetic-ok]` — Use the mixed SQLite fixture in `tests/test_opencode_v24.py`. Compare list, read and token usage with matching message IDs and roles followed by a legacy tail. Expect every message once, the completed boundary response and a recovery warning. A conflicting prefix must keep v2 and report divergence.
 
+- **SQLite corruption** `[hermetic-ok]` — Run `pytest tests/test_sqlite_integrity.py`. Check that valid messages and parts survive, damaged parts alone produce no empty turn, and warnings expose counts without message content.
+
 ### READ-2 — pagination slice + `total` invariance
 - **Function:** `read_session`
 - **Goal:** `offset`/`limit` page through the same projected list without changing `total`.

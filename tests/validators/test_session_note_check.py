@@ -226,3 +226,26 @@ def test_validate_session_note_identity_ambiguous_no_match(
     assert result.ambiguous is True
     assert result.identity_ok is False
     assert any("ambiguous" in e for e in result.errors)
+
+
+def test_template_uuid_requires_candidate(tmp_path: Path) -> None:
+    note = tmp_path / "note.md"
+    note.write_text(_complete_note().replace("u-1", "ses_fromheader"), encoding="utf-8")
+    result = validate_session_note_with_identity(note)
+    assert result.declared_session_id == "ses_fromheader"
+    assert not result.identity_ok
+
+
+def test_conflicting_template_and_session_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    note = tmp_path / "note.md"
+    note.write_text(_complete_note("Session ID: ses_detected").replace("u-1", "ses_fromheader"))
+    monkeypatch.setenv("AI_SESSION_ID", "ses_detected")
+    result = validate_session_note_with_identity(note)
+    assert not result.identity_ok
+    assert "conflicting" in result.errors[0]
+
+
+def test_body_uuid_is_not_metadata(tmp_path: Path) -> None:
+    note = tmp_path / "note.md"
+    note.write_text(_complete_note() + "\n**UUID**: ses_frombody\n")
+    assert extract_session_id_from_note(note) is None

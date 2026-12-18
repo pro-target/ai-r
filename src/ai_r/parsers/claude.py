@@ -101,6 +101,7 @@ from ._common import (
     fold_orphan_thinking,
     iter_jsonl_records,
 )
+from ..redact import truncate_title
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -208,7 +209,7 @@ def _normalise_title(raw: str) -> str:
     """Collapse newlines and truncate to ``_TITLE_MAX_LEN`` chars."""
     if not raw:
         return "Untitled"
-    return raw.replace("\n", " ").replace("\r", " ").strip()[:_TITLE_MAX_LEN]
+    return truncate_title(raw.replace("\n", " ").replace("\r", " ").strip(), _TITLE_MAX_LEN)
 
 
 def _scan_titles_from_jsonl(
@@ -2031,9 +2032,8 @@ def read_session_incremental(
 
     Opens the JSONL file in binary mode, seeks to ``from_offset``, and
     parses every line that follows.  Returns ``(messages, new_offset)``
-    where ``new_offset`` is the byte position immediately after the last
-    byte read — pass it back in on the next call to fetch only the
-    delta.
+    where ``new_offset`` follows the last consumed row. An unterminated
+    final row is consumed only if its JSON is complete.
 
     An :class:`OSError` while reading returns whatever messages were
     collected up to the failure point along with the current offset.
@@ -2046,12 +2046,17 @@ def read_session_incremental(
         with path.open("rb") as fh:
             fh.seek(new_offset)
             for raw_line in fh:
-                msg = _parse_jsonl_line(
-                    raw_line.decode("utf-8", errors="replace")
-                )
+                if raw_line.endswith(b"\n"):
+                    msg = _parse_jsonl_line(raw_line.decode("utf-8", errors="replace"))
+                else:
+                    try:
+                        record = json.loads(raw_line.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        break
+                    msg = _message_from_record(record) if isinstance(record, dict) else None
+                new_offset += len(raw_line)
                 if msg is not None:
                     messages.append(msg)
-            new_offset = fh.tell()
     except OSError:
         return messages, new_offset
     return messages, new_offset

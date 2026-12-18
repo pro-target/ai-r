@@ -27,11 +27,15 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable, Optional, Tuple
+
+from .models import Message
 
 _EPOCH_ZERO = datetime.fromtimestamp(0, tz=timezone.utc)
 
@@ -46,6 +50,14 @@ def _epoch_ms_to_datetime(ms: object) -> Optional[datetime]:
         return None
 
 
+def _sqlite_text(raw: bytes) -> Optional[str]:
+    """Let other rows survive a TEXT cell that SQLite cannot decode."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _json_or_none(blob: object) -> Optional[dict]:
     if not isinstance(blob, str) or not blob.strip():
         return None
@@ -54,6 +66,39 @@ def _json_or_none(blob: object) -> Optional[dict]:
     except (TypeError, ValueError, RecursionError):
         return None
     return rec if isinstance(rec, dict) else None
+
+
+@dataclass
+class _RowLoss:
+    """Count unreadable JSON objects once per SQLite history read."""
+
+    messages: int = 0
+    parts: int = 0
+    damaged_bodies: set[str] = field(default_factory=set)
+
+    def message(self, raw: object) -> Optional[dict]:
+        data = _json_or_none(raw)
+        if data is None:
+            self.messages += 1
+        return data
+
+    def part(self, raw: object, mid: str) -> Optional[dict]:
+        data = _json_or_none(raw)
+        if data is None:
+            self.parts += 1
+            self.damaged_bodies.add(mid)
+        return data
+
+    def keep(self, mid: str, msg: Message) -> bool:
+        return mid not in self.damaged_bodies or bool(
+            msg.text or msg.thinking or msg.tool_use or msg.tool_result or msg.user_refs or msg.qa
+        )
+
+    def report(self, agent: str) -> None:
+        if self.messages or self.parts:
+            logging.getLogger(__name__).warning(
+                "%s SQLite read incomplete: messages=%d parts=%d", agent, self.messages, self.parts
+            )
 
 
 def _stringify(value: object) -> str:

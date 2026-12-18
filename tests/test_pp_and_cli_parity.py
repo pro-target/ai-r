@@ -230,6 +230,13 @@ def test_mcp_list_sessions_parallel_and_skips_pid_index_when_no_claude_survives(
     t1 = datetime(2026, 8, 2, 10, 0, tzinfo=timezone.utc)
     t2 = datetime(2026, 8, 2, 11, 0, tzinfo=timezone.utc)
 
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (t2 + timedelta(minutes=1)).astimezone(tz)
+
+    monkeypatch.setattr(m, "datetime", FixedClock)
+
     def _make_fake_parser(
         agent: AgentName,
         root: Path,
@@ -302,6 +309,7 @@ def test_mcp_list_sessions_parallel_and_skips_pid_index_when_no_claude_survives(
     # First call: project_dir="/dev/pp" eliminates Claude → pid_index MUST NOT run.
     res = m.list_sessions(project_dir="/dev/pp")
     assert [s["uuid"] for s in res["sessions"]] == ["zc-target", "cx-target"]
+    assert [s["age_sec"] for s in res["sessions"]] == [60, 3660]
     assert pid_calls["n"] == 0
 
     # Second call: warm cache returns identical result, still 0 pid calls.

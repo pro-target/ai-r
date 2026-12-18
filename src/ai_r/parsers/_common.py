@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+from ..redact import truncate_title
 from .models import Message, Session
 
 
@@ -390,7 +391,7 @@ def _normalise_title(raw: str) -> str:
     Whitespace-only (and empty) input collapses to ``"Untitled"``.
     """
     cleaned = raw.replace("\n", " ").replace("\r", " ").strip()
-    return cleaned[:_TITLE_MAX_LEN] or "Untitled"
+    return truncate_title(cleaned, _TITLE_MAX_LEN) or "Untitled"
 
 
 def project_dir_matches(candidate: Optional[str], wanted: str) -> bool:

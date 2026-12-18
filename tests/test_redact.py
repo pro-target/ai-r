@@ -500,3 +500,15 @@ def test_query_empty_result_carries_redaction_hint(
     assert out["count"] == 0
     hints = out["diagnostics"]["hints"]
     assert any("placeholder" in h for h in hints)
+
+
+def test_title_cut_preserves_redaction_context() -> None:
+    from ai_r.redact import truncate_title
+
+    auth = "demo:" + "example" * 2
+    url = "https://" + auth + "@example.invalid"
+    assert redact_text(url)[1] == {"URL_CREDENTIALS": 1}
+    for end in range(len("https://") + 1, url.index("@") + 1):
+        assert truncate_title(url, end) == "https://…"
+    key = "ghp_" + "9" * 36
+    assert truncate_title(key + " suffix", len(key)) == key
