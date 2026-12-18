@@ -76,7 +76,7 @@ Phase 3b enriched the verbs so old tools became thin presets **with byte-identic
 | `session_stats` | `aggregate(rank_by=stats, kind_split=True)` over per-session inventory rows | 8/8 (group_by∈agent\|dir\|date\|kind × top∈8\|0) EQUAL on the snapshot; the key is `rank_by=stats` reproducing the sessions-first rank, `kind_split` giving `kind_split_available`/`note` |
 | `session_diff` (∉{codex, antigravity}) | `diff(query(edit\|write, with_intent=True))` | 12/12 real Claude sessions EQUAL; the key is `with_intent` returning `intent`, a single chronological stream giving the same file order, the edit\|write filter excluding `Read` (else extra files) |
 
-**Codex and Antigravity.** `session_diff` and `find_file_edits` recover shell redirect targets, including JSON-encoded `CommandLine` strings in `run_command`. The `query` event stream omits these paths, so `session_diff` scans the tool calls directly.
+**Codex and Antigravity.** `session_diff` and `find_file_edits` recover shell redirect targets, including JSON-encoded `CommandLine` strings in `run_command`. A compound target such as `report".bak"` or `my\ file` is skipped to avoid a partial match. The `query` event stream omits these paths, so `session_diff` scans the tool calls directly.
 
 **Stay separate (justified):**
 

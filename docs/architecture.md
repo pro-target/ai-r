@@ -58,6 +58,7 @@ Stdio JSON-RPC. Twenty-one tools in four groups:
 `run_command` arguments without execution. Both session types use a single
 message scan to retain structured edits alongside redirects. The event
 `diff` resolver uses the same scanner when resolving a shell target.
+The scanner skips compound words such as `report".bak"` and paths with unquoted escapes to avoid reporting partial filenames.
 
 `list_sessions` and
 `read_session` are paginated (`limit`/`offset`, `limit=0` = uncapped)

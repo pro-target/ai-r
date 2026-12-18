@@ -566,7 +566,7 @@ mentions and a Pi namesake in another directory, and retain structured edits.
 - **Goal:** A codex session reconstructs edit targets from shell redirects, with the known blind spots skipped.
 - **Preconditions:** A codex session that writes files via shell-exec (RISK-3). `[needs-real-vault]`.
 - **Steps:** `mcp__ai-r__session_diff("<codex-uuid>", "codex")`.
-- **Expected:** Targets recovered from `printf … > path` and `cat > path <<EOF`; edits via `tee` / `sed -i` / `cp` / `mv` are **silently skipped** (documented blind spots).
+- **Expected:** Targets recovered from `printf … > path` and `cat > path <<EOF`; a redirect to `report".bak"` must not appear as a write to `report`, and edits via `tee` / `sed -i` / `cp` / `mv` are **silently skipped** (documented blind spots).
 - **Pass criteria:** GO when `printf >` / `cat > <<EOF` targets appear correctly. GO-with-caveats is the expected verdict when the session also contains `tee`/`sed -i`/`cp`/`mv` edits — their absence is a documented limitation, not a defect. An undocumented missing edit is NO-GO.
 
 ### SDIFF-3 — size-bounded MCP output: one big `Write` cannot blow the response `[hermetic-ok]`

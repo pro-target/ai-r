@@ -75,7 +75,8 @@ def _shell_redirect_targets(cmd: str) -> list[tuple[str, bool]]:
     # fd marker (``2>``), a chained '>' (``>>`` handled separately), or an
     # in-word arrow (``->`` / ``=>`` / ``:>`` / path sep).
     skip_prev = set("0123456789>-=:/")
-    stops = set(" \t\n;|&<>()'\"")
+    separators = set(" \t\n;|&<>()")
+    stops = separators | {"'", '"', "\\"}
     while i < n:
         c = cmd[i]
         if not in_s and c == "\\":
@@ -138,14 +139,21 @@ def _shell_redirect_targets(cmd: str) -> list[tuple[str, bool]]:
                 if end < 0:
                     break
                 path = cmd[k + 1 : end]
+                if cmd[k] == '"' and path.endswith("\\"):
+                    # Let the outer quote scanner handle escaped quotes and
+                    # resume at the next command without emitting a prefix.
+                    i = k
+                    continue
                 k = end + 1
-                if k < n and cmd[k] not in stops:
-                    path = ""  # avoid reporting a partial compound word
             else:
                 start = k
                 while k < n and cmd[k] not in stops:
                     k += 1
                 path = cmd[start:k].strip()
+            # A quoted or escaped suffix continues the same shell word.
+            # Never attribute a write to just its literal prefix.
+            if k < n and cmd[k] not in separators:
+                path = ""
             if path and not path.startswith("&") and path not in _SPECIAL_STREAMS:
                 targets.append((path, append))
             i = k

@@ -72,7 +72,7 @@ Phase 3b обогатила вербы, чтобы старые тулы ста�
 | `session_stats` | `aggregate(rank_by=stats, kind_split=True)` над per-session inventory-rows | 8/8 (group_by∈agent\|dir\|date\|kind × top∈8\|0) EQUAL на snapshot; ключ — `rank_by=stats` воспроизводит sessions-first ранк, `kind_split` даёт `kind_split_available`/`note` |
 | `session_diff` (∉{codex, antigravity}) | `diff(query(edit\|write, with_intent=True))` | 12/12 реальных Claude-сессий EQUAL; ключ — `with_intent` возвращает `intent`, единый chronological stream даёт тот же file-order, фильтр edit\|write исключает `Read` (иначе лишние файлы) |
 
-**Codex и Antigravity.** `session_diff` и `find_file_edits` извлекают пути из перенаправлений оболочки. Для `run_command` учитывается и строка `CommandLine` с дополнительным кодированием JSON. Поток событий `query` не выделяет эти пути, поэтому `session_diff` читает вызовы напрямую.
+**Codex и Antigravity.** `session_diff` и `find_file_edits` извлекают пути из перенаправлений оболочки. Для `run_command` учитывается и строка `CommandLine` с дополнительным кодированием JSON. Составные пути вроде `report".bak"` и `my\ file` пропускаются, чтобы не выдавать часть имени за весь путь. Поток событий `query` не выделяет эти пути, поэтому `session_diff` читает вызовы напрямую.
 
 **Остаются отдельными (обоснованно):**
 

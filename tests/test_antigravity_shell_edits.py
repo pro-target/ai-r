@@ -20,11 +20,17 @@ def shell_history(
     brain = brain.rename(brain.with_name(SESSION))
     transcript = brain / ".system_generated/logs/transcript_full.jsonl"
     calls = [
-        ("run_command", {"CommandLine": json.dumps(f'echo "first" > {TARGET} && cat {TARGET}')}),
+        (
+            "run_command",
+            {"CommandLine": json.dumps(rf'echo x > "file\" backup"; echo "first" > {TARGET}')},
+        ),
         ("run_command", {"CommandLine": f"cat {TARGET}"}),
         ("run_command", {"CommandLine": f"echo 'example > {TARGET}'"}),
         ("run_command", {"CommandLine": f"cat {TARGET} # example > {TARGET}"}),
         ("run_command", {"CommandLine": rf"echo \> {TARGET}"}),
+        ("run_command", {"CommandLine": f'echo x > {TARGET}".bak"'}),
+        ("run_command", {"CommandLine": f"echo x > '{TARGET}''.bak'"}),
+        ("run_command", {"CommandLine": rf"echo x > {TARGET}\ backup"}),
         (
             "run_command",
             {"CommandLine": f"cat <<'EOF'\nx > {TARGET}\nEOF\necho more >> '{TARGET}'"},
