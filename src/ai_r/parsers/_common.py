@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import os
 import re
 import threading
@@ -27,6 +28,15 @@ from pathlib import Path
 from typing import Any, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from .models import Message, Session
+
+
+def is_workspace_rules(text: str) -> bool:
+    """Match a complete workspace instruction block without a trailing request."""
+    return (
+        text.startswith("# AGENTS.md instructions for ")
+        and "<INSTRUCTIONS>" in text
+        and text.rstrip().endswith("</INSTRUCTIONS>")
+    )
 
 
 # --- JSONL reading caps -------------------------------------------------
@@ -51,6 +61,21 @@ MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024
 # stopping iteration.  Generous (1 GiB) — real session files are orders
 # of magnitude smaller; this only trips on corruption/abuse.
 MAX_JSONL_TOTAL_BYTES = 1024 * 1024 * 1024
+
+
+@dataclasses.dataclass
+class _JsonlDiagnostics:
+    malformed: int = 0
+    non_object: int = 0
+    oversized: int = 0
+    total_limit: bool = False
+
+    def report(self) -> None:
+        if self.malformed or self.non_object or self.oversized or self.total_limit:
+            logging.getLogger(__name__).warning(
+                "JSONL read incomplete: malformed=%d non_object=%d oversized=%d total_limit=%s",
+                self.malformed, self.non_object, self.oversized, self.total_limit,
+            )
 
 
 def iter_jsonl_records(
@@ -86,18 +111,20 @@ def iter_jsonl_records(
     ends) so callers keep whatever they collected — matching the prior
     per-parser ``except OSError`` behaviour.
     """
+    stats = _JsonlDiagnostics()
     try:
         with path.open("r", encoding="utf-8", errors=errors) as fh:
-            total = 0
+            remaining = max(0, max_total_bytes)
             pending = ""
             over_long = False  # current physical line already exceeded cap
             while True:
-                chunk = fh.read(1024 * 1024)
+                chunk = fh.read(min(1024 * 1024, remaining + 1))
                 if not chunk:
                     break
-                total += len(chunk)
-                if total > max_total_bytes:
-                    break
+                stats.total_limit = len(chunk) > remaining
+                if stats.total_limit:
+                    chunk = chunk[:remaining]
+                remaining -= len(chunk)
                 pending += chunk
                 # Emit every complete line (all but the trailing fragment).
                 # Advance a cursor instead of copying the whole suffix per record.
@@ -113,7 +140,7 @@ def iter_jsonl_records(
                         # long; discard its tail up to the newline.
                         over_long = False
                         continue
-                    yield from _parse_jsonl_line_str(raw, max_line_bytes)
+                    yield from _parse_jsonl_line_str(raw, max_line_bytes, stats)
                 pending = pending[start:]
                 # Bound the still-incomplete fragment. In ``over_long`` state we
                 # are discarding everything up to the next newline, so the tail
@@ -125,18 +152,24 @@ def iter_jsonl_records(
                 if over_long:
                     pending = ""
                 elif len(pending) > max_line_bytes:
+                    stats.oversized += 1
                     over_long = True
                     pending = ""
+                if stats.total_limit:
+                    break
             # Flush any final line without a trailing newline.
-            if pending and not over_long:
-                yield from _parse_jsonl_line_str(pending, max_line_bytes)
+            if pending and not over_long and not stats.total_limit:
+                yield from _parse_jsonl_line_str(pending, max_line_bytes, stats)
     except OSError:
         return
+    finally:
+        stats.report()
 
 
-def _parse_jsonl_line_str(raw: str, max_line_bytes: int) -> Iterator[dict]:
+def _parse_jsonl_line_str(raw: str, max_line_bytes: int, stats: _JsonlDiagnostics) -> Iterator[dict]:
     """Parse one physical JSONL line into at most one ``dict`` record."""
     if len(raw) > max_line_bytes:
+        stats.oversized += 1
         return
     line = raw.strip()
     if not line:
@@ -150,9 +183,12 @@ def _parse_jsonl_line_str(raw: str, max_line_bytes: int) -> Iterator[dict]:
         # <= 3.13: the recursion limit at ~1k levels; 3.14: the C-stack
         # guard) — a corrupt/hostile line, so it is SKIPPED like any other
         # unparseable one instead of killing the whole scan.
+        stats.malformed += 1
         return
     if isinstance(record, dict):
         yield record
+    else:
+        stats.non_object += 1
 
 
 # Maximum number of characters retained in a normalised session title.

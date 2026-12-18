@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- OpenCode restores messages missing after a partial migration and reports conflicting histories.
+- Codex recognizes invalid agent name rejections linked to spawn calls. Standalone workspace rules without provenance remain available as ambiguous turns.
+- JSONL readers preserve complete records up to the size limit and report skipped records without exposing their contents.
+
 - `find_file_edits` and `session_diff` recover Antigravity `run_command`
   writes and appends. The shared Codex and Antigravity scanner skips comments,
   escaped operators and here-document bodies and recognizes quoted paths.

@@ -741,3 +741,33 @@ def test_mixed_usage_formats_ignore_invalid_counts(tmp_path):
     rows.extend({"type": "event_msg", "payload": p} for p in events)
     (tmp_path / "rollout-mixed.jsonl").write_text("\n".join(map(json.dumps, rows)))
     assert codex.read_token_usage("mixed", str(tmp_path))["total"] == 15
+
+
+def test_spawn_name_rejection_matches_only_linked_call(tmp_path, monkeypatch):
+    from ai_r.find_tool_calls import find_tool_calls
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    path = tmp_path / ".codex/sessions/rollout-spawn.jsonl"
+    path.parent.mkdir(parents=True)
+    rejection = "agent_name must use only lowercase letters, digits, and underscores"
+    rows = [
+        {"type": "function_call", "name": name, "call_id": key}
+        for key, name in (("bad", "spawn_agent"), ("ok", "spawn_agent"), ("other", "exec_command"))
+    ] + [
+        {"type": "function_call_output", "call_id": key, "output": output}
+        for key, output in (("other", rejection), ("orphan", rejection),
+                            ("ok", '{"task_name":"/root/reader"}'), ("bad", rejection))
+    ]
+    path.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "spawn"}}) + "\n"
+        + "\n".join(json.dumps({"type": "response_item", "payload": row}) for row in rows)
+    )
+    messages = codex._extract_messages_from_rollout(path)
+    assert [m.tool_result[0]["is_error"] for m in messages if m.tool_result] == [
+        False, False, False, True
+    ]
+    failed = find_tool_calls(agent="codex", tool_name="spawn_agent", is_error=True)
+    assert failed["count"] == 1
+    assert [(r["tool_use_id"], r["is_error_reliable"]) for r in failed["records"]] == [
+        ("bad", False)
+    ]
