@@ -1549,6 +1549,9 @@ def find_file_edits(
 ) -> dict[str, Any]:
     """Find every file edit across sessions, cross-agent by default.
 
+    Match a path substring in structured edits and in supported Codex and
+    Antigravity shell redirects. A recorded redirect does not prove success.
+
     ``redact=True`` (default) masks secrets in emitted record fields as
     ``[REDACTED_<TYPE>]`` and adds a ``redactions`` type→count dict when
     any replacement happened; ``redact=False`` returns raw content.

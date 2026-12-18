@@ -30,7 +30,7 @@
 | `reaction(event, n)` | `query(relative_to=event, direction=next, n)` |
 | `plan(session, kind, group=task)` | `query(type=plan_event, …)` → normalized + kind-tagged (final/draft/completed_major) |
 | `session_stats(group_by, with_tokens, token_scan_limit)` | строит per-session inventory-rows → `aggregate(rows, group_by, rank_by=stats, kind_split=True)` → проекция на legacy-форму totals; `with_tokens=True` добавляет свёрнутый блок `tokens` на группу + totals (см. *Расход токенов* ниже); `token_scan_limit` — ограничитель чтения токенов в момент запроса: **безскоупный** `with_tokens`-скан по более чем limit (дефолт 400) сессиям возвращает `{error:"scope_required", matched_sessions, token_scan_limit}` вместо виса на часы (проверка по дешёвому счётчику инвентаря, до чтения файлов; сузить `agent`/`since`/`until` или передать `0` для полного скана), а разрешённый крупный скан несёт `warning` |
-| `session_diff(uuid, agent≠codex)` | `diff(query(type=edit\|write, session=uuid, with_intent=True) c file-ref))` → проекция (без file-level `hunks`) |
+| `session_diff(uuid, agent∉{codex, antigravity})` | `diff(query(type=edit\|write, session=uuid, with_intent=True) c file-ref))` → проекция (без file-level `hunks`) |
 | `incidents(agent, session, since/until, category, confirmed, reaction_window, limit, noise, project_dir)` | ОДИН скан `query(type=tool_call, tool_kind=bash)` → детерминированный словарь опасности по извлечённой команде → двуязычный (ru+en) скан сожаления по следующим `reaction_window` сообщениям → двухшаговый вердикт `confirmed` (см. *Аудит-пресеты* ниже) |
 | `network(agent, session, since/until, kind, risk, domain, limit, noise, project_dir)` | ОДИН скан `query(type=tool_call, tool_kind=web)` → цель запроса (`url`/`query`) извлекается из input самого вызова → детерминированный словарь рисков (см. *Аудит-пресеты* ниже) |
 | `quotes(agent, session, since/until, source_kind, limit, noise, project_dir)` | сканы `query(type=user_turn)` + `query(type=assistant_turn)` → на каждый user-turn самый длинный дословный (нормализованный) кусок, общий с предыдущим assistant-turn → пара «цитата → коммент» (см. *Пресет quotes* ниже) |
@@ -70,15 +70,15 @@ Phase 3b обогатила вербы, чтобы старые тулы ста�
 | тул | пресет над вербом | доказательство |
 |---|---|---|
 | `session_stats` | `aggregate(rank_by=stats, kind_split=True)` над per-session inventory-rows | 8/8 (group_by∈agent\|dir\|date\|kind × top∈8\|0) EQUAL на snapshot; ключ — `rank_by=stats` воспроизводит sessions-first ранк, `kind_split` даёт `kind_split_available`/`note` |
-| `session_diff` (≠codex) | `diff(query(edit\|write, with_intent=True))` | 12/12 реальных Claude-сессий EQUAL; ключ — `with_intent` возвращает `intent`, единый chronological stream даёт тот же file-order, фильтр edit\|write исключает `Read` (иначе лишние файлы) |
+| `session_diff` (∉{codex, antigravity}) | `diff(query(edit\|write, with_intent=True))` | 12/12 реальных Claude-сессий EQUAL; ключ — `with_intent` возвращает `intent`, единый chronological stream даёт тот же file-order, фильтр edit\|write исключает `Read` (иначе лишние файлы) |
 
-**Codex — исключение в `session_diff`:** codex пишет файлы через shell-exec, target восстанавливается сканом командной строки, которого событийный поток НЕ делает → shell-redirect-правки исчезли бы из `query`-fold. Поэтому codex-ветка `session_diff` сохраняет legacy `_scan_session` (byte-parity для всех агентов).
+**Codex и Antigravity.** `session_diff` и `find_file_edits` извлекают пути из перенаправлений оболочки. Для `run_command` учитывается и строка `CommandLine` с дополнительным кодированием JSON. Поток событий `query` не выделяет эти пути, поэтому `session_diff` читает вызовы напрямую.
 
 **Остаются отдельными (обоснованно):**
 
 | тул | почему НЕ пресет |
 |---|---|
-| `find_file_edits` / `find_tool_calls` | запись несёт `session_title`/`session_date`/`assistant`/`input`, которых НЕТ в событии `query`; `find_tool_calls` дополнительно несёт per-record `is_error` (коррелированный исход tool-вызова) и `output` (коррелированное содержимое tool-result, с char-cap); воспроизвести их = заново читать сессию (не *тонкий* пресет, а второй парс поверх событий — строго медленнее) + потеря codex shell-redirect-правок. `intent` теперь воспроизводим (`with_intent`), но остальных полей — нет. SSOT богатой edit/tool-записи |
+| `find_file_edits` / `find_tool_calls` | запись несёт `session_title`/`session_date`/`assistant`/`input`, которых НЕТ в событии `query`; `find_tool_calls` дополнительно несёт per-record `is_error` (коррелированный исход tool-вызова) и `output` (коррелированное содержимое tool-result, с char-cap); воспроизвести их = заново читать сессию (не *тонкий* пресет, а второй парс поверх событий — строго медленнее) + потеря Codex/Antigravity shell-redirect-правок. `intent` теперь воспроизводим (`with_intent`), но остальных полей — нет. SSOT богатой edit/tool-записи |
 | `search_sessions` | session-гранулярный + BM25-сниппеты сессий; `query` event-гранулярный (turn/tool) → чистого 1:1 нет |
 | `detect-agent`/`detect-session` (CLI) | CLI печатает `source` агента и 6 режимов вывода (list/first/strict/self/fingerprint/`--json`/`--count`) + WARN-строку; дикт `detect_current` этого не даёт |
 

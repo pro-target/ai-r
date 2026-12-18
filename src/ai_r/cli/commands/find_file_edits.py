@@ -22,7 +22,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     ffe_p.add_argument(
         "path",
-        help="Substring matched against file_path / notebook_path / path fields in tool input.",
+        help="Substring matched against structured edit paths and shell redirect targets.",
     )
     ffe_p.add_argument(
         "--agent",

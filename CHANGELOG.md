@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `find_file_edits` and `session_diff` recover Antigravity `run_command`
+  writes and appends. The shared Codex and Antigravity scanner skips comments,
+  escaped operators and here-document bodies and recognizes quoted paths.
+
 - **`ai-r stats --with-tokens` no longer prints estimates as bare integers.**
   The human-readable table now flags folded totals that include
   estimated/unknown-usage sessions with a `~` suffix and a one-line legend, so

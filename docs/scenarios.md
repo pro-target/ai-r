@@ -544,8 +544,11 @@ projected to the legacy totals shape.
 
 ## `session_diff` (preset)
 
-Thin preset: `diff(query(edit|write, session=<uuid>, with_intent=true))` for non-codex; codex keeps
-the legacy shell-scan branch.
+Thin preset: `diff(query(edit|write, session=<uuid>, with_intent=true))` for structured edits.
+Codex and Antigravity use the shell-aware scan. For an isolated Antigravity
+history, run `pytest tests/test_antigravity_shell_edits.py`. Both search and
+diff must recover a write and an append for the same path and session, exclude
+mentions and a Pi namesake in another directory, and retain structured edits.
 
 <details>
 <summary>Show 3 scenarios (SDIFF-1…SDIFF-3)</summary>
