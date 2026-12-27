@@ -771,6 +771,31 @@ def test_cli_get_body_with_agent_flag(
     assert "not_found" in err_miss.lower()
 
 
+def test_cli_antigravity_counts_and_tool_result(fake_antigravity_brain_with_transcript, tmp_sessions_dir):
+    path = fake_antigravity_brain_with_transcript / ".system_generated/logs/transcript_full.jsonl"
+    records = [
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read", "id": "a"}]},
+        {"source": "MODEL", "type": "GENERIC", "content": "result"},
+        {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "status"},
+    ]
+    with path.open("a") as stream:
+        for record in records:
+            stream.write(json.dumps(record) + "\n")
+    env = {"AI_R_HOME": str(tmp_sessions_dir)}
+    rc, out, err = _run_inproc(["read", "ag-tools-1", "--agent", "antigravity", "--json"], env=env)
+    assert rc == 0, err
+    summary = json.loads(out)
+    assert summary["message_count"] == 5
+    assert summary["record_counts"] == {"messages": 3, "tool_results": 1, "system": 1, "other": 0}
+    from ai_r import mcp_server
+    assert mcp_server.read_session("ag-tools-1", agent="antigravity")["record_counts"] == summary["record_counts"]
+    from ai_r.events import query
+    call = query(agent="antigravity", session="ag-tools-1", type="tool_call")[0]
+    rc, out, err = _run_inproc(["get-body", call["id"], "--agent", "antigravity", "--tool-result"], env=env)
+    assert rc == 0, err
+    assert out.strip() == "result"
+
+
 def test_cli_get_body_invalid_agent_exits_2(tmp_sessions_dir: Path) -> None:
     rc, _out, err = _run_inproc(
         ["get-body", "--agent", "bogus", "sess_test-zc-1:0"],

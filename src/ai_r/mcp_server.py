@@ -421,6 +421,8 @@ def _session_summary(
         "models": list(session.models),
         "resume_command": resume_command(session),
     }
+    if "record_counts" in session.extra:
+        result["record_counts"] = session.extra["record_counts"]
     if now is not None:
         threshold = stall_seconds() if stale_sec is None else stale_sec
         recency = session_activity(session.date, now, threshold)
@@ -1985,7 +1987,9 @@ def quotes(
 ) -> dict[str, Any]:
     """User quotes of prior in-session content — the *quotes* preset.
 
-    Structured selections take priority. If the client supplies only text,
+    Structured selections take priority. Each selection retains its own
+    comment. Codex annotations also retain the shared request, even when
+    empty. If the client supplies only text,
     ``query`` scans supply user turns + assistant turns, the reviewed text is
     normalized (``_normalize_rendered_text``, reused from the plan-feedback
     anchorer) and :func:`difflib.SequenceMatcher` finds the longest verbatim
@@ -2976,8 +2980,12 @@ def get_body(
     redact: bool = True,
     include_thinking: bool = False,
     agent: Optional[str] = None,
+    tool_result: bool = False,
 ) -> dict[str, Any]:
     """Return the on-demand body for an event / plan ``id``.
+
+    For a tool call, return the input by default. Set ``tool_result=True`` to
+    read the uniquely linked output, with the same redaction and character cap.
 
     For a ``plan_event`` id: the full plan text and/or Codex ``steps``
     (bodies are deliberately kept off the event stream so callers pay for
@@ -3021,7 +3029,7 @@ def get_body(
                 )}
     return _get_body_core(
         id, shallow=shallow, max_chars=max_chars, redact=redact,
-        include_thinking=include_thinking, agent=agent,
+        include_thinking=include_thinking, agent=agent, tool_result=tool_result,
     )
 
 
