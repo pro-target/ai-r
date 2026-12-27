@@ -380,6 +380,7 @@ def _session_to_dict(session: Session) -> dict[str, Any]:
         "date": _iso(session.date),
         "message_count": session.message_count,
         "completeness": session.completeness,
+        **({"record_counts": extra["record_counts"]} if "record_counts" in extra else {}),
         # F2.2: ready-to-run CLI resume one-liner, None where no real
         # command exists (SSOT ai_r.resume; mirrors the MCP summary).
         "resume_command": _resume_command(session),

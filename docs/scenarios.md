@@ -39,12 +39,12 @@ Each scenario resolves to one of:
 
 ## Acceptance summary
 
-114 LLM-executed end-to-end scenarios validating the whole public surface on a real vault. Kept in English as language-neutral, executable test specs.
+115 LLM-executed end-to-end scenarios validating the whole public surface on a real vault. Kept in English as language-neutral, executable test specs.
 
 | Function | # scenarios | Headline pass criteria |
 |---|---|---|
 | [`query`](#query) | 15 | Facet filters return correct event shape (references, no body inlined — `text` is a ~160-char preview, a real cut flagged `text_truncated: true`, full body via `get_body`); `relative_to`+`direction` walk yields the true prev/next turn (cross-checked vs `read_session`); `text sort=relevance` is BM25-ranked; `tool_call` events carry an `is_error` outcome (cross-agent best-effort) without changing counts; every `tool_call` event carries a wrapper-aware `tool_kind` (`edit\|write\|read\|bash\|task\|skill\|mcp\|web\|other`) and — when the wrapper's input names the real actor — `tool_resolved` (subagent type under Task/Agent/spawn_agent, skill name under Skill/SlashCommand, `server:tool` under `mcp__*`; no signal → no field, never guessed), the `tool_kind` facet filters by it (unknown value fails loud) and the `tool` facet also matches resolved names; session-level `noise=exclude\|include\|only` drops/isolates subagent sessions before any message is read, an unknown mode fails loud; the `parent` facet scopes to a session's subagent subtree (transitive `parent_uuid` descendants, root excluded, per-agent; unknown uuid → honest empty) and the `group` facet scopes `plan_event`s to one plan-task `task_id` (non-plan events never match) — the former `kind` facet was removed as a duplicate of `noise` (`noise="exclude"`≡top-level, `noise="only"`≡subagents) and now fails loud pointing at `noise` (a fail-loud tombstone, so the transport never silently drops it into an unfiltered scan); session-level `project_dir` filter scopes events to one project (exact-or-descendant, path-boundary aware); the `session` facet accepts a single uuid OR a list of uuids — the union of those sessions' events in one call (duplicates collapse, an unknown uuid contributes nothing, an empty list or non-string item fails loud — never a silent full-corpus scan). |
-| [`get_body`](#get_body) | 6 | Body fetched on-demand by id (turn text / plan text / codex steps / a `tool_call` id → its full call `input` under `body`, the same payload `find_file_edits` references as `input_sha256`, reproducing its sha256/length); `shallow=true` on a draft id returns the task's **final** body + `dropped_drafts`; codex plan `steps`/`status` populated; a plan-feedback `ref` (`"<session>:pf<N>"`) resolves to the FULL raw plan response (type `plan_feedback`, redacted, capped), out-of-range/unknown refs are `not_found`. |
+| [`get_body`](#get_body) | 7 | Body fetched on-demand by id (turn text / plan text / codex steps / a `tool_call` id → its full call `input` under `body`, the same payload `find_file_edits` references as `input_sha256`, reproducing its sha256/length); `shallow=true` on a draft id returns the task's **final** body + `dropped_drafts`; codex plan `steps`/`status` populated; a plan-feedback `ref` (`"<session>:pf<N>"`) resolves to the FULL raw plan response (type `plan_feedback`, redacted, capped), out-of-range/unknown refs are `not_found`. |
 | [`aggregate`](#aggregate) | 6 | `sum(count) == len(rows)`; `rank_by=stats` order is `(-sessions,-edits,label)`; `kind_split=true` adds `kind_split_available`+`note`; empty rows → empty result, no crash; the `tokens` metric folds per-row `tokens` blocks into `{input, output, reasoning, cache_read, cache_write, total, exact, estimated, unknown}` — sums stay `null` when no row carried the field (never a fabricated 0) and `exact + estimated + unknown == len(rows)` always holds; `group_by="model"` over query rows buckets events by the producing model (rows without a model signal fold into the honest `"(unknown)"` bucket, never a guessed model). |
 | [`diff`](#diff) | 1 | Edit rows stitch into a per-file unified diff; bodies stay on-demand; the MCP response is size-bounded exactly like `session_diff` (shared cap, per-file `truncated_fields` + `output_truncated`). |
 | [`detect_current`](#detect_current) | 2 | Returns a sensible runtime identity (`session_id`/`agent`/`candidates`/`verified`); carries a process-`liveness` verdict (`fresh`/`paused`/`zombie`/`dead`, honest `null` without a pid signal — Claude only). |
@@ -236,7 +236,7 @@ after each write and compare with a fresh scan of the same database.
 Bodies are deliberately kept off the event stream; this verb fetches them on demand by id.
 
 <details>
-<summary>Show 6 scenarios (BODY-1…BODY-6)</summary>
+<summary>Show 7 scenarios (BODY-1…BODY-7)</summary>
 
 ### BODY-1 — turn text by id
 - **Function:** `get_body`
@@ -285,6 +285,14 @@ Bodies are deliberately kept off the event stream; this verb fetches them on dem
 - **Steps:** `mcp__ai-r__find_file_edits(path="widget.py")` → take `input_sha256`+`input_chars`; `mcp__ai-r__query(type="tool_call", session="<uuid>")` → take the edit event `id`; `mcp__ai-r__get_body(id="<id>", redact=false)`.
 - **Expected:** `{type:"tool_call(edit)", tool:"Edit", body:{…}}` — `body` is the full edit input; its JSON-canonical sha256 == the `input_sha256` and its length == the `input_chars` `find_file_edits` emitted; `max_chars` caps an over-long body (`body_truncated`); secrets in `body` are masked by default.
 - **Pass criteria:** GO when the returned `body` round-trips the `find_file_edits` reference (sha256 + length match) and is the input dict, NOT the tool name. Returning only the tool name is NO-GO.
+
+### BODY-7 — linked tool result and source counts
+
+Read an Antigravity session containing a call, its result and a system record.
+Check that `record_counts` sums to `message_count`. Compare the call input
+with the result of `get_body(id, tool_result=True)` and
+`ai-r get-body ID --tool-result --json`. Check the result against its source.
+Remove the link or duplicate the result and expect an explicit error.
 
 </details>
 

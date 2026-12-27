@@ -239,6 +239,14 @@ every agent's messages into one agent-neutral `Event` stream
 readers over that stream — `query` is the workhorse;
 a preset wires a fixed chain of base verbs, never a second engine.
 
+For a tool call, `events/plan.py` resolves the original call in its session.
+The optional result lookup requires a single call and a single result with
+the same non-empty tool ID. The default input and opt-in output share
+redaction and character limits. Antigravity classifies source records during
+its existing metadata scan. Its `record_counts` separates messages, results,
+system records and other entries. The legacy `message_count` remains the
+source record total.
+
 The **model dimension** rides on that same taxonomy, not beside it: parsers
 extract the producing model where the format records one (`Message.model`,
 rolled up per session as `Session.models`; Claude assistant

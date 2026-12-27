@@ -63,6 +63,29 @@ def test_tool_call_body_returns_full_input(
 # ---------------------------------------------------------------------------
 
 
+def test_get_body_tool_result_is_opt_in_and_requires_unique_link(fake_codex_session_with_tools, monkeypatch):
+    from ai_r import mcp_server
+    from ai_r.parsers import codex
+    import pytest
+
+    path = fake_codex_session_with_tools
+    event = _first_tool_call("codex-tools-1")
+    assert get_body(event["id"], tool_result=True)["error"] == "result_not_found"
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in lines[-2:]:
+        row["payload"]["call_id"] = "paired"
+    path.write_text("".join(json.dumps(row) + "\n" for row in lines))
+    monkeypatch.setattr(codex, "list_sessions", lambda: pytest.fail("unexpected inventory scan"))
+    assert get_body(event["id"])["body"] == "pytest"
+    result = mcp_server.get_body(event["id"], agent="codex", tool_result=True)
+    assert result["body"] == "5 passed"
+    assert result["tool_use_id"] == "paired"
+    assert result["is_error"] is False
+    assert get_body(event["id"], tool_result=True, max_chars=1)["body_truncated"]
+    path.write_text(path.read_text() + json.dumps(lines[-1]) + "\n")
+    assert get_body(event["id"], tool_result=True)["error"] == "ambiguous_result"
+
+
 def test_tool_call_body_matches_find_file_edits_reference(
     fake_claude_edit_session: str,
 ) -> None:

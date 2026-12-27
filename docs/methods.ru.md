@@ -145,6 +145,17 @@ ZCode `real_user`, `agent_runtime`, `system`. При отсутствии дан
 
 Редакция (F2.1) покрывает тела планов, цитаты, комментарии и сырые ответы. SSOT ядра: `ai_r.events.plan_feedback`.
 
+Для вызова инструмента `get_body(id, tool_result=True)` или
+`ai-r get-body ID --tool-result --json` возвращает результат в поле `body`,
+идентификатор `tool_use_id` и признак ошибки `is_error`. По умолчанию выдаются
+аргументы вызова. При отсутствии связи возвращается `result_not_found`, при
+повторе идентификатора — `ambiguous_result`. Маскирование выполняется до обрезки.
+
+Сводка Antigravity разделяет исходные записи в `record_counts` на сообщения
+(`messages`), результаты (`tool_results`), системные (`system`) и прочие
+(`other`). Поле `message_count` сохраняет общее число записей. При чтении
+результаты могут входить в соответствующие сообщения.
+
 ## Tool-вызовы под обёртками (`tool_kind` / `tool_resolved`)
 
 Каждый tool-вызов классифицируется с учётом обёрток (F3.1). Каждое событие `tool_call` (`query`) и каждая запись `find_tool_calls` несёт `tool_kind` — одно из `edit|write|read|bash|task|skill|mcp|web|other` — и, когда input обёртки называет реального исполнителя, `tool_resolved`: тип сабагента под spawn-обёрткой (Claude `Task`/`Agent` → `input.subagent_type`, OpenCode `task` → `subagent_type`, Codex `spawn_agent` → `agent_type`, Antigravity `invoke_subagent` → `TypeName`), имя скилла под Claude `Skill` (`input.skill`) / OpenCode `skill` (`input.name`) / `SlashCommand` (`input.command`, сведённый к голому токену команды), либо `"<server>:<tool>"` для имени Claude-стиля `mcp__<server>__<tool>`. Только честные per-agent сигналы: обёртка, чей input не несёт ключа с именем, не получает `tool_resolved` (никогда не угадывается); Codex/OpenCode/Pi пишут MCP-вызовы под голыми или склеенными подчёркиваниями именами без надёжного разделителя сервера, поэтому детекции `mcp` там нет. `query` принимает фасет `tool_kind` (точное совпадение, неизвестное значение падает громко), а фасет `tool` матчит и resolved-имена (`tool="commit"` находит SlashCommand, запустивший скилл `commit`); `tool_kind`/`tool_resolved` подняты в top-level поля события, поэтому `aggregate(group_by="tool_kind")` работает по query-rows напрямую. Обратная совместимость: `type` события сохраняет базовый подтип `tool_call(<sub>)` — счётчики и существующие фильтры не меняются; `tool_resolved` проходит emission-time редакцию F2.1. Kind `web` (включая `webview_browser` Antigravity и поднятый парсером сигнал Codex `web_search_call`) питает пресет `network`. SSOT `ai_r.events._common.resolve_tool` + `TOOL_KIND`.

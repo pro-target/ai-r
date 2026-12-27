@@ -146,6 +146,16 @@ By default `plan` returns everything a consumer needs to replay a plan-approval 
 
 Redaction (F2.1) covers plan bodies, quotes, comments and raw responses. Core SSOT: `ai_r.events.plan_feedback`.
 
+For a tool call, `get_body(id, tool_result=True)` or
+`ai-r get-body ID --tool-result --json` returns the linked result in `body`,
+with `tool_use_id` and `is_error`. The default returns the call input. Missing
+links return `result_not_found` and repeated IDs return `ambiguous_result`.
+Redaction runs before the character limit.
+
+Antigravity session summaries expose `record_counts` with `messages`,
+`tool_results`, `system` and `other`. The legacy `message_count` counts all
+source records. The projected message list can fold results into their calls.
+
 ## Tool calls under wrappers (`tool_kind` / `tool_resolved`)
 
 Every tool call is classified wrapper-aware (F3.1). Each `tool_call` event (`query`) and every `find_tool_calls` record carries `tool_kind` — one of `edit|write|read|bash|task|skill|mcp|web|other` — and, when a wrapper's input names the real actor, `tool_resolved`: the subagent type under a spawn wrapper (Claude `Task`/`Agent` → `input.subagent_type`, OpenCode `task` → `subagent_type`, Codex `spawn_agent` → `agent_type`, Antigravity `invoke_subagent` → `TypeName`), the skill name under Claude `Skill` (`input.skill`) / OpenCode `skill` (`input.name`) / `SlashCommand` (`input.command`, reduced to the bare command token), or `"<server>:<tool>"` for a Claude-style `mcp__<server>__<tool>` name. Honest per-agent signals only: a wrapper whose input carries no name key gets no `tool_resolved` (never guessed); Codex/OpenCode/Pi record MCP calls under bare or underscore-joined names with no reliable server delimiter, so no `mcp` detection there. `query` takes a `tool_kind` facet (exact match, unknown value fails loud) and the `tool` facet also matches resolved names (`tool="commit"` finds the SlashCommand that ran the `commit` skill); `tool_kind`/`tool_resolved` are hoisted to top-level event fields, so `aggregate(group_by="tool_kind")` works on query rows directly. Backward-compat: the event `type` keeps the base `tool_call(<sub>)` subtype — no counts or existing filters change; `tool_resolved` passes the F2.1 emission-time redaction. The `web` kind (including Antigravity `webview_browser` plus the Codex `web_search_call` rollout signal surfaced by the parser) feeds the `network` preset. SSOT `ai_r.events._common.resolve_tool` + `TOOL_KIND`.

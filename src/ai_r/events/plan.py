@@ -610,8 +610,8 @@ def _cap_body_fields(
 _FEEDBACK_ID_RE = re.compile(r"^(?P<sid>.+):pf(?P<ord>\d+)$")
 
 
-def _resolve_tool_use(event: Any, stream: Sequence[Any]) -> Optional[dict]:
-    """Return the raw ``tool_use`` dict that produced a ``tool_call`` event.
+def _resolve_tool_use(event: Any, stream: Sequence[Any]) -> Optional[tuple[dict, Sequence[Any]]]:
+    """Return the raw tool call and its session messages for result lookup.
 
     A single assistant message can host several tool calls, so the event id
     alone does not name the tool.  We recover the ordinal the same way
@@ -636,8 +636,9 @@ def _resolve_tool_use(event: Any, stream: Sequence[Any]) -> Optional[dict]:
     except (KeyError, ValueError):
         return None
     try:
+        session = parser.read_session(event.session_id)
         messages = cached_read_messages(
-            agent_name.value, parser, event.session_id
+            agent_name.value, parser, event.session_id, session_path=session.path
         )
     except (FileNotFoundError, ValueError, OSError):
         return None
@@ -652,7 +653,7 @@ def _resolve_tool_use(event: Any, stream: Sequence[Any]) -> Optional[dict]:
         if not isinstance(name, str) or not name:
             continue
         if seen == ordinal:
-            return tool
+            return tool, messages
         seen += 1
     return None
 
@@ -687,12 +688,30 @@ def _reread_thinking(event: Any) -> str:
     return thinking if isinstance(thinking, str) else ""
 
 
+def _linked_result(tool: dict, messages: Sequence[Any]) -> dict[str, Any]:
+    """Require a unique call and result in this session. Never infer a link by position."""
+    link = tool.get("tool_use_id")
+    if not isinstance(link, str) or not link.strip():
+        return {"error": "result_not_found"}
+    calls = sum(t.get("tool_use_id") == link for msg in messages for t in msg.tool_use
+                if isinstance(t, dict))
+    results = [t for msg in messages for t in msg.tool_result
+               if isinstance(t, dict) and t.get("tool_use_id") == link]
+    if calls != 1 or len(results) > 1:
+        return {"error": "ambiguous_result"}
+    if not results or "content" not in results[0]:
+        return {"error": "result_not_found"}
+    result = results[0]
+    return {"body": result["content"], "tool_use_id": link, "is_error": result.get("is_error")}
+
+
 def _tool_call_body(
     event: Any,
     stream: Sequence[Any],
     *,
     max_chars: int,
     redact: bool,
+    tool_result: bool,
 ) -> dict[str, Any]:
     """On-demand body for a ``tool_call`` event: the full call ``input``.
 
@@ -704,9 +723,11 @@ def _tool_call_body(
     canonical-JSON sha therefore round-trips).  Honours ``max_chars``
     (``body_truncated``) and emission-time ``redact`` like every other body.
     """
-    tool = _resolve_tool_use(event, stream)
+    resolved = _resolve_tool_use(event, stream)
     out: dict[str, Any] = {"id": event.id, "type": event.type}
-    if tool is None:
+    if resolved is None:
+        if tool_result:
+            return {"error": "result_not_found", "id": event.id}
         # Couldn't recover the raw call (unreadable session / drifted stream):
         # fall back to the event's tool name so the caller still gets a shape.
         # Redact the FULL text first, THEN cap (F2.1 order; defect #3) so a
@@ -714,8 +735,12 @@ def _tool_call_body(
         out["text"] = event.text
         out = _redact_body_fields(out, redact)
         return _cap_body_fields(out, max_chars, ("text",))
+    tool, messages = resolved
     out["tool"] = tool.get("name", "") or None
-    out["body"] = _coerce_tool_input(tool.get("input", ""))
+    if tool_result:
+        out.update(_linked_result(tool, messages))
+    else:
+        out["body"] = _coerce_tool_input(tool.get("input", ""))
     # Redact the FULL body first, THEN cap (F2.1 order; defect #3).
     out = _redact_body_fields(out, redact)
     return _cap_body_fields(out, max_chars, ("body",))

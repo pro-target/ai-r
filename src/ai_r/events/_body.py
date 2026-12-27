@@ -133,6 +133,7 @@ def get_body(
     max_chars: int = _BODY_CHARS_CAP,
     redact: bool = True,
     include_thinking: bool = False,
+    tool_result: bool = False,
     agent: Optional[str] = None,
 ) -> dict[str, Any]:
     """Return the on-demand body for an event / plan / plan-feedback id.
@@ -163,6 +164,8 @@ def get_body(
     if err is not None:
         return err
 
+    if tool_result and feedback_match:
+        return {"error": "invalid_argument", "message": "tool_result requires a tool call"}
     if feedback_match:
         try:
             ordinal = int(feedback_match.group("ord"))
@@ -183,9 +186,11 @@ def get_body(
 
     if event.type.startswith("tool_call"):
         return _tool_call_body(
-            event, stream, max_chars=max_chars, redact=redact
+            event, stream, max_chars=max_chars, redact=redact, tool_result=tool_result
         )
 
+    if tool_result:
+        return {"error": "invalid_argument", "message": "tool_result requires a tool call"}
     if event.type != "plan_event":
         out: dict[str, Any] = {"id": id, "type": event.type, "text": event.text}
         if include_thinking:

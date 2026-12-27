@@ -1145,6 +1145,7 @@ def _scan_brain(
     context_window_last: Optional[int] = None
     last_planner: Optional[dict] = None
     pending_tool_calls = 0
+    counts = {"messages": 0, "tool_results": 0, "system": 0, "other": 0}
 
     for record in records:
         content = record.get("content")
@@ -1168,6 +1169,15 @@ def _scan_brain(
         source = record.get("source", "")
         rtype = record.get("type", "")
         is_tool_res = isinstance(rtype, str) and rtype in _TOOL_RESULT_TYPES
+        if _is_system_error_record(record):
+            counts["system"] += 1
+        elif source == "MODEL" and is_tool_res:
+            counts["tool_results"] += 1
+        elif any(isinstance(value, str) and value.startswith(("USER", "MODEL"))
+                 for value in (source, rtype)):
+            counts["messages"] += 1
+        else:
+            counts["other"] += 1
         is_model_step = (
             (isinstance(source, str) and source.startswith("MODEL"))
             or (isinstance(rtype, str) and rtype.startswith("MODEL"))
@@ -1266,6 +1276,8 @@ def _scan_brain(
     kind = "subagent" if is_subagent else "agent"
 
     extra: Dict[str, Any] = {}
+    if records:
+        extra["record_counts"] = counts
     if meta.subagent_type:
         extra["subagent_type"] = meta.subagent_type
     if meta.spawn_depth is not None:
