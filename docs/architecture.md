@@ -157,6 +157,17 @@ Explicit database paths retain priority. ZCode user messages preserve the
 source in `extra.semantics` and normalize `real_user` to `human`, and
 `system` or `agent_runtime` to `harness`. Unknown event origins stay unset.
 
+### Session source diagnostics
+
+`parsers/_history.py` records JSONL losses during the existing scan and checks
+SQLite message and part rows with the history decoder. SQLite inventory reads
+payloads to validate them, including recovered OpenCode tails. Single-session
+checks restrict the query to the requested IDs. The CLI and MCP expose the
+same `Session.completeness` before pagination. The first full SQLite scan
+reads every payload. A bounded process-local cache reuses completed inventory
+checks for the same file and WAL. File replacement and uncheckpointed writes
+invalidate the cached checks.
+
 ### Search deadlines
 
 The CLI and MCP transport route session searches through
@@ -376,7 +387,9 @@ records adding an optional shared transport as the fix.
   `stateless_http` / `transport_security` kwargs +
   `TransportSecuritySettings`).
 - **Haystack cache correctness.** The warm-scan cache keys on
-  `(agent, uuid, mtime)`; on an mtime change the stale key is now **purged**
+  `(agent, uuid, source identity, mode)`. The identity includes device, inode,
+  size, modification and change times of the file and its SQLite WAL when present.
+  A changed identity evicts the stale key
   (one live version per session, no dead-key pileup / LRU thrash), and
   eviction is bounded by **both** entry count (`AI_R_HAYSTACK_CACHE_MAX`) and
   total characters (`AI_R_HAYSTACK_CACHE_CHARS_MAX`) so a long-lived shared
@@ -460,6 +473,20 @@ This ADR records the fix: repeat reads are now cached per process.
   within one run (5 walks → 1) but no cross-process persistence; the cold
   first touch remains one honest scan + parse by design (no background
   warmer: it would violate the nothing-runs-in-the-background contract).
+
+### UUID text searches
+
+`events/_uuid_index.py` reuses per-session candidates for a full UUID in
+`query(text=...)` without a session filter. The initial query still parses
+the sources. It indexes case-insensitive substrings, including overlaps in
+the full event text and tool arguments. A later search skips unchanged
+sessions with no match. It can reuse the last matching events for each
+session. Ordering, filters, limits, redaction and previews remain in `query`.
+
+Entries are local to the process. The LRU uses a 96 MiB estimated weight
+budget and skips oversized entries. A changed file, database WAL or
+Antigravity brain tree invalidates reuse. Interrupted reads do not populate
+the index. A fresh process or eviction requires a new scan.
 
 ### ADR: `query` Phase-2/3 facets — `parent`/`group` landed, `kind` removed
 

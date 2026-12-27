@@ -191,28 +191,35 @@ def _pooled_conn(db_path: str):
             cache = {}
             _conn_pool.conns = cache
 
+        from ._history import mark_interrupted, try_source_stamp
+        stamp = try_source_stamp(db_path)
         entry = cache.get(db_path)
         conn: Optional[sqlite3.Connection] = None
         if entry is not None:
-            cached_conn, opened_at = entry
-            if time.monotonic() - opened_at < _CONN_TTL_SEC:
+            cached_conn, opened_at, previous = entry
+            if stamp is not None and stamp == previous and time.monotonic() - opened_at < _CONN_TTL_SEC:
                 conn = cached_conn
 
         if conn is None:
             # Close + drop any stale cached entry, then (re)open.
             if db_path in cache:
-                old_conn, _ = cache.pop(db_path)
+                old_conn, _, _ = cache.pop(db_path)
                 _close_pooled(old_conn)
             conn = opencode._open_db(db_path)
             if conn is None:
+                mark_interrupted()
                 # Nothing to yield; let the caller's ``if conn is not
                 # None`` / exception handling deal with it.
                 raise _PoolOpenError(db_path)
-            cache[db_path] = (conn, time.monotonic())
+            if getattr(conn, "_ai_r_temp_path", None):
+                mark_interrupted()
+                stamp = None
+            cache[db_path] = (conn, time.monotonic(), stamp)
 
         try:
             yield conn
         except sqlite3.Error:
+            mark_interrupted()
             # A SQLite error mid-use likely means the cached conn is
             # bad — drop it so the next call reopens.
             cache.pop(db_path, None)

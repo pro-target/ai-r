@@ -133,6 +133,17 @@ class Session:
     launch_surface: Optional[str] = None
     models: Tuple[str, ...] = ()
     extra: dict = field(default_factory=dict, compare=False, repr=False)
+    # Source diagnostics are independent of pagination and text redaction.
+    completeness: dict = field(default_factory=lambda: {"status": "unknown"}, compare=False)
+
+    def after_read(self, messages: Optional[list], failed: bool) -> dict:
+        """Reconcile inventory with a full read before any output slicing."""
+        if failed and messages:
+            issues = {**self.completeness.get("issues", {}), "unavailable": 1}
+            return {**self.completeness, "status": "partial", "issues": issues}
+        if failed or (messages == [] and self.completeness["status"] == "complete"):
+            return {**self.completeness, "status": "unavailable", "issues": {"unavailable": 1}}
+        return self.completeness
 
 
 @dataclass(frozen=True)

@@ -37,6 +37,7 @@ from ._common import (
     fold_orphan_thinking,
     iter_jsonl_records,
 )
+from ._history import JsonlDiagnostics
 from .models import AgentName, Message, Session
 
 
@@ -142,11 +143,13 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
     first_user_text: Optional[str] = None
     session_name: Optional[str] = None
     message_count = 0
+    tool_results = 0
     # Unique assistant ``message.model`` values, in order of first
     # appearance → ``Session.models``.
     models: List[str] = []
 
-    for entry in iter_jsonl_records(jsonl_path):
+    diagnostics = JsonlDiagnostics()
+    for entry in iter_jsonl_records(jsonl_path, diagnostics=diagnostics):
         rec_type = entry.get("type")
         if rec_type == "session":
             if uuid is None and isinstance(entry.get("id"), str):
@@ -177,6 +180,8 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
+        if role == "toolResult":
+            tool_results += 1
         if role not in ("user", "assistant"):
             continue
         message_count += 1
@@ -225,6 +230,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         date=timestamp,
         path=str(jsonl_path),
         message_count=message_count,
+        completeness=diagnostics.completeness(message_count + tool_results),
         parent_uuid=parent_session,
         kind="subagent" if parent_session else "agent",
         # The session-header ``cwd`` is the project directory.  Pi has no

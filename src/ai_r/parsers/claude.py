@@ -102,6 +102,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ..redact import truncate_title
+from ._history import JsonlDiagnostics
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -507,7 +508,8 @@ def _scan_file(
     # whichever session emitted it, restoring >1-level hierarchy (#7-A).
     spawn_tool_use_ids: List[str] = []
 
-    for record in iter_jsonl_records(jsonl_path):
+    diagnostics = JsonlDiagnostics()
+    for record in iter_jsonl_records(jsonl_path, diagnostics=diagnostics):
         ts = _parse_iso_timestamp(record.get("timestamp", ""))
         if ts is not None:
             last_timestamp = ts
@@ -532,6 +534,9 @@ def _scan_file(
                     record_session_id = raw_sid.strip()
 
         rec_type = record.get("type")
+        if rec_type in ("user", "assistant") and not isinstance(record.get("message"), dict):
+            diagnostics.invalid_payload += 1
+            continue
         # Harvest spawn-edge ids: an assistant ``Task``/``Agent`` tool_use
         # block's ``id`` equals the ``toolUseId`` recorded in the spawned
         # child's ``.meta.json``.  Collected here (cheap, id-only) so the
@@ -657,6 +662,7 @@ def _scan_file(
         kind="subagent" if is_subagent else "agent",
         project_dir=project_dir,
         launch_surface="claude-cli",
+        completeness=diagnostics.completeness(message_count),
         models=tuple(models),
         extra=extra,
     )
@@ -830,6 +836,7 @@ def _session_from_desktop_meta(
         kind="agent",
         project_dir=cwd if isinstance(cwd, str) and cwd else None,
         launch_surface="claude-desktop",
+        completeness={"status": "metadata_only", "issues": {}, "compactions": 0},
         extra=extra,
     )
 

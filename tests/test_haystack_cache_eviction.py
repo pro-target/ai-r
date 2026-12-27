@@ -145,6 +145,19 @@ def test_char_sum_stays_consistent_under_churn() -> None:
 
 # --- mtime invalidation still correct end-to-end ---------------------------
 
+def test_interrupted_search_does_not_pin_empty_result(monkeypatch, tmp_path):
+    from ai_r.parsers._history import mark_interrupted
+
+    session = SimpleNamespace(uuid="s1", path=str(tmp_path))
+    def interrupted(_session):
+        mark_interrupted()
+        return [], False
+
+    monkeypatch.setattr(m, "_body_search_messages", interrupted)
+    assert m._get_cached_haystack(session, "claude") == ("", False)
+    assert not m._haystack_cache
+
+
 def test_get_cached_haystack_rebuilds_on_mtime_change(monkeypatch) -> None:
     """A HIT reuses; an mtime bump forces a rebuild AND drops the old key."""
     builds: list[str] = []

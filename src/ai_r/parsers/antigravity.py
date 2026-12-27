@@ -60,6 +60,7 @@ from ._common import (
     _parse_iso_timestamp,
     iter_jsonl_records,
 )
+from ._history import JsonlDiagnostics
 from .models import AgentName, Message, Session
 
 
@@ -1094,7 +1095,9 @@ def _extract_title_from_markdown(brain: Path) -> str:
     return ""
 
 
-def _select_primary_transcript(brain: Path) -> Tuple[Optional[Path], List[dict]]:
+def _select_primary_transcript(
+    brain: Path, diagnostics: Optional[JsonlDiagnostics] = None,
+) -> Tuple[Optional[Path], List[dict]]:
     """Return ``(path, records)`` for the highest-priority non-empty transcript."""
     first_existing: Optional[Path] = None
     for rel in _TRANSCRIPT_CANDIDATES:
@@ -1103,8 +1106,12 @@ def _select_primary_transcript(brain: Path) -> Tuple[Optional[Path], List[dict]]
             continue
         if first_existing is None:
             first_existing = tpath
-        records = list(iter_jsonl_records(tpath))
-        if records:
+        records = list(iter_jsonl_records(tpath, diagnostics=diagnostics))
+        if records and (diagnostics is None or any(
+            _antigravity_message_from_record(record, fallback_step_id=i) is not None
+            or (isinstance(record.get("type"), str) and record["type"] in _TOOL_RESULT_TYPES)
+            for i, record in enumerate(records)
+        )):
             return tpath, records
     return first_existing, []
 
@@ -1124,8 +1131,10 @@ def _scan_brain(
     if not brain.is_dir():
         return None
 
-    _, raw_records = _select_primary_transcript(brain)
+    diagnostics = JsonlDiagnostics()
+    transcript, raw_records = _select_primary_transcript(brain, diagnostics)
     records = _sort_records_by_step_index(raw_records)
+    overview = transcript == brain / _OVERVIEW
 
     title = ""
     count = len(records)
@@ -1230,7 +1239,7 @@ def _scan_brain(
         title = meta.title
 
     if not title:
-        if count == 0:
+        if count == 0 and transcript is None:
             return None
         title = "Untitled"
 
@@ -1271,6 +1280,10 @@ def _scan_brain(
         date=timestamp,
         path=str(brain),
         message_count=count,
+        completeness=(
+            diagnostics.completeness(count, overview=overview)
+            if transcript else {"status": "metadata_only", "issues": {}, "compactions": 0}
+        ),
         parent_uuid=parent_uuid,
         kind=kind,
         project_dir=meta.project_dir,

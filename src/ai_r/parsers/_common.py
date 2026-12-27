@@ -18,16 +18,17 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import logging
 import os
 import re
 import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Iterator, List, Mapping, Optional, Tuple
 
 from ..redact import truncate_title
+from ._history import JsonlDiagnostics, mark_interrupted, read_checked, source_stamp
+from ._history import sessions_scan_signature as _sessions_scan_signature
 from .models import Message, Session
 
 
@@ -64,24 +65,10 @@ MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024
 MAX_JSONL_TOTAL_BYTES = 1024 * 1024 * 1024
 
 
-@dataclasses.dataclass
-class _JsonlDiagnostics:
-    malformed: int = 0
-    non_object: int = 0
-    oversized: int = 0
-    total_limit: bool = False
-
-    def report(self) -> None:
-        if self.malformed or self.non_object or self.oversized or self.total_limit:
-            logging.getLogger(__name__).warning(
-                "JSONL read incomplete: malformed=%d non_object=%d oversized=%d total_limit=%s",
-                self.malformed, self.non_object, self.oversized, self.total_limit,
-            )
-
-
 def iter_jsonl_records(
     path: Path,
     *,
+    diagnostics: Optional[JsonlDiagnostics] = None,
     max_line_bytes: int = MAX_JSONL_LINE_BYTES,
     max_total_bytes: int = MAX_JSONL_TOTAL_BYTES,
     errors: str = "replace",
@@ -112,9 +99,11 @@ def iter_jsonl_records(
     ends) so callers keep whatever they collected — matching the prior
     per-parser ``except OSError`` behaviour.
     """
-    stats = _JsonlDiagnostics()
+    stats = diagnostics if diagnostics is not None else JsonlDiagnostics()
     try:
-        with path.open("r", encoding="utf-8", errors=errors) as fh:
+        # Distinguish invalid bytes from a literal replacement character.
+        decoder = "surrogateescape" if errors == "replace" and diagnostics is not None else errors
+        with path.open("r", encoding="utf-8", errors=decoder) as fh:
             remaining = max(0, max_total_bytes)
             pending = ""
             over_long = False  # current physical line already exceeded cap
@@ -122,8 +111,8 @@ def iter_jsonl_records(
                 chunk = fh.read(min(1024 * 1024, remaining + 1))
                 if not chunk:
                     break
-                stats.total_limit = len(chunk) > remaining
-                if stats.total_limit:
+                if len(chunk) > remaining:
+                    stats.total_limit = True
                     chunk = chunk[:remaining]
                 remaining -= len(chunk)
                 pending += chunk
@@ -162,21 +151,32 @@ def iter_jsonl_records(
             if pending and not over_long and not stats.total_limit:
                 yield from _parse_jsonl_line_str(pending, max_line_bytes, stats)
     except OSError:
+        stats.unavailable = True
+        mark_interrupted()
         return
     finally:
         stats.report()
 
 
-def _parse_jsonl_line_str(raw: str, max_line_bytes: int, stats: _JsonlDiagnostics) -> Iterator[dict]:
+def _parse_jsonl_line_str(raw: str, max_line_bytes: int, stats: JsonlDiagnostics) -> Iterator[dict]:
     """Parse one physical JSONL line into at most one ``dict`` record."""
     if len(raw) > max_line_bytes:
         stats.oversized += 1
         return
+    if not raw.isascii() and re.search(r"[\udc80-\udcff]", raw):
+        stats.invalid_encoding += 1
+        raw = raw.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
     line = raw.strip()
     if not line:
         return
     try:
         record = json.loads(line)
+        if "\\ud" in line or "\\uD" in line:
+            # Decode valid pairs first. Only isolated surrogates survive JSON decoding.
+            decoded = json.dumps(record, ensure_ascii=False)
+            if re.search(r"[\ud800-\udfff]", decoded):
+                stats.invalid_encoding += 1
+                record = json.loads(re.sub(r"[\ud800-\udfff]", "\ufffd", decoded))
     except (ValueError, RecursionError):
         # ValueError is the base of json.JSONDecodeError; also covers the
         # rare non-decode ValueError from json.loads.  RecursionError is
@@ -187,6 +187,9 @@ def _parse_jsonl_line_str(raw: str, max_line_bytes: int, stats: _JsonlDiagnostic
         stats.malformed += 1
         return
     if isinstance(record, dict):
+        stats.records += 1
+        if record.get("type") == "compaction" or record.get("subtype") == "compact_boundary":
+            stats.compactions += 1
         yield record
     else:
         stats.non_object += 1
@@ -538,42 +541,10 @@ _agent_sessions_cache: "dict[str, tuple[tuple, List[Session]]]" = {}
 _agent_sessions_cache_lock = threading.Lock()
 
 
-def _sessions_scan_signature(roots: Sequence[str]) -> Optional[tuple]:
-    """Stat-only change signature for the file trees under ``roots``.
-
-    Returns a hashable tuple of per-file ``(path, mtime_ns, size)`` entries
-    plus a ``(root, kind)`` presence marker per root (so a root appearing,
-    vanishing, or flipping dir/file changes the signature even when no file
-    entry does).  A file root (the OpenCode SQLite DB) is statted directly.
-    ``None`` when any stat fails — the caller must treat this round as
-    uncacheable rather than risk serving pinned-stale content.
-    """
-    entries: list[tuple] = []
-    try:
-        for root in sorted(roots):
-            if os.path.isfile(root):
-                st = os.stat(root)
-                entries.append((root, st.st_mtime_ns, st.st_size))
-                continue
-            if not os.path.isdir(root):
-                entries.append((root, "missing"))
-                continue
-            entries.append((root, "dir"))
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames.sort()
-                for name in sorted(filenames):
-                    path = os.path.join(dirpath, name)
-                    st = os.stat(path)
-                    entries.append((path, st.st_mtime_ns, st.st_size))
-    except OSError:
-        return None
-    return tuple(entries)
-
-
 def _cached_agent_sessions(agent_key: str, parser: Any) -> List[Session]:
     """Return ``parser.list_sessions()``, reusing the last scan when unchanged.
 
-    Invalidation is STAT-SIGNATURE based (per-file ``mtime_ns`` + ``size``,
+    Invalidation is STAT-SIGNATURE based (per-file identity including SQLite WAL,
     never directory mtimes — appending to a live session file changes the
     file but not its parent directory, which would freeze ``date`` /
     ``message_count`` for exactly the actively-running sessions).  Any
@@ -602,8 +573,8 @@ def _cached_agent_sessions(agent_key: str, parser: Any) -> List[Session]:
             cached = _agent_sessions_cache.get(agent_key)
             if cached is not None and cached[0] == signature:
                 return cached[1]
-    sessions = parser.list_sessions()
-    if signature is not None:
+    sessions, interrupted = read_checked(parser.list_sessions)
+    if signature is not None and not interrupted:
         with _agent_sessions_cache_lock:
             _agent_sessions_cache[agent_key] = (signature, sessions)
     return sessions
@@ -635,7 +606,7 @@ sessions_scan_signature = _sessions_scan_signature
 # unchanged session — exactly what ``get_body``/``query``/the plan
 # projections/``audit_brief`` do within one call batch — reuse the cached
 # parse, keyed by the session file's STAT IDENTITY
-# ``(agent, uuid, path, mtime_ns, size)``.  A live session being appended
+# ``(agent, uuid, path, source stamp)``.  A live session being appended
 # to changes ``mtime_ns``/``size`` → the key changes → fresh parse, so a HIT
 # is byte-identical to a MISS (the same invariant the ``mcp_server``
 # haystack cache uses; for OpenCode the shared SQLite DB bumps mtime on any
@@ -695,8 +666,7 @@ def _resolve_msg_cache_bytes_max(
 _MSG_CACHE_MAX = _resolve_msg_cache_max()
 _MSG_CACHE_BYTES_MAX = _resolve_msg_cache_bytes_max()
 
-# Keyed by ``(agent_key, uuid, path, mtime_ns, size)``; the value carries
-# the parsed messages plus the entry's SOURCE-byte weight for the byte cap.
+# Source identity and byte weight are sampled before reading.
 _msg_cache: "OrderedDict[tuple, Tuple[List[Message], int]]" = OrderedDict()
 _msg_cache_bytes = 0
 _msg_cache_lock = threading.Lock()
@@ -759,18 +729,23 @@ def cached_read_messages(
         # roots the walk could not sign): read directly, never guess a key.
         return parser.read_messages(uuid)
     try:
-        st = os.stat(path)
+        stamp = source_stamp(path)
     except OSError:
         # Unstattable source: fail open to a direct read (never pin stale).
         return parser.read_messages(uuid)
-    key = (agent_key, uuid, path, st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    key = (agent_key, uuid, path, stamp)
     with _msg_cache_lock:
         cached = _msg_cache.get(key)
         if cached is not None:
             _msg_cache.move_to_end(key)
             return cached[0]
     reader = getattr(parser, "read_resolved_messages", None)
-    messages = reader(resolved) if resolved is not None and reader else parser.read_messages(uuid)
+    if resolved is not None and reader:
+        messages, interrupted = read_checked(reader, resolved)
+    else:
+        messages, interrupted = read_checked(parser.read_messages, uuid)
+    if interrupted:
+        return messages
     global _msg_cache_bytes
     with _msg_cache_lock:
         racing = _msg_cache.get(key)
@@ -779,8 +754,9 @@ def cached_read_messages(
             # object identity per key — serve theirs, drop ours.
             _msg_cache.move_to_end(key)
             return racing[0]
-        _msg_cache[key] = (messages, st.st_size)
-        _msg_cache_bytes += st.st_size
+        size = stamp[0][2]
+        _msg_cache[key] = (messages, size)
+        _msg_cache_bytes += size
         _evict_msg_cache_locked()
     return messages
 

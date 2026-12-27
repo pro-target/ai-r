@@ -812,6 +812,7 @@ Cross-agent session inventory: newest-first, paginated, each summary self-descri
 <summary>Show 6 scenarios (LIST-1…LIST-6)</summary>
 
 ### LIST-1 — paginated, date-sorted, agent-filterable inventory
+- **Source check:** In an isolated copy, append an incomplete JSONL record or corrupt a SQLite part. Compare `completeness` for the affected ID in `list --json` and `read --json`. Expect `partial` with a loss counter, intact earlier messages, and no change to a neighboring session. A zero-length source and a metadata-only source have distinct statuses.
 - **Function:** `list_sessions`
 - **Goal:** Enumerate discoverable sessions without dumping the whole vault; each summary carries enough identity to drill in.
 - **Preconditions:** A vault with sessions from at least one agent. `[needs-real-vault]`.

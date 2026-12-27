@@ -107,6 +107,154 @@ def _make_parser(root: Path, calls: dict) -> SimpleNamespace:
 # --- (a) inventory cache: iter_events must not rescan a warm corpus ----------
 
 
+def test_uuid_search_reuses_events_and_rechecks_changed_sources(fake_codex_session, monkeypatch):
+    import json
+    from ai_r.events import query
+    from ai_r.parsers import codex
+
+    needle = "9f8f04e2-faee-4657-81d2-feb3c458cf0c"
+    original = fake_codex_session.read_text()
+    overlap = "11111111-2222-3333-4444-555555555555"
+    other = "55555555-6666-7777-8888-999999999999"
+    call = {"type": "response_item", "payload": {
+        "type": "function_call", "name": "exec", "call_id": "t",
+        "arguments": json.dumps({"command": "x" * 300 + needle.upper() + overlap + other[8:]})}}
+    fake_codex_session.write_text(original + json.dumps(call) + "\n")
+    first = query(agent="codex", text=needle)
+    assert len(first) == 1 and first[0]["text"] == "exec"
+    _common._msg_cache.clear()
+    _common._msg_cache_bytes = 0
+    read = codex.read_resolved_messages
+    calls = []
+
+    def counted(session):
+        calls.append(session.uuid)
+        return read(session)
+
+    monkeypatch.setattr(codex, "read_resolved_messages", counted)
+    assert query(agent="codex", text=needle.upper()) == first
+    assert not calls
+    assert query(agent="codex", text=other) == first
+    assert query(agent="codex", text=overlap) == first
+    calls.clear()
+    fake_codex_session.write_text(original)
+    assert query(agent="codex", text=needle) == []
+    assert calls == ["test-codex-1"]
+
+
+def test_uuid_search_sees_in_place_antigravity_edits(fake_antigravity_brain_with_transcript):
+    from ai_r.events import query
+
+    brain = fake_antigravity_brain_with_transcript
+    transcript = brain / ".system_generated/logs/transcript_full.jsonl"
+    needle = "b397f58a-f49d-4898-9893-4f8f22969823"
+    first = transcript.read_text().replace("Set up the lab", needle)
+    transcript.write_text(first)
+    assert query(agent="antigravity", text=needle)
+    before = transcript.stat()
+    transcript.write_text(first.replace(needle, "x" * len(needle)))
+    os.utime(transcript, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert not query(agent="antigravity", text=needle)
+
+
+def test_unreadable_plan_cannot_hide_messages_or_pin_a_miss(
+    fake_antigravity_brain_with_transcript, monkeypatch
+):
+    from ai_r.events import query
+
+    brain = fake_antigravity_brain_with_transcript
+    transcript = brain / ".system_generated/logs/transcript_full.jsonl"
+    needle = "d8984f6d-9eea-4cad-af3e-08d8bccb3f89"
+    transcript.write_text(transcript.read_text().replace("Set up the lab", needle))
+    plan = brain / "implementation_plan.md"
+    plan.write_bytes(b"\xff")
+    assert [row["type"] for row in query(agent="antigravity", text=needle)] == ["user_turn"]
+    plan.write_text("# " + needle)
+    read = Path.read_text
+
+    def fail_plan(path, *args, **kwargs):
+        if path == plan:
+            raise OSError("transient read failure")
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", fail_plan)
+        assert len(query(agent="antigravity", text=needle)) == 1
+    assert {row["type"] for row in query(agent="antigravity", text=needle)} == {"user_turn", "plan_event"}
+
+
+def test_escaped_surrogate_cannot_hide_adjacent_events(fake_codex_session):
+    import json
+    from ai_r.events import query
+    from ai_r.parsers import codex
+
+    needle = "666ee893-3909-410d-b419-1216b054d060"
+    lines = fake_codex_session.read_text().splitlines()
+    for i, text in enumerate((needle, "\ud800", needle + "😀"), 1):
+        record = json.loads(lines[1])
+        record["payload"]["content"][0]["text"] = text
+        lines.insert(i, json.dumps(record))
+    fake_codex_session.write_text("\n".join(lines) + "\n")
+    status = codex.read_session("test-codex-1").completeness
+    assert status["status"] == "partial" and status["issues"] == {"invalid_encoding": 1}
+    rows = query(agent="codex", text=needle)
+    assert [row["text"] for row in rows] == [needle, needle + "😀"]
+
+
+def test_uuid_plan_result_masks_copied_refs_on_each_read(fake_antigravity_brain_with_transcript):
+    from ai_r.events import query
+
+    needle = "92d5bc9d-8fd8-49dd-847a-18a9883a5d92"
+    secret = "gh" + "p_" + "x" * 36
+    plan = fake_antigravity_brain_with_transcript / "implementation_plan.md"
+    plan.write_text(f"# {needle} {secret}")
+    params = dict(agent="antigravity", text=needle, type="plan_event")
+    raw = query(**params, redact=False)
+    assert secret in str(raw)
+    assert secret not in str(query(**params))
+    assert query(**params, redact=False) == raw
+
+
+def test_uuid_query_matches_full_event_scan_across_six_agents(
+    fake_claude_session, fake_codex_session, fake_pi_session,
+    fake_antigravity_brain_with_transcript, fake_opencode_db, fake_zcode_db, monkeypatch
+):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from ai_r.events import query
+
+    needle = "783aab0b-4372-4a23-ade6-c2638c2fc108"
+    monkeypatch.setenv("OPENCODE_DB", str(fake_opencode_db))
+    for path in (fake_claude_session, fake_codex_session, fake_pi_session):
+        lines = path.read_text().splitlines()
+        for index, line in enumerate(lines):
+            row = json.loads(line)
+            payload = row.get("payload", row.get("message", {}))
+            if payload.get("role") == "user":
+                if isinstance(payload["content"], list):
+                    payload["content"][0]["text"] = needle
+                else:
+                    payload["content"] = needle
+                lines[index] = json.dumps(row)
+                break
+        path.write_text("\n".join(lines) + "\n")
+    transcript = fake_antigravity_brain_with_transcript / ".system_generated/logs/transcript_full.jsonl"
+    transcript.write_text(transcript.read_text().replace("Set up the lab", needle))
+    for path, mid in ((fake_opencode_db, "m-0"), (fake_zcode_db, "zc-m-0")):
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE part SET data=? WHERE message_id=?", (json.dumps({"type": "text", "text": needle}), mid))
+    full = [
+        e.id for e in iter_events()
+        if needle in (e.text or "").lower() or needle in (e.body or "").lower()
+    ]
+    first = query(text=needle)
+    assert {row["agent"] for row in first} == {"claude", "codex", "pi", "antigravity", "opencode", "zcode"}
+    assert sorted(row["id"] for row in first) == sorted(full)
+    assert query(text=needle.upper()) == first
+    assert query(text=needle, limit=2) == first[:2]
+
+
 def test_inventory_session_is_reused_for_body_search(fake_codex_session, monkeypatch):
     from ai_r.parsers import codex
     from ai_r.events import query
