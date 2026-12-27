@@ -174,7 +174,8 @@ session IDs, counts, model identifiers, diagnostic codes and a fingerprint
 of the database and WAL. Titles, paths and conversation text stay in the
 source. The first scan and any changed database require full validation.
 `parsers/_zcode_inventory.py` splits large databases into disjoint row ranges
-read by up to fourteen processes. It folds model IDs in message order and
+read by up to fourteen processes. Where supported, it requests file read-ahead
+while workers start. It folds model IDs in message order and
 attributes parts through their owning message. If the source changes during
 the scan or a worker fails, the serial reader takes over.
 `_local_index.py` shares the size limit, ownership checks, checksum and

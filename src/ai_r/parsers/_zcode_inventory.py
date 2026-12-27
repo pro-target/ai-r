@@ -112,6 +112,14 @@ def scan(db: sqlite3.Connection, path: str, stamp: tuple | None, sessions: list[
         if "sequence" not in {r[1] for r in db.execute("PRAGMA table_info(part)")}:
             return {}
         jobs = _jobs(db, path)
+        # Let the OS read ahead during worker startup. SQLite remains the
+        # sole reader of records, including changes in the WAL.
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
+            try:
+                with open(path, "rb") as source:
+                    os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_WILLNEED)
+            except OSError:
+                pass
         with ProcessPoolExecutor(max_workers=WORKERS, mp_context=multiprocessing.get_context("spawn")) as pool:
             batches = list(pool.map(_scan, jobs))
         if try_source_stamp(path) != stamp:
