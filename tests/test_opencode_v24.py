@@ -413,6 +413,18 @@ def mixed_v24_db(
     _parsers_common._msg_cache.clear()
 
 
+def test_uuid_search_follows_v2_part_changes(mixed_v24_db: Path) -> None:
+    needle = "7029cd79-b891-46b1-b0a9-8246e985af99"
+    assert not query(agent="opencode", text=needle)
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
+        db.execute("UPDATE session_part SET data=? WHERE message_id='m-asst' AND ordinal=0",
+                   (json.dumps({"type": "text", "text": needle}),))
+    assert [r["session_id"] for r in query(agent="opencode", text=needle)] == ["ses_v2_parent"]
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
+        db.execute("DELETE FROM session_part WHERE message_id='m-asst' AND ordinal=0")
+    assert not query(agent="opencode", text=needle)
+
+
 def test_list_sessions_dedups_with_v2_priority(mixed_v24_db: Path) -> None:
     sessions = opencode.list_sessions(override=str(mixed_v24_db))
     by_id = {s.uuid: s for s in sessions}

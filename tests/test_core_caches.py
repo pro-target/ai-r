@@ -157,6 +157,42 @@ def test_opencode_changed_db_does_not_rescan_other_roots(fake_opencode_db, monke
     assert [row["session_id"] for row in query(agent="opencode", text=needle)] == ["test-oc-1"]
 
 
+def test_opencode_uuid_search_rechecks_changed_parts_only(fake_opencode_db, monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from ai_r.events import query, _uuid_index
+    from ai_r.parsers import opencode
+
+    needle = "6492b334-31ca-4740-accf-c80caa66bc86"
+    monkeypatch.setenv("AI_R_UUID_INDEX_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("OPENCODE_DB", str(fake_opencode_db))
+    with closing(sqlite3.connect(fake_opencode_db)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("UPDATE session SET time_updated=time_updated+1")
+        db.commit()
+        assert not query(agent="opencode", text=needle)
+        db.execute("UPDATE part SET data=? WHERE message_id='m-0'",
+                   ('{"type":"text","text":"' + needle + '"}',))
+        db.commit()
+    _uuid_index._entries.clear()
+    _common._msg_cache.clear()
+    read = opencode.read_resolved_messages
+    scanned = []
+
+    def trace(session):
+        scanned.append(session.uuid)
+        return read(session)
+
+    monkeypatch.setattr(opencode, "read_resolved_messages", trace)
+    hits = query(agent="opencode", text=needle, limit=0)
+    assert [hit["session_id"] for hit in hits] == ["test-oc-1"]
+    assert scanned == ["test-oc-1"]
+    with closing(sqlite3.connect(fake_opencode_db)) as db, db:
+        db.execute("DELETE FROM part WHERE message_id='m-0'")
+    assert not query(agent="opencode", text=needle)
+    assert scanned == ["test-oc-1", "test-oc-1"]
+
+
 def test_damaged_index_is_rebuilt(fake_codex_session, monkeypatch, tmp_path):
     from ai_r.events import query
     from ai_r.events._uuid_store import Store, digest

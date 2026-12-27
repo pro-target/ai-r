@@ -103,6 +103,7 @@ from ._opencode_db import (
     _normalize_tokens,
     _pooled_conn,  # noqa: F401  re-export
     _stringify,
+    session_fingerprints,
 )
 from ._opencode_v2 import (
     has_table as _has_table,
@@ -501,6 +502,8 @@ def _v1_sessions_from_conn(
     legacy_sql: str,
     params: tuple = (),
     stamp: tuple | None = None,
+    *,
+    inspect_history: bool = True,
 ) -> List[Session]:
     """Read legacy ``session`` rows from ``conn``, skipping ``seen_ids``."""
     if not _has_table(conn, "session"):
@@ -522,6 +525,8 @@ def _v1_sessions_from_conn(
             message_count=int(count),
             models=_session_models(count_cursor, sid),
         ))
+    if not inspect_history:
+        return out
     return annotate_history(conn, out, scoped=True) if params else annotate_inventory(conn, out, stamp)
 
 
@@ -534,7 +539,7 @@ def list_sessions(
 
 
 def candidate_sessions(
-    skip: Callable[[str, tuple, set[str]], bool] | None,
+    skip: Callable[[str, tuple, dict[str, str]], set[str]] | None,
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
 ) -> List[Session]:
@@ -544,18 +549,36 @@ def candidate_sessions(
     for db_path, conn in _iter_dbs(base_dir, override):
         try:
             stamp = stamps.get(db_path)
+            candidates = None
             if skip and stamp and not getattr(conn, "_ai_r_temp_path", None):
                 ids = {row[0] for table in ("session_v2", "session") if _has_table(conn, table)
                        for row in conn.execute(f"SELECT id FROM {table}")}
-                if skip(db_path, stamp, ids - seen_ids):
-                    seen_ids.update(ids)
-                    continue
-            for s in annotate_inventory(conn, _v2_list_sessions(conn, db_path), stamp):
+                try:
+                    fingerprints = session_fingerprints(conn, ids - seen_ids)
+                except sqlite3.Error:
+                    # A readable older schema can lack columns used by the index.
+                    fingerprints = None
+                if fingerprints is not None and try_source_stamp(db_path) == stamp:
+                    seen_ids.update(skip(db_path, stamp, fingerprints))
+                    candidates = ids - seen_ids
+                    if not candidates:
+                        continue
+                else:
+                    mark_interrupted()
+            if candidates is not None and len(candidates) == 1:
+                item = _v2_read_session(conn, db_path, next(iter(candidates)))
+                v2 = [item] if item else []
+            else:
+                v2 = _v2_list_sessions(conn, db_path)
+            if skip is None:
+                annotate_inventory(conn, v2, stamp)
+            for s in v2:
                 if s.uuid not in seen_ids:
                     seen_ids.add(s.uuid)
                     sessions.append(s)
             sessions.extend(_v1_sessions_from_conn(
-                conn, db_path, seen_ids, _SELECT_ALL_SESSIONS, _SELECT_ALL_SESSIONS_LEGACY, stamp=stamp
+                conn, db_path, seen_ids, _SELECT_ALL_SESSIONS, _SELECT_ALL_SESSIONS_LEGACY,
+                stamp=stamp, inspect_history=skip is None,
             ))
         except sqlite3.Error:
             mark_interrupted()

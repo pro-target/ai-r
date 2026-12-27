@@ -495,7 +495,10 @@ The first plain UUID query prepares it. The next process reads matching
 events from their original sources. A damaged index is rebuilt.
 
 Codex validates files independently when the active rollout grows. OpenCode
-checks each database and WAL separately. A changed root or brain tree can require a full
+checks each database and WAL separately. After a change, it fingerprints the
+session, message and part rows for each session, including legacy tails.
+Legacy parts follow their owning message. Unchanged sessions with no match
+skip message decoding. A changed root or brain tree can require a full
 scan. Interrupted inventory or message reads cannot certify absence.
 An explicit inventory request uses the complete listing.
 

@@ -33,6 +33,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Iterable, Optional, Tuple
 
 from .models import Message
@@ -56,6 +57,44 @@ def _sqlite_text(raw: bytes) -> Optional[str]:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+def session_fingerprints(conn: sqlite3.Connection, ids: set[str]) -> dict[str, str]:
+    """Hash the rows used by both readers, including legacy tails and tool parts."""
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    hashes = {sid: sha256() for sid in ids}
+    queries = {
+        "session": "SELECT id,* FROM session ORDER BY id",
+        "session_v2": "SELECT id,* FROM session_v2 ORDER BY id",
+        "message": "SELECT session_id,id,time_created,time_updated,CAST(data AS BLOB) FROM message NOT INDEXED",
+        "part": "SELECT m.session_id,p.id,p.message_id,p.time_created,CAST(p.data AS BLOB) "
+                "FROM part p NOT INDEXED JOIN message m ON m.id=p.message_id",
+        "session_message": "SELECT session_id,id,type,seq,time_created,time_updated,CAST(data AS BLOB) "
+                           "FROM session_message NOT INDEXED",
+        "session_part": "SELECT session_id,message_id,ordinal,call_id,time_created,CAST(data AS BLOB) "
+                        "FROM session_part NOT INDEXED",
+    }
+    for table, sql in queries.items():
+        if table not in tables:
+            continue
+        if table in ("message", "session_message"):
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if "time_updated" not in columns:
+                sql = sql.replace(",time_updated,", ",")
+        # Storage order can change after VACUUM. A different order only causes
+        # a fresh parse, so the large part tables need no sorting.
+        for row in conn.execute(sql):
+            checksum = hashes.get(row[0])
+            if checksum is None:
+                continue
+            checksum.update(table.encode())
+            # Keep large JSON bodies out of repr() and never store them in the index.
+            checksum.update(repr(tuple(row[1:-1])).encode())
+            value = row[-1]
+            content = value if isinstance(value, bytes) else repr(value).encode()
+            checksum.update(len(content).to_bytes(8, "big"))
+            checksum.update(content)
+    return {sid: checksum.hexdigest() for sid, checksum in hashes.items()}
 
 
 def _json_or_none(blob: object) -> Optional[dict]:

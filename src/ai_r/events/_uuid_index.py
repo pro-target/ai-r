@@ -102,11 +102,19 @@ class SearchIndex:
         self.needle = needle
         self.store = Store(agent, parser.source_roots())
         self.records: dict[str, tuple[str, frozenset[str]]] = {}
+        self.db_keys: dict[tuple[str, str], tuple[tuple, str]] = {}
         self.complete = True
         self.partial_inventory = False
 
     def add(self, session: Session, stamp: tuple, ids: frozenset[str]) -> None:
-        key = digest((session.path, stamp, session.uuid))
+        if self.agent == "OPENCODE":
+            source = self.db_keys.get((session.path, session.uuid))
+            if source is None or source[0] != stamp:
+                self.complete = False
+                return
+            key = source[1]
+        else:
+            key = digest((session.path, stamp, session.uuid))
         self.records[key] = (session.uuid, ids)
 
     def sessions(self) -> list[Session]:
@@ -124,13 +132,17 @@ class SearchIndex:
                     pass
                 self.partial_inventory = False
                 self.records.clear()
-        if self.agent == "OPENCODE" and store.records:
-            def skip_db(path: str, stamp: tuple, sids: set[str]) -> bool:
-                keys = [digest((path, stamp, sid)) for sid in sids]
-                if any(key not in store.records or self.needle in store.records[key][1] for key in keys):
-                    return False
-                self.records.update((key, store.records[key]) for key in keys)
-                return True
+        if self.agent == "OPENCODE":
+            def skip_db(path: str, stamp: tuple, fingerprints: dict[str, str]) -> set[str]:
+                excluded = set()
+                for sid, fingerprint in fingerprints.items():
+                    key = digest((path, fingerprint, sid))
+                    self.db_keys[path, sid] = (stamp, key)
+                    record = store.records.get(key)
+                    if record and self.needle not in record[1]:
+                        self.records[key] = record
+                        excluded.add(sid)
+                return excluded
 
             self.partial_inventory = True
             sessions, interrupted = read_checked(self.parser.candidate_sessions, skip_db)

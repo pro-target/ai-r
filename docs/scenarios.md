@@ -85,7 +85,9 @@ fetched on demand via `get_body(id)`.
 
 For a full UUID, compare an unscoped `query(text=uuid, limit=0)` with the next
 process on the same sources. Check event IDs and order, including UUIDs inside
-long tool arguments. Add and remove a mention, then repeat the query.
+long tool arguments. Add and remove a mention in one OpenCode message part
+without changing the session timestamp. Repeat the query in a new process
+after each write and compare with a fresh scan of the same database.
 
 <details>
 <summary>Show 16 scenarios (QRY-1…QRY-16)</summary>
