@@ -7,6 +7,25 @@ import pytest
 from ai_r.parsers import zcode
 
 
+@pytest.mark.parametrize("output,expected", [("", "[1308] quota"), ("partial", "partial")])
+def test_error_result_with_empty_output(fake_zcode_db, output, expected):
+    from ai_r.events import get_body, query
+
+    sid = "sess_test-zc-2-sub"
+    part = {"type": "tool", "tool": "Bash", "callID": "quota-call",
+            "state": {"status": "error", "input": {"command": "test"},
+                      "output": output, "error": "[1308] quota"}}
+    with sqlite3.connect(fake_zcode_db) as db:
+        db.execute(
+            "INSERT INTO part SELECT 'err-part',id,session_id,time_created,time_updated,?,1 "
+            "FROM message WHERE session_id=?", (json.dumps(part), sid))
+    event, = query(agent="zcode", session=sid, type="tool_call")
+    result = get_body(event["id"], agent="zcode", tool_result=True)
+    assert result["body"] == expected
+    assert result["is_error"] is True
+    assert result["tool_use_id"] == "quota-call"
+
+
 @pytest.mark.parametrize(("windows", "expected"), [
     ([("tail", 163, "abc"), ("tail", 164, "bcd")], "abcd"),
     ([("tail", 111, "abc"), ("delta", 114, "d"), ("tail", 113, "cde"),

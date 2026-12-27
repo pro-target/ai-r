@@ -295,6 +295,17 @@ Check that `record_counts` sums to `message_count`. Compare the call input
 with the result of `get_body(id, tool_result=True)` and
 `ai-r get-body ID --tool-result --json`. Check the result against its source.
 Remove the link or duplicate the result and expect an explicit error.
+Repeat a user step at index zero with the same tool in each run. Check the
+message order and retrieve each result separately. Reverse two explicitly
+identified results and verify their call IDs. For calls A and B, send an
+unnamed result followed by a result for A. Check that B gets the first result.
+Replace both IDs with A and check for an ambiguous result and a pending
+response. Give the first result an object instead of a string ID. Verify
+that the reader reports a partial source and still returns A's result.
+Check an unanswered call embedded in message content. The summary should
+report it as pending. Compare `stop_reason` for a terminal HTTP 429 error and a
+peer notice containing the same text. For a failed ZCode call with empty
+output, check the recorded error text and `is_error`.
 
 </details>
 

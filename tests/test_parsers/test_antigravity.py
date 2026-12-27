@@ -719,6 +719,182 @@ def test_fallback_3_subagents_json_in_parent_brain(tmp_sessions_dir: Path) -> No
 # ---------------------------------------------------------------------------
 
 
+def test_restarted_steps_keep_order_and_distinct_results(tmp_sessions_dir: Path) -> None:
+    from ai_r.events import get_body, query
+
+    uid = "ag-restarted"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    records = []
+    for label in ("before", "after"):
+        records.extend([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": label},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+             "tool_calls": [{"name": "read_file", "args": {"path": label}}]},
+            {"step_index": 2, "type": "GENERIC", "source": "MODEL", "content": label + " result"},
+        ])
+    _write_jsonl_lines(path, records)
+    messages = antigravity.read_messages(uid)
+    assert [m.role for m in messages] == ["user", "assistant", "user", "assistant"]
+    assert [m.text for m in messages[::2]] == ["before", "after"]
+    calls = query(agent="antigravity", session=uid, type="tool_call", limit=0)
+    assert len(calls) == 2
+    results = [get_body(e["id"], agent="antigravity", tool_result=True) for e in calls]
+    assert [r["body"] for r in results] == ["before result", "after result"]
+    assert results[0]["tool_use_id"] != results[1]["tool_use_id"]
+
+
+@pytest.mark.parametrize(("zero_time", "expected"), [
+    (None, ["before", "zero"]),
+    ("2026-08-04T09:00:00Z", ["zero", "before"]),
+])
+def test_late_user_zero_after_partial_run(tmp_sessions_dir, zero_time, expected):
+    uid = "ag-partial-restart"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    records = []
+    for index, label, ts in [(3, "before", "2026-08-04T10:00:00Z"), (0, "zero", zero_time)]:
+        records.extend([
+            {"step_index": index, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+             "content": label, "created_at": ts},
+            {"step_index": index + 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+             "tool_calls": [{"name": "read"}]},
+            {"step_index": index + 2, "type": "GENERIC", "source": "MODEL", "content": label},
+        ])
+    _write_jsonl_lines(path, records)
+    messages = antigravity.read_messages(uid)
+    assert [m.text for m in messages if m.role == "user"] == expected
+    assert [m.tool_result[0]["content"] for m in messages if m.role == "assistant"] == expected
+
+
+def test_explicit_result_ids_take_priority_over_arrival_order(tmp_sessions_dir: Path) -> None:
+    from ai_r.events import get_body, query
+
+    uid = "ag-explicit-links"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    records = [
+        {"step_index": 0, "type": "PLANNER_RESPONSE", "source": "MODEL",
+         "tool_calls": [{"name": "first", "id": "a"}, {"name": "second", "id": "b"}]},
+        {"step_index": 1, "type": "GENERIC", "source": "MODEL", "tool_use_id": "b", "content": "B"},
+        {"step_index": 2, "type": "GENERIC", "source": "MODEL", "tool_use_id": "unknown", "content": "other"},
+        {"step_index": 3, "type": "GENERIC", "source": "MODEL", "tool_use_id": "a", "content": "A"},
+    ]
+    _write_jsonl_lines(path, records)
+    assistant, orphan = antigravity.read_messages(uid)
+    assert {r["tool_use_id"]: r["content"] for r in assistant.tool_result} == {"a": "A", "b": "B"}
+    assert orphan.role == "tool"
+    assert orphan.tool_result[0]["content"] == "other"
+    assert orphan.tool_result[0]["tool_use_id"] == "unknown"
+    _write_jsonl_lines(path, records + [{**records[-1], "step_index": 4}])
+    first = query(agent="antigravity", session=uid, type="tool_call")[0]
+    assert get_body(first["id"], agent="antigravity", tool_result=True)["error"] == "ambiguous_result"
+
+
+def test_early_anonymous_result_leaves_explicit_call_available(tmp_sessions_dir: Path) -> None:
+    from ai_r.events import get_body, query
+
+    uid = "ag-mixed-links"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    _write_jsonl_lines(path, [
+        {"type": "PLANNER_RESPONSE", "source": "MODEL",
+         "tool_calls": [{"name": "first", "id": "a"}, {"name": "second", "id": "b"}]},
+        {"type": "GENERIC", "source": "MODEL", "content": "B"},
+        {"type": "GENERIC", "source": "MODEL", "tool_use_id": "a", "content": "A"},
+    ])
+    calls = query(agent="antigravity", session=uid, type="tool_call", limit=0)
+    results = [get_body(c["id"], agent="antigravity", tool_result=True) for c in calls]
+    assert [(r.get("tool_use_id"), r.get("body")) for r in results] == [("a", "A"), ("b", "B")]
+    assert [r["content"] for r in antigravity.read_messages(uid)[0].tool_result] == ["B", "A"]
+
+
+@pytest.mark.parametrize(("ids", "links", "expected"), [
+    (["a"], ["unknown"], "running"),
+    (["a", "b"], ["a", "a"], "running"),
+    (["a"], ["a", "a"], "running"),
+    (["a", "b"], ["b", "a"], "completed"),
+    (["a", "b"], [None, "a"], "completed"),
+])
+def test_completion_requires_unique_tool_results(tmp_sessions_dir, ids, links, expected):
+    from ai_r.cli.shared import _session_to_dict
+    from ai_r.mcp_server import read_session
+
+    uid = "ag-result-status"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    records = [{"type": "PLANNER_RESPONSE", "source": "MODEL",
+                "tool_calls": [{"name": "read", "id": i} for i in ids]}]
+    records.extend({"type": "GENERIC", "source": "MODEL", "tool_use_id": i, "content": str(i)}
+                   for i in links)
+    _write_jsonl_lines(path, records)
+    assert _session_to_dict(antigravity.read_session(uid))["stop_reason"] == expected
+    assert read_session(uid, agent="antigravity")["stop_reason"] == expected
+
+
+@pytest.mark.parametrize("shape", ["list", "dict", "record"])
+def test_pending_content_tool_call_matches_event_view(tmp_sessions_dir, shape):
+    from ai_r.events import get_body, query
+    from ai_r.mcp_server import read_session
+
+    uid = "ag-content-call"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    call = {"type": "tool_use", "name": "read", "id": "a"}
+    planner = ({"source": "MODEL", **call} if shape == "record" else
+               {"type": "PLANNER_RESPONSE", "source": "MODEL", "content": [call] if shape == "list" else call})
+    for results, reason in [([], "running"), ([{"type": "GENERIC", "source": "MODEL",
+                                               "tool_use_id": "a", "content": "A"}], "completed")]:
+        _write_jsonl_lines(path, [planner, *results])
+        event, = query(agent="antigravity", session=uid, type="tool_call", limit=0)
+        body = get_body(event["id"], agent="antigravity", tool_result=True)
+        assert (body.get("body") if results else body.get("error")) == ("A" if results else "result_not_found")
+        assert antigravity.read_session(uid).extra["stop_reason"] == reason
+        assert read_session(uid, agent="antigravity")["stop_reason"] == reason
+
+
+@pytest.mark.parametrize("invalid_calls", [{}, "read", 1, 0, [None]])
+def test_invalid_tool_calls_do_not_hide_valid_siblings(tmp_sessions_dir, invalid_calls):
+    from ai_r.events import get_body, query
+    from ai_r.mcp_server import read_session
+
+    uid = "ag-malformed-calls"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    _write_jsonl_lines(path, [
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "tool_calls": invalid_calls,
+         "content": [{"type": "tool_use", "name": "read", "id": "a"}]},
+        {"type": "GENERIC", "source": "MODEL", "tool_use_id": "a", "content": "A"},
+    ])
+    event, = query(agent="antigravity", session=uid, type="tool_call", limit=0)
+    assert get_body(event["id"], agent="antigravity", tool_result=True)["body"] == "A"
+    summary = read_session(uid, agent="antigravity")
+    assert summary["stop_reason"] == "running"
+    assert summary["completeness"]["status"] == "partial"
+    assert summary["completeness"]["issues"]["invalid_payload"] == 1
+
+
+def test_malformed_result_id_keeps_body_unattached(tmp_sessions_dir):
+    from ai_r.events import get_body, query
+
+    uid = "ag-invalid-link"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    _write_jsonl_lines(path, [
+        {"type": "PLANNER_RESPONSE", "source": "MODEL",
+         "tool_calls": [{"name": "read", "id": "a"}, {"name": "read", "id": "c"}]},
+        {"type": "GENERIC", "source": "MODEL", "tool_use_id": {"id": "b"}, "content": "B"},
+        {"type": "GENERIC", "source": "MODEL", "tool_use_id": "c", "content": "C"},
+    ])
+    first, last = query(agent="antigravity", session=uid, type="tool_call", limit=0)
+    assert get_body(first["id"], agent="antigravity", tool_result=True).get("error") == "result_not_found"
+    assert get_body(last["id"], agent="antigravity", tool_result=True)["body"] == "C"
+    assert antigravity.read_messages(uid)[1].tool_result[0]["content"] == "B"
+    session = antigravity.read_session(uid)
+    assert session.extra["stop_reason"] == "running"
+    assert session.completeness["issues"] == {"invalid_payload": 1}
+
+
 def test_non_monotonic_step_index_and_tool_correlation(tmp_sessions_dir: Path) -> None:
     uid = "ag-corr-1"
     transcript = (
