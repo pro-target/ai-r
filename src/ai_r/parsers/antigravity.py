@@ -835,44 +835,29 @@ def _load_brain_meta(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_brain_roots(
-    base_dir: Optional[str] = None,
-) -> List[Path]:
-    """Return the list of brain roots to scan, in priority order.
-
-    When ``base_dir`` is supplied, it is treated as a single brain
-    directory and returned as-is.  Otherwise we look at the four known
-    installations under ``$AI_R_HOME/.gemini`` (if set) or ``~/.gemini``.
-    """
+def _candidate_brain_roots(base_dir: Optional[str]) -> List[Path]:
     if base_dir:
         return [Path(base_dir).expanduser()]
+    home = Path(os.environ.get("AI_R_HOME") or "~").expanduser()
+    return [home / ".gemini" / name / "brain" for name in _ROOT_NAMES]
 
-    env_home = os.environ.get("AI_R_HOME")
-    if env_home:
-        root = Path(env_home).expanduser() / ".gemini"
-    else:
-        root = Path("~/.gemini").expanduser()
 
-    roots = [root / name / "brain" for name in _ROOT_NAMES]
-    return [r for r in roots if r.is_dir()]
+def _resolve_brain_roots(base_dir: Optional[str] = None) -> List[Path]:
+    """Scan existing installations in priority order or use the requested root."""
+    roots = _candidate_brain_roots(base_dir)
+    return roots if base_dir else [r for r in roots if r.is_dir()]
 
 
 def source_roots(base_dir: Optional[str] = None) -> List[str]:
-    """Candidate brain root(s) for Antigravity sessions (may not exist).
-
-    Unlike :func:`_resolve_brain_roots` (which filters to existing dirs so
-    the scanner never walks a missing tree), this returns the *candidate*
-    locations unfiltered — :mod:`ai_r.diagnostics` needs the paths that
-    were looked at even when none of them exist.
-    """
-    if base_dir:
-        return [str(Path(base_dir).expanduser())]
-    env_home = os.environ.get("AI_R_HOME")
-    if env_home:
-        root = Path(env_home).expanduser() / ".gemini"
-    else:
-        root = Path("~/.gemini").expanduser()
-    return [str(root / name / "brain") for name in _ROOT_NAMES]
+    """Sources affecting session inventory, including duplicate selection."""
+    roots = _candidate_brain_roots(base_dir)
+    paths = [str(root) for root in roots]
+    for root in roots:
+        if root.name == "brain" and root.is_dir():
+            # A sibling .db or .pb can change which transcript wins without
+            # changing the brain itself. Summaries can change its metadata.
+            paths.extend(str(root.parent / name) for name in ("conversations", "conversation_summaries.db"))
+    return paths
 
 
 def _launch_surface_for_brain(brain: Path) -> Optional[str]:

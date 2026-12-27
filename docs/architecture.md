@@ -173,12 +173,15 @@ ZCode also reuses a completed inventory across processes. The private
 session IDs, counts, model identifiers, diagnostic codes and a fingerprint
 of the database and WAL. Titles, paths and conversation text stay in the
 source. The first scan and any changed database require full validation.
-`parsers/_zcode_inventory.py` splits large databases into disjoint row ranges
+`parsers/_zcode_inventory.py` decodes model IDs with the same JSON reader as
+single-session reads. It splits large databases into disjoint row ranges
 read by up to fourteen processes. Where supported, it requests file read-ahead
-while workers start. It folds model IDs in message order and
-attributes parts through their owning message. If the source changes during
-the scan or a worker fails, the serial reader takes over.
-`_local_index.py` shares the size limit, ownership checks, checksum and
+while workers start. Each worker retains the first occurrence of each model
+per session in its range. The merge orders them by timestamp and message ID.
+Parts belong to the session of their owning message. A missing primary key,
+an unusable message ID, a source change during the scan or a worker failure
+selects the serial reader. `_local_index.py` validates the inventory format
+and generation, and shares the size limit, ownership checks, checksum and
 atomic replacement with the UUID index.
 
 ### Search deadlines
@@ -506,8 +509,24 @@ This ADR records the fix: repeat reads are now cached per process.
   cheap dict touch; the scan/parse runs outside it; a concurrent
   double-parse of the same content is harmless (last writer wins, both
   fresh), and one object identity per key is served afterwards.
-- **Boundaries.** Inventory and message caches are per-process. The UUID
-  membership index below is prepared on demand by a foreground query.
+- **Boundaries.** The shared in-memory caches live in one process. Directory
+  links below a source root disable reuse when the signature walk cannot
+  verify their descendants. ZCode inventory and UUID membership also have
+  separate, versioned disk indexes.
+
+### Edit statistics
+
+`_edit_scan.py` supplies the time bounds and resolved Claude sources used
+by `find_file_edits.py` and `session_stats.py`. Duplicate Claude IDs resolve
+to the same file as an individual read. Across agents, the session key
+includes both agent and ID.
+
+`_stats_edits.py` folds uncapped edit records into counts and distinct
+intent ordinals. For a Claude-only scan, regrouping in one process can
+reuse one bounded result under the same inventory generation, date bounds
+and path filter. A change during the scan allows one retry. Interrupted
+reads and unverified inventories cannot populate this cache. The cached
+facts contain no transcript bodies or intent text.
 
 ### UUID text searches
 
@@ -524,18 +543,31 @@ fingerprints and a checksum. Files are private, replaced atomically and
 limited to 32 MiB each. The index lives under `~/.cache/ai-r/uuid-index`
 (relative to `AI_R_HOME` when set), or in `AI_R_UUID_INDEX_DIR`.
 The first plain UUID query prepares it. The next process reads matching
-events from their original sources. A damaged index is rebuilt.
+events from their original sources. A damaged index is rebuilt. Each
+parser has its own extraction version, so a change in searchable fields
+can invalidate one agent's memberships independently.
 
 Unscoped UUID searches check Codex and OpenCode inventories concurrently.
 The event reader still emits the agents in their original order.
 Codex skips unchanged non-matches by file fingerprint before reading the
 header. It validates changed files independently when the active rollout grows.
-OpenCode keeps a fingerprint map per database in the same private index directory.
-The database and its nonempty WAL must match before reuse. After a change, it fingerprints the
-session, message and part rows for each session, including legacy tails.
-Legacy parts follow their owning message. Unchanged sessions with no match
-skip message decoding. A changed root or brain tree can require a full
-scan. Interrupted inventory or message reads cannot certify absence.
+OpenCode and ZCode keep separate fingerprint maps per database in the
+private index directory. A matching database and WAL generation permits
+reuse. After a write, the reader hashes the source rows for each session,
+including SQLite value types, before skipping unchanged non-matches.
+The hash follows message ownership for legacy parts and includes ZCode
+part order and tool usage. OpenCode also covers legacy tails.
+Large ZCode stores hash message and part rows in fixed ranges. Workers
+return only per-session digests. The reader combines them in range order,
+retries serially on worker failure and checks that the database and WAL
+remained stable before using the exclusions. Nonstandard
+ownership comparisons can require a full read. An unreadable JSON row
+keeps its session eligible for retry while other verified memberships
+remain reusable. After canonical source selection,
+unchanged non-matches can skip message decoding even when another transcript
+changes. Antigravity includes sibling conversation metadata in the source
+signature because it can change which copy wins. Interrupted inventory
+or message reads cannot certify absence.
 An explicit inventory request uses the complete listing.
 
 ### ADR: `query` Phase-2/3 facets — `parent`/`group` landed, `kind` removed

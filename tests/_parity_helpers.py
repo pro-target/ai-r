@@ -15,10 +15,11 @@ means a future flag change in ``session_stats`` can't split the two again.
 """
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Dict, List, Optional
 
 from ai_r.find_file_edits import find_file_edits
-from ai_r.parsers import PARSERS, target_agents
+from ai_r.parsers import AgentName, PARSERS, target_agents
 from ai_r.session_stats import group_key
 
 
@@ -35,12 +36,12 @@ def session_rows(agent: Optional[str] = None) -> List[Dict[str, Any]]:
     edits = find_file_edits(
         path="/", agent=agent, limit=0, redact=False, size_caps=False
     )
-    by: Dict[str, Dict[str, Any]] = {}
+    by: Dict[tuple[str, str], Dict[str, Any]] = {}
     for r in edits["records"]:
         u = r.get("session_uuid")
         if not u:
             continue
-        b = by.setdefault(u, {"edits": 0, "intents": set()})
+        b = by.setdefault((r["agent"], u), {"edits": 0, "intents": set()})
         b["edits"] += 1
         it = r.get("intent")
         if isinstance(it, str) and it.strip():
@@ -48,10 +49,16 @@ def session_rows(agent: Optional[str] = None) -> List[Dict[str, Any]]:
 
     rows: List[Dict[str, Any]] = []
     for agent_name in target_agents(agent):
-        for s in PARSERS[agent_name].list_sessions():
-            e = by.get(s.uuid, {"edits": 0, "intents": set()})
+        parser = PARSERS[agent_name]
+        sessions = parser.list_sessions()
+        counts = Counter(s.uuid for s in sessions)
+        for s in sessions:
+            if agent_name is AgentName.CLAUDE and counts[s.uuid] > 1:
+                if parser.read_session(s.uuid).path != s.path:
+                    continue
+            e = by.get((s.agent.value.lower(), s.uuid), {"edits": 0, "intents": set()})
             rows.append({
-                "session_uuid": s.uuid,
+                "session_uuid": f"{s.agent.value}:{s.uuid}",
                 "agent": group_key(s, "agent"),
                 "dir": group_key(s, "dir"),
                 "date": group_key(s, "date"),

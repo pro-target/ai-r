@@ -38,12 +38,12 @@ deterministic, read-only, pure-stdlib (no new dependencies).
 
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
 from ai_r.events.aggregate import aggregate as _aggregate
-from ai_r.find_file_edits import find_file_edits
-from ai_r.parsers import PARSERS, Session, cached_list_sessions, iso, target_agents
+from ai_r._edit_scan import canonical_claude_sessions, edit_query_bounds, to_utc_aware
+from ai_r._stats_edits import edit_counts, live_project_dirs
+from ai_r.parsers import AgentName, PARSERS, Session, cached_list_sessions, claude, iso, target_agents
 from ai_r.tokens import session_tokens as _session_tokens
 
 __all__ = [
@@ -299,7 +299,8 @@ def session_stats(
         since: Optional ISO 8601 lower bound (inclusive).  Applied to the
             *session date* for the inventory and forwarded to
             :func:`find_file_edits` for the edit/intent enrichment.
-        until: Optional ISO 8601 upper bound (inclusive), same semantics.
+        until: Inclusive ISO 8601 upper bound. A YYYY-MM-DD date covers
+            the entire UTC day for sessions and their edits.
         group_by: One of :data:`GROUP_BY` — ``"agent"`` (default), ``"dir"``,
             ``"date"`` or ``"kind"``.
         top: How many top groups to include in ``groups``.  ``0`` = all.
@@ -389,47 +390,16 @@ def session_stats(
             f"{token_scan_limit!r}"
         )
 
-    # ``find_file_edits`` is the canonical validator for agent/since/until.
-    # Run it first so an invalid bound or agent raises the same ValueError
-    # the rest of the package surfaces — and so we reuse (not re-parse) the
-    # edit stream for enrichment.
-    edits = find_file_edits(
-        path=edit_path,
-        agent=agent,
-        since=since,
-        until=until,
-        limit=0,
-        # Internal call — only *counts* are derived from the records (no
-        # text is emitted), and redaction could merge two distinct raw
-        # intents under one masked string (an intents-count drift): keep
-        # the fold on raw data.  ``size_caps`` off for the same reason —
-        # a capped intent could merge with another, and a byte budget must
-        # never drop records from a count.
-        redact=False,
-        size_caps=False,
+    targets = target_agents(agent)
+    since_dt, until_dt = edit_query_bounds(edit_path, since, until)
+    # A bare date includes the entire calendar day for sessions and edits.
+    if until_dt is not None and until and until.strip() == until_dt.date().isoformat():
+        until_dt = until_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        until = until_dt.isoformat()
+    edits_by_session, claude_inventory = edit_counts(
+        (agent, since, until, edit_path),
+        reuse_claude=targets == [AgentName.CLAUDE] and PARSERS[AgentName.CLAUDE] is claude,
     )
-
-    # Edit enrichment, keyed by session uuid: edit count + distinct intents.
-    edits_by_session: Dict[str, Dict[str, Any]] = defaultdict(
-        lambda: {"edits": 0, "intents": set()}
-    )
-    for r in edits["records"]:
-        uuid = r.get("session_uuid")
-        if not uuid:
-            continue
-        bucket = edits_by_session[uuid]
-        bucket["edits"] += 1
-        intent = r.get("intent")
-        if intent and isinstance(intent, str) and intent.strip():
-            bucket["intents"].add(intent.strip())
-
-    # Session inventory spine.  ``since``/``until`` were already validated by
-    # find_file_edits above; reuse its parsed bounds via re-parse here is
-    # unnecessary — we compare ISO strings lexicographically on the date
-    # prefix, which is correct for the inclusive day-level filtering callers
-    # expect and keeps this module dependency-light.
-    since_s = (since or "").strip() or None
-    until_s = (until or "").strip() or None
 
     # Build one row per inventoried session (after the since/until filter),
     # carrying the exact fields the rollup folds: group label under EVERY
@@ -446,28 +416,32 @@ def session_stats(
     # is read.
     session_rows: list[dict[str, Any]] = []
     matched_sessions: list[Session] = []
-    for agent_name in target_agents(agent):
+    for agent_name in targets:
         parser = PARSERS[agent_name]
-        for session in parser.list_sessions():
-            stamp = iso(session.date) if session.date is not None else None
-            # Inclusive ISO-string bound filter on the session date.  Bounds
-            # may be a full timestamp or a bare date; lexicographic compare on
-            # the ISO string is monotonic so it is safe for either form.
-            if since_s is not None and (stamp is None or stamp < since_s):
+        if parser is claude:
+            sessions = claude_inventory if claude_inventory is not None else cached_list_sessions(agent_name, parser)
+            inventory = canonical_claude_sessions(sessions)
+            if group_by == "dir":
+                inventory = live_project_dirs(inventory)
+        else:
+            inventory = iter(parser.list_sessions())
+        for session in inventory:
+            stamp = to_utc_aware(session.date)
+            if since_dt is not None and (stamp is None or stamp < since_dt):
                 continue
-            if until_s is not None and (stamp is None or stamp[: len(until_s)] > until_s):
+            if until_dt is not None and (stamp is None or stamp > until_dt):
                 continue
 
-            enrich = edits_by_session.get(session.uuid)
+            enrich = edits_by_session.get((agent_name.value.lower(), session.uuid))
             row: dict[str, Any] = {
-                "session_uuid": session.uuid,
+                "session_uuid": f"{agent_name.value}:{session.uuid}",
                 "agent": group_key(session, "agent"),
                 "dir": group_key(session, "dir"),
                 "date": group_key(session, "date"),
                 "kind": group_key(session, "kind"),
                 "model": group_key(session, "model"),
-                "edits": enrich["edits"] if enrich is not None else 0,
-                "intents": sorted(enrich["intents"]) if enrich is not None else [],
+                "edits": enrich[0] if enrich is not None else 0,
+                "intents": sorted(enrich[1]) if enrich is not None else [],
                 "messages": int(getattr(session, "message_count", 0) or 0),
             }
             session_rows.append(row)
@@ -481,8 +455,8 @@ def session_stats(
         matched = len(matched_sessions)
         scoped = bool(
             (agent and str(agent).strip())
-            or since_s is not None
-            or until_s is not None
+            or since_dt is not None
+            or until_dt is not None
         )
         # Fail-loud refusal: an UNSCOPED scan over more sessions than the
         # limit is the multi-hour hang.  Return a structured, self-explaining

@@ -66,7 +66,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ._common import (
     _is_valid_uuid,
@@ -83,9 +83,11 @@ from ._opencode_db import _RowLoss, _json_or_none, _sqlite_text
 from ..redact import truncate_title
 from ._history import (
     JsonlDiagnostics, annotate_history, annotate_inventory, cached_zcode_counts,
-    mark_interrupted, try_source_stamp, zcode_counts_and_models, store_zcode_inventory,
+    mark_interrupted, try_source_stamp, store_zcode_inventory,
 )
 from . import _zcode_inventory
+from ._zcode_inventory import SELECT_MESSAGE_DATA as _SELECT_MESSAGE_DATA, message_model as _message_model
+from ._zcode_inventory import session_models as _session_models, zcode_counts_and_models
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -274,10 +276,6 @@ def _session_select(conn: sqlite3.Connection) -> str:
 
 
 _SELECT_MESSAGE_COUNT = "SELECT COUNT(*) FROM message WHERE session_id = ?"
-_SELECT_MESSAGE_DATA = (
-    "SELECT data FROM message WHERE session_id = ? "
-    "ORDER BY time_created, id"
-)
 # Order: message rows by time (``sequence`` correlates with it and old rows
 # may NULL it), then parts by time with the per-message ``sequence`` ordinal
 # as the tie-breaker — multi-part messages share one millisecond.
@@ -346,29 +344,6 @@ def _row_to_session(
         launch_surface=None,
         extra=extra,
     )
-
-
-def _message_model(message_data: Optional[dict]) -> Optional[str]:
-    """The assistant row's ``modelId``, or ``None`` without signal."""
-    if not isinstance(message_data, dict):
-        return None
-    model = message_data.get("modelId")
-    if isinstance(model, str) and model.strip():
-        return model.strip()
-    return None
-
-
-def _session_models(cursor: sqlite3.Cursor, sid: str) -> Tuple[str, ...]:
-    """Unique assistant ``modelId`` values for one session, in order."""
-    models: List[str] = []
-    for (blob,) in cursor.execute(_SELECT_MESSAGE_DATA, (sid,)):
-        data = _json_or_none(blob)
-        if data is None or data.get("role") != "assistant":
-            continue
-        model = _message_model(data)
-        if model is not None and model not in models:
-            models.append(model)
-    return tuple(models)
 
 
 def _normalize_tokens(tokens: object) -> Optional[dict]:
@@ -1193,6 +1168,15 @@ def list_sessions(
     override: Optional[str] = None,
 ) -> List[Session]:
     """Return every ZCode session: DB registry first, rollout files second."""
+    return candidate_sessions(None, base_dir, override)
+
+
+def candidate_sessions(
+    skip: Callable[[str, tuple, dict[str, str]], set[str]] | None,
+    base_dir: Optional[str] = None,
+    override: Optional[str] = None,
+) -> List[Session]:
+    """Read the registry in canonical order, optionally skipping verified UUID non-matches."""
     sessions: List[Session] = []
     seen: set = set()
     for db_path in _resolve_db_paths(base_dir, override):
@@ -1202,10 +1186,14 @@ def list_sessions(
             continue
         try:
             conn.row_factory = sqlite3.Row
-            list_cursor = conn.cursor()
             count_cursor = conn.cursor()
-            rows = list_cursor.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
+            rows = conn.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
             subagent_meta = _subagent_meta_map()
+            if skip is not None and stamp is not None:
+                candidates = _zcode_inventory.candidate_rows(conn, db_path, stamp, rows, seen, skip)
+                if candidates is not None:
+                    sessions.extend(_row_to_session(row, db_path, subagent_meta) for row in candidates)
+                    continue
             cached = cached_zcode_counts(db_path, stamp)
             if stamp is not None and not cached:
                 summaries = [_row_to_session(row, db_path, subagent_meta) for row in rows]

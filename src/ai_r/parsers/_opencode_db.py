@@ -34,8 +34,9 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
-from typing import Iterable, Optional, Tuple
+from typing import Callable, Iterable, Optional, Tuple
 
+from .._local_index import digest, load_index, save_index, uuid_index_dir
 from .models import Message
 
 _EPOCH_ZERO = datetime.fromtimestamp(0, tz=timezone.utc)
@@ -59,43 +60,104 @@ def _sqlite_text(raw: bytes) -> Optional[str]:
         return None
 
 
+def _check_session_keys(conn: sqlite3.Connection, tables: tuple[str, ...]) -> None:
+    # Dictionary membership must agree with SQLite's WHERE session_id = ?.
+    # Other affinities can coerce IDs and collations can equate distinct text.
+    for table in tables:
+        schema = conn.execute("SELECT sql FROM sqlite_master WHERE name=? COLLATE NOCASE", (table,)).fetchone()
+        if schema is None:
+            continue
+        columns = conn.execute(f"PRAGMA table_info({table})")
+        if (not isinstance(schema[0], str) or "COLLATE" in schema[0].upper()
+                or not any(r[1].lower() == "session_id" and r[2].upper() == "TEXT" for r in columns)):
+            raise sqlite3.DatabaseError("nonstandard session ID comparison")
+
+
 def session_fingerprints(conn: sqlite3.Connection, ids: set[str]) -> dict[str, str]:
     """Hash the rows used by both readers, including legacy tails and tool parts."""
     conn.execute("PRAGMA mmap_size=2147418112")
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    hashes = {sid: sha256() for sid in ids}
+    _check_session_keys(conn, ("message", "session_message", "session_part"))
+    tables = {row[0].lower() for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     queries = {
         "session": "SELECT id,* FROM session ORDER BY id",
         "session_v2": "SELECT id,* FROM session_v2 ORDER BY id",
-        "message": "SELECT session_id,id,time_created,time_updated,CAST(data AS BLOB) FROM message NOT INDEXED",
-        "part": "SELECT m.session_id,p.id,p.message_id,p.time_created,CAST(p.data AS BLOB) "
-                "FROM part p NOT INDEXED JOIN message m ON m.id=p.message_id",
-        "session_message": "SELECT session_id,id,type,seq,time_created,time_updated,CAST(data AS BLOB) "
+        "message": "SELECT session_id,id,time_created,time_updated,typeof(data),CAST(data AS BLOB) FROM message NOT INDEXED",
+        "part": "SELECT m.session_id,p.id,p.message_id,p.time_created,typeof(p.data),CAST(p.data AS BLOB) "
+                "FROM part p NOT INDEXED JOIN message m ON p.message_id=m.id",
+        "session_message": "SELECT session_id,id,type,seq,time_created,time_updated,typeof(data),CAST(data AS BLOB) "
                            "FROM session_message NOT INDEXED",
-        "session_part": "SELECT session_id,message_id,ordinal,call_id,time_created,CAST(data AS BLOB) "
+        "session_part": "SELECT session_id,message_id,ordinal,call_id,time_created,typeof(data),CAST(data AS BLOB) "
                         "FROM session_part NOT INDEXED",
     }
+    return _hash_session_rows(conn, ids, {name: sql for name, sql in queries.items() if name in tables})
+
+
+def _hash_session_rows(conn: sqlite3.Connection, ids: set[str], queries: dict[str, str]) -> dict[str, str]:
+    hashes = {sid: sha256() for sid in ids}
     for table, sql in queries.items():
-        if table not in tables:
-            continue
         if table in ("message", "session_message"):
             columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             if "time_updated" not in columns:
                 sql = sql.replace(",time_updated,", ",")
         # Storage order can change after VACUUM. A different order only causes
         # a fresh parse, so the large part tables need no sorting.
-        for row in conn.execute(sql):
-            checksum = hashes.get(row[0])
-            if checksum is None:
-                continue
-            checksum.update(table.encode())
-            # Keep large JSON bodies out of repr() and never store them in the index.
-            checksum.update(repr(tuple(row[1:-1])).encode())
-            value = row[-1]
-            content = value if isinstance(value, bytes) else repr(value).encode()
-            checksum.update(len(content).to_bytes(8, "big"))
-            checksum.update(content)
+        _update_row_hashes(hashes, table, conn.execute(sql))
     return {sid: checksum.hexdigest() for sid, checksum in hashes.items()}
+
+
+def _update_row_hashes(hashes, table: str, rows: sqlite3.Cursor, *, collect: bool = False) -> None:
+    tag = table.encode()
+    for row in rows:
+        checksum = hashes.get(row[0])
+        if checksum is None:
+            if not collect or not isinstance(row[0], str):
+                continue
+            checksum = hashes[row[0]] = sha256()
+        checksum.update(tag)
+        checksum.update(repr(tuple(row[1:-1])).encode())
+        value = row[-1]
+        content = value if isinstance(value, bytes) else repr(value).encode()
+        checksum.update(len(content).to_bytes(8, "big"))
+        checksum.update(content)
+
+
+def verified_exclusions(
+    conn: sqlite3.Connection, path: str, stamp: tuple, ids: set[str], seen: set[str], namespace: str,
+    reader: Callable[[sqlite3.Connection, set[str]], dict[str, str]],
+    skip: Callable[[str, tuple, dict[str, str]], set[str]],
+) -> set[str] | None:
+    """Discard non-matches only after resolving their current database and owner."""
+    from ._history import mark_interrupted, try_source_stamp
+
+    try:
+        fingerprints = database_fingerprints(conn, path, stamp, ids, namespace, reader)
+    except sqlite3.Error:
+        # A readable nonstandard schema can still use the ordinary reader.
+        return None
+    if try_source_stamp(path) != stamp:
+        mark_interrupted()
+        return None
+    return skip(path, stamp, {sid: fingerprints[sid] for sid in ids - seen})
+
+
+def database_fingerprints(
+    conn: sqlite3.Connection, path: str, stamp: tuple, ids: set[str], namespace: str,
+    reader: Callable[[sqlite3.Connection, set[str]], dict[str, str]],
+) -> dict[str, str]:
+    """Reuse per-session hashes only for a verified database and WAL generation."""
+    from ._history import try_source_stamp
+
+    cache = uuid_index_dir() / (digest((namespace, 2, path)) + ".json")
+    version = digest(stamp)
+    stored = load_index(cache)
+    if isinstance(stored, list) and len(stored) == 2 and stored[0] == version:
+        rows = stored[1]
+        if isinstance(rows, dict) and rows.keys() == ids and all(isinstance(v, str) for v in rows.values()):
+            return rows
+    fingerprints = reader(conn, ids)
+    if try_source_stamp(path) == stamp:
+        save_index(cache, [version, fingerprints])
+    return fingerprints
 
 
 def _json_or_none(blob: object) -> Optional[dict]:
@@ -136,6 +198,9 @@ class _RowLoss:
 
     def report(self, agent: str) -> None:
         if self.messages or self.parts:
+            from ._history import mark_interrupted
+
+            mark_interrupted()
             logging.getLogger(__name__).warning(
                 "%s SQLite read incomplete: messages=%d parts=%d", agent, self.messages, self.parts
             )

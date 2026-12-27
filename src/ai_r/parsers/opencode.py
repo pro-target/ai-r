@@ -85,7 +85,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from .._local_index import digest, load_index, save_index, uuid_index_dir
 
 # Connection-pool plumbing lives in ._opencode_db; the *behavioural* DB
 # layer (lock retry, /tmp-copy fallback, orphan sweeper, path discovery)
@@ -105,6 +104,7 @@ from ._opencode_db import (
     _normalize_tokens,
     _pooled_conn,  # noqa: F401  re-export
     _stringify,
+    verified_exclusions,
     session_fingerprints,
 )
 from ._opencode_v2 import (
@@ -540,23 +540,6 @@ def list_sessions(
     return candidate_sessions(None, base_dir, override)
 
 
-def _database_fingerprints(
-    conn: sqlite3.Connection, path: str, stamp: tuple, ids: set[str]
-) -> dict[str, str]:
-    """Reuse a verified database independently of other OpenCode installations."""
-    cache = uuid_index_dir() / (digest(("opencode-fingerprints", 1, path)) + ".json")
-    version = digest(stamp)
-    stored = load_index(cache)
-    if isinstance(stored, list) and len(stored) == 2 and stored[0] == version:
-        rows = stored[1]
-        if isinstance(rows, dict) and rows.keys() == ids and all(isinstance(v, str) for v in rows.values()):
-            return rows
-    fingerprints = session_fingerprints(conn, ids)
-    if try_source_stamp(path) == stamp:
-        save_index(cache, [version, fingerprints])
-    return fingerprints
-
-
 def candidate_sessions(
     skip: Callable[[str, tuple, dict[str, str]], set[str]] | None,
     base_dir: Optional[str] = None,
@@ -572,18 +555,14 @@ def candidate_sessions(
             if skip and stamp and not getattr(conn, "_ai_r_temp_path", None):
                 ids = {row[0] for table in ("session_v2", "session") if _has_table(conn, table)
                        for row in conn.execute(f"SELECT id FROM {table}")}
-                try:
-                    fingerprints = _database_fingerprints(conn, db_path, stamp, ids)
-                except sqlite3.Error:
-                    # A readable older schema can lack columns used by the index.
-                    fingerprints = None
-                if fingerprints is not None and try_source_stamp(db_path) == stamp:
-                    seen_ids.update(skip(db_path, stamp, {sid: fingerprints[sid] for sid in ids - seen_ids}))
+                excluded = verified_exclusions(
+                    conn, db_path, stamp, ids, seen_ids, "opencode-fingerprints", session_fingerprints, skip,
+                )
+                if excluded is not None:
+                    seen_ids.update(excluded)
                     candidates = ids - seen_ids
                     if not candidates:
                         continue
-                else:
-                    mark_interrupted()
             if candidates is not None and len(candidates) == 1:
                 item = _v2_read_session(conn, db_path, next(iter(candidates)))
                 v2 = [item] if item else []
