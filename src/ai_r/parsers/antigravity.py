@@ -60,7 +60,7 @@ from ._common import (
     _parse_iso_timestamp,
     iter_jsonl_records,
 )
-from ._history import JsonlDiagnostics
+from ._history import JsonlDiagnostics, mark_interrupted
 from .models import AgentName, Message, Session
 
 
@@ -1311,6 +1311,7 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
         try:
             brains = sorted(root.iterdir(), key=lambda p: p.name)
         except OSError:
+            mark_interrupted()
             continue
         for brain in brains:
             if not brain.is_dir():

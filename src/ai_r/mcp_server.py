@@ -2792,6 +2792,7 @@ def query(
             parent=parent,
             group=group,
             scanned_sessions_out=None if direct else scanned_sessions,
+            _allow_partial_inventory=True,
             redact=redact,
             redactions_out=redactions,
             semantic_out=semantic_info,
@@ -2817,8 +2818,10 @@ def query(
     if semantic_info:
         result["semantic"] = semantic_info
     if not events:
-        if direct:
+        if direct or len(scanned_sessions) < len(_target_agents(agent)):
             for target in _target_agents(agent):
+                if target.value.lower() in scanned_sessions:
+                    continue
                 try:
                     scanned_sessions[target.value.lower()] = _cached_agent_sessions(
                         target.value, _PARSERS[target]

@@ -43,7 +43,7 @@ from ai_r.events._common import (
     classify_tool,
     resolve_tool,
 )
-from ai_r.events._uuid_index import matching_events
+from ai_r.events._uuid_index import SearchIndex, matching_events
 
 
 # --- plan signals (INTERNAL, agent-specific normalization) ----------------
@@ -1144,8 +1144,11 @@ def iter_events(
             )
             continue
         agent_lc = agent_name.value.lower()
-        sessions = _cached_agent_sessions(agent_name.value, parser)
-        if scanned_sessions_out is not None:
+        index = None
+        if _uuid_text and wanted_sessions is None and not parent and not project_dir and noise == "include":
+            index = SearchIndex(agent_name.value, parser, _uuid_text)
+        sessions = index.sessions() if index else _cached_agent_sessions(agent_name.value, parser)
+        if scanned_sessions_out is not None and not (index and index.partial_inventory):
             scanned_sessions_out[agent_lc] = sessions
         # ``parent`` subtree closure is per-agent (parent_uuid never crosses
         # agents), computed once from this agent's session list.
@@ -1184,11 +1187,15 @@ def iter_events(
 
             try:
                 if _uuid_text and wanted_sessions is None:
-                    yield from matching_events(sess, _uuid_text, load_events)
+                    yield from matching_events(sess, _uuid_text, load_events, index)
                 else:
                     yield from load_events()
             except (FileNotFoundError, ValueError, OSError):
+                if index:
+                    index.complete = False
                 continue
+        if index:
+            index.finish()
 
 
 # ``Message`` is re-exported so downstream modules that build the enrichment

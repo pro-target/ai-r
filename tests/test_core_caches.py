@@ -107,6 +107,111 @@ def _make_parser(root: Path, calls: dict) -> SimpleNamespace:
 # --- (a) inventory cache: iter_events must not rescan a warm corpus ----------
 
 
+def test_uuid_index_survives_process_restart_without_transcript(fake_codex_session, monkeypatch, tmp_path):
+    from ai_r.events import query, _uuid_index
+    from ai_r.parsers import codex
+
+    needle = "70429583-f557-45bf-b1bb-ac2699619e34"
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("AI_R_UUID_INDEX_DIR", str(cache))
+    path = fake_codex_session
+    original = path.read_text()
+    path.write_text(original.replace("Done.", "private text " + needle))
+    first = query(text=needle, agent="codex")
+    assert first
+    files = list(cache.iterdir())
+    assert files and all(b"private text" not in f.read_bytes() and b"/tmp/work" not in f.read_bytes() for f in files)
+    _uuid_index._entries.clear()
+    _common._agent_sessions_cache.clear()
+    _common._msg_cache.clear()
+    _common._msg_cache_bytes = 0
+    monkeypatch.setattr(codex, "list_sessions", lambda: pytest.fail("unnecessary full inventory"))
+    assert query(text=needle, agent="codex") == first
+    path.write_text(original)
+    assert query(text=needle, agent="codex") == []
+
+
+def test_opencode_changed_db_does_not_rescan_other_roots(fake_opencode_db, monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from ai_r.events import query
+    from ai_r.parsers import opencode
+
+    needle = "06e65c32-8c6b-4027-a1db-81579297cffb"
+    other = tmp_path / "other.db"
+    with closing(sqlite3.connect(fake_opencode_db)) as db, closing(sqlite3.connect(other)) as clone:
+        db.backup(clone)
+        with clone:
+            clone.execute("UPDATE session SET id=id||'-other'")
+    monkeypatch.setattr(opencode, "_resolve_db_paths", lambda *args: [str(fake_opencode_db), str(other)])
+    assert not query(agent="opencode", text=needle)
+    with closing(sqlite3.connect(fake_opencode_db)) as db, db:
+        db.execute("UPDATE part SET data=? WHERE message_id='m-0'", ('{"type":"text","text":"' + needle + '"}',))
+    read = opencode._v1_sessions_from_conn
+
+    def check(conn, path, *args, **kwargs):
+        assert path != str(other)
+        return read(conn, path, *args, **kwargs)
+
+    monkeypatch.setattr(opencode, "_v1_sessions_from_conn", check)
+    assert [row["session_id"] for row in query(agent="opencode", text=needle)] == ["test-oc-1"]
+
+
+def test_damaged_index_is_rebuilt(fake_codex_session, monkeypatch, tmp_path):
+    from ai_r.events import query
+    from ai_r.events._uuid_store import Store, digest
+    from ai_r.parsers import codex
+
+    needle = "6492b334-31ca-4740-accf-c80caa66bc86"
+    monkeypatch.setenv("AI_R_UUID_INDEX_DIR", str(tmp_path / "cache"))
+    fake_codex_session.write_text(fake_codex_session.read_text().replace("Done.", needle))
+    expected = query(agent="codex", text=needle)
+    store = Store("CODEX", codex.source_roots())
+    assert store.version == digest(store.signature)
+    store.path.write_bytes(b"corrupted")
+    assert query(agent="codex", text=needle) == expected
+    assert Store("CODEX", codex.source_roots()).records == store.records
+
+
+def test_interrupted_brain_walk_does_not_persist_a_false_miss(
+    fake_antigravity_brain_with_transcript, monkeypatch
+):
+    from ai_r.events import query
+
+    needle = "8420b709-35f4-4f67-8543-1550cf30ff09"
+    transcript = fake_antigravity_brain_with_transcript / ".system_generated/logs/transcript_full.jsonl"
+    transcript.write_text(transcript.read_text().replace("Set up the lab", needle))
+    with monkeypatch.context() as patch:
+        def fail(path):
+            raise OSError("temporary failure")
+        patch.setattr(Path, "iterdir", fail)
+        assert query(agent="antigravity", text=needle) == []
+    assert len(query(agent="antigravity", text=needle)) == 1
+
+
+def test_transient_header_failure_does_not_persist_a_false_miss(fake_codex_session, monkeypatch):
+    from ai_r.events import query, _uuid_index
+    from ai_r.parsers import codex
+
+    needle = "dae5d084-e676-4dc1-be32-380ee428f0cb"
+    fake_codex_session.write_text(fake_codex_session.read_text().replace("Done.", needle))
+    expected = query(agent="codex", text=needle)
+    assert expected
+    _uuid_index._entries.clear()
+    _common._agent_sessions_cache.clear()
+    _common._msg_cache.clear()
+    _common._msg_cache_bytes = 0
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise OSError("temporary failure")
+        patch.setattr(codex, "_header_uuid", fail)
+        query(agent="codex", text=needle)
+    assert query(agent="codex", text=needle) == expected
+    scanned = {}
+    assert query(agent="codex", text=needle, scanned_sessions_out=scanned) == expected
+    assert [s.uuid for s in scanned["codex"]] == ["test-codex-1"]
+
+
 def test_uuid_search_reuses_events_and_rechecks_changed_sources(fake_codex_session, monkeypatch):
     import json
     from ai_r.events import query

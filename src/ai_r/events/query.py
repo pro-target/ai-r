@@ -339,6 +339,7 @@ def query(
     semantic_out: Optional[dict[str, Any]] = None,
     _tool_kinds: Optional[frozenset[str]] = None,
     _include_tool_index: bool = False,
+    _allow_partial_inventory: bool = False,
 ) -> List[dict[str, Any]]:
     """Filter/search the normalized Event stream — the Phase-1 workhorse.
 
@@ -648,7 +649,7 @@ def query(
         project_dir=project_dir,
         parent=parent,
         scanned_sessions_out=scanned_sessions_out,
-        _uuid_text=uuid_needle(text_needle),
+        _uuid_text=uuid_needle(text_needle) if _allow_partial_inventory or scanned_sessions_out is None else None,
     ):
         if origin is not None and _ref_value(ev.refs, "origin") != origin:
             continue

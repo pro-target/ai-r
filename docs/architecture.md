@@ -474,10 +474,8 @@ This ADR records the fix: repeat reads are now cached per process.
   cheap dict touch; the scan/parse runs outside it; a concurrent
   double-parse of the same content is harmless (last writer wins, both
   fresh), and one object identity per key is served afterwards.
-- **Boundaries.** Caches are per-process — the CLI gets the same win
-  within one run (5 walks → 1) but no cross-process persistence; the cold
-  first touch remains one honest scan + parse by design (no background
-  warmer: it would violate the nothing-runs-in-the-background contract).
+- **Boundaries.** Inventory and message caches are per-process. The UUID
+  membership index below is prepared on demand by a foreground query.
 
 ### UUID text searches
 
@@ -488,10 +486,18 @@ the full event text and tool arguments. A later search skips unchanged
 sessions with no match. It can reuse the last matching events for each
 session. Ordering, filters, limits, redaction and previews remain in `query`.
 
-Entries are local to the process. The LRU uses a 96 MiB estimated weight
-budget and skips oversized entries. A changed file, database WAL or
-Antigravity brain tree invalidates reuse. Interrupted reads do not populate
-the index. A fresh process or eviction requires a new scan.
+The event LRU is process-local with a 96 MiB estimated weight budget.
+`events/_uuid_store.py` persists only session IDs, UUID memberships, source
+fingerprints and a checksum. Files are private, replaced atomically and
+limited to 32 MiB each. The index lives under `~/.cache/ai-r/uuid-index`
+(relative to `AI_R_HOME` when set), or in `AI_R_UUID_INDEX_DIR`.
+The first plain UUID query prepares it. The next process reads matching
+events from their original sources. A damaged index is rebuilt.
+
+Codex validates files independently when the active rollout grows. OpenCode
+checks each database and WAL separately. A changed root or brain tree can require a full
+scan. Interrupted inventory or message reads cannot certify absence.
+An explicit inventory request uses the complete listing.
 
 ### ADR: `query` Phase-2/3 facets — `parent`/`group` landed, `kind` removed
 

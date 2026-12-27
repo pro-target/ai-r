@@ -83,6 +83,10 @@ parameters. Events carry **references** (`refs`), never inlined bodies: the emit
 ~160-char preview (a real cut ends with `…` and sets `text_truncated: true`); the full body is
 fetched on demand via `get_body(id)`.
 
+For a full UUID, compare an unscoped `query(text=uuid, limit=0)` with the next
+process on the same sources. Check event IDs and order, including UUIDs inside
+long tool arguments. Add and remove a mention, then repeat the query.
+
 <details>
 <summary>Show 16 scenarios (QRY-1…QRY-16)</summary>
 

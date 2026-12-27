@@ -323,6 +323,10 @@ Alongside the secret patterns above, `HOME_PATH` flags common home paths, `TRANS
 
 Exit **0** means no matches in a completed scan, **1** means findings, and **2** means invalid input or an incomplete scan, even if some matches were found. Use regular UTF-8 text files up to 1 MiB each. Links, special files, unreadable or oversized inputs, non-text data, unsupported platforms and zero inspected files prevent a clean result.
 
+For an unscoped full UUID in `query(text=...)`, the first search builds a local
+index of identifiers and source fingerprints. Later processes can skip verified
+non-matches. Changed sources may require a new scan. See [UUID text searches](architecture.md#uuid-text-searches).
+
 ## Empty results & session lookup
 
 **Empty-result diagnostics (a zero-result response explains itself, never a bare empty list):** when a scanning method — `query`, `search_sessions`, `find_tool_calls`, `find_file_edits`, `list_sessions` — matches nothing, the response carries a `diagnostics` object next to the empty list/count. Shape: `scanned` (one entry per scanned agent — `sessions` count, `date_min`/`date_max`, `source_found`, plus a per-agent `hint` such as `source not found: ~/.pi/agent/sessions` or `source present but contains no sessions`), `corpus` (total sessions + overall date bounds), `filters` (echo of the active filters), `hints` (cause candidates: a `since`/`until` bound that excludes the entire corpus is called out explicitly — e.g. `since='2030-01-01' is after the newest session (…) — the date filter excludes the entire corpus`; otherwise the remaining filters are named, or the result is declared a genuine no-match). Diagnostics are computed only on the empty path — a non-empty response never carries (or pays for) them — and never crash the response (an unreadable source degrades to a per-agent hint).

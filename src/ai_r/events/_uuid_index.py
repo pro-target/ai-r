@@ -5,10 +5,12 @@ import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from threading import Lock
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 from ai_r.events._common import Event
+from ai_r.events._uuid_store import Store, digest
 from ai_r.parsers import Session
+from ai_r.parsers._common import _cached_agent_sessions
 from ai_r.parsers._history import read_checked, try_source_stamp
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -49,7 +51,8 @@ def _remember(key: tuple, entry: _Entry) -> None:
 
 
 def matching_events(
-    session: Session, needle: str, load: Callable[[], list[Event]]
+    session: Session, needle: str, load: Callable[[], list[Event]],
+    index: SearchIndex | None = None,
 ) -> Iterable[Event]:
     """Index only completed parses. Match bodies before preview and redaction."""
     stamp = try_source_stamp(session.path)
@@ -59,12 +62,16 @@ def matching_events(
             cached = _entries.get(key)
             if cached is not None:
                 _entries.move_to_end(key)
+                if index is not None:
+                    index.add(session, stamp, cached.ids)
                 if needle not in cached.ids:
                     return ()
                 if cached.needle == needle:
                     return cached.hits
     events, interrupted = read_checked(load)
     if interrupted or stamp is None:
+        if index is not None:
+            index.complete = False
         return events
     ids: set[str] = set()
     hits: list[Event] = []
@@ -79,4 +86,76 @@ def matching_events(
             weight += 1024 + 4 * (len(text) + len(body) + len(str(event.refs)))
     if try_source_stamp(session.path) == stamp:
         _remember(key, _Entry(frozenset(ids), needle, tuple(hits), weight + 128 * len(ids)))
+        if index is not None:
+            index.add(session, stamp, frozenset(ids))
+    elif index is not None:
+        index.complete = False
     return hits
+
+
+class SearchIndex:
+    """Only plain, unscoped searches can skip the full session inventory."""
+
+    def __init__(self, agent: str, parser: Any, needle: str) -> None:
+        self.agent = agent
+        self.parser = parser
+        self.needle = needle
+        self.store = Store(agent, parser.source_roots())
+        self.records: dict[str, tuple[str, frozenset[str]]] = {}
+        self.complete = True
+        self.partial_inventory = False
+
+    def add(self, session: Session, stamp: tuple, ids: frozenset[str]) -> None:
+        key = digest((session.path, stamp, session.uuid))
+        self.records[key] = (session.uuid, ids)
+
+    def sessions(self) -> list[Session]:
+        store = self.store
+        if store.signature is not None and store.version == digest(store.signature):
+            candidates = [sid for sid, ids in store.records.values() if self.needle in ids]
+            if not candidates or self.agent == "ANTIGRAVITY":
+                self.partial_inventory = True
+                self.records.update(store.records)
+                try:
+                    sessions = [self.parser.read_session(sid) for sid in candidates]
+                    if all(digest((s.path, try_source_stamp(s.path), s.uuid)) in store.records for s in sessions):
+                        return sessions
+                except (ValueError, OSError):
+                    pass
+                self.partial_inventory = False
+                self.records.clear()
+        if self.agent == "OPENCODE" and store.records:
+            def skip_db(path: str, stamp: tuple, sids: set[str]) -> bool:
+                keys = [digest((path, stamp, sid)) for sid in sids]
+                if any(key not in store.records or self.needle in store.records[key][1] for key in keys):
+                    return False
+                self.records.update((key, store.records[key]) for key in keys)
+                return True
+
+            self.partial_inventory = True
+            sessions, interrupted = read_checked(self.parser.candidate_sessions, skip_db)
+            self.complete = not interrupted
+            return sessions
+        if self.agent == "CODEX" and store.records:
+            # The current rollout can grow during every audit. Reuse the
+            # validated files independently, even when the root has changed.
+            def skip(path: str, sid: str) -> bool:
+                key = digest((path, try_source_stamp(path), sid))
+                record = store.records.get(key)
+                if record is None or self.needle in record[1]:
+                    return False
+                self.records[key] = record
+                return True
+
+            self.partial_inventory = True
+            sessions, interrupted = read_checked(self.parser.candidate_sessions, skip)
+            self.complete = not interrupted
+            return sessions
+        sessions, interrupted = read_checked(_cached_agent_sessions, self.agent, self.parser)
+        self.complete = not interrupted
+        return sessions
+
+    def finish(self) -> None:
+        incremental = self.agent in ("CODEX", "OPENCODE")
+        if self.complete or incremental:
+            self.store.save(self.records, incremental=incremental, complete=self.complete)

@@ -39,7 +39,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import Callable, Iterator, List, Optional, Tuple
 
 from ._codex_selection import _selection_metadata
 from ._common import (
@@ -52,7 +52,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ..redact import truncate_title
-from ._history import JsonlDiagnostics, file_stamp
+from ._history import JsonlDiagnostics, file_stamp, mark_interrupted
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -332,13 +332,27 @@ def _inventory_summary(
 
 def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     """Return every Codex session visible under ``base_dir``."""
+    return candidate_sessions(None, base_dir)
+
+
+def candidate_sessions(skip: Callable[[str, str], bool] | None, base_dir: Optional[str] = None) -> List[Session]:
+    """Resolve duplicate rollouts before excluding verified non-matches."""
     roots = _resolve_base_dir(base_dir)
     sessions: List[Session] = []
     seen_uuids: set[str] = set()
     for path in _discover_files(roots):
         try:
-            cached = _inventory_summary(path, file_stamp(path))
+            stamp = file_stamp(path)
+            if skip is not None:
+                sid = _header_uuid(path, stamp)
+                if sid in seen_uuids:
+                    continue
+                if skip(str(path), sid):
+                    seen_uuids.add(sid)
+                    continue
+            cached = _inventory_summary(path, stamp)
         except OSError:
+            mark_interrupted()
             continue
         # Session is frozen, but callers may annotate the extra mapping.
         session = _copy_summary(cached)

@@ -83,7 +83,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 # Connection-pool plumbing lives in ._opencode_db; the *behavioural* DB
 # layer (lock retry, /tmp-copy fallback, orphan sweeper, path discovery)
@@ -530,12 +530,26 @@ def list_sessions(
     override: Optional[str] = None,
 ) -> List[Session]:
     """Return every OpenCode session, deduplicated across v2/v1 and all DBs."""
+    return candidate_sessions(None, base_dir, override)
+
+
+def candidate_sessions(
+    skip: Callable[[str, tuple, set[str]], bool] | None,
+    base_dir: Optional[str] = None,
+    override: Optional[str] = None,
+) -> List[Session]:
     sessions: List[Session] = []
     seen_ids: set[str] = set()
     stamps = {path: try_source_stamp(path) for path in _resolve_db_paths(base_dir, override)}
     for db_path, conn in _iter_dbs(base_dir, override):
         try:
             stamp = stamps.get(db_path)
+            if skip and stamp and not getattr(conn, "_ai_r_temp_path", None):
+                ids = {row[0] for table in ("session_v2", "session") if _has_table(conn, table)
+                       for row in conn.execute(f"SELECT id FROM {table}")}
+                if skip(db_path, stamp, ids - seen_ids):
+                    seen_ids.update(ids)
+                    continue
             for s in annotate_inventory(conn, _v2_list_sessions(conn, db_path), stamp):
                 if s.uuid not in seen_ids:
                     seen_ids.add(s.uuid)
