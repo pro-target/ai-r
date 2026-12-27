@@ -175,8 +175,11 @@ of the database and WAL. Titles, paths and conversation text stay in the
 source. The first scan and any changed database require full validation.
 `parsers/_zcode_inventory.py` decodes model IDs with the same JSON reader as
 single-session reads. It splits large databases into disjoint row ranges
-read by up to fourteen processes. Where supported, it requests file read-ahead
-while workers start. Each worker retains the first occurrence of each model
+read by up to fourteen processes. When the database exceeds the requested
+SQLite mapping and is at most 4 GiB, the reader advances OS read-ahead hints
+as part ranges finish. Each estimated window spans at most 1 GiB. Other
+sizes retain a single hint. Hints are optional and never determine which
+rows SQLite reads. Each worker retains the first occurrence of each model
 per session in its range. The merge orders them by timestamp and message ID.
 Parts belong to the session of their owning message. A missing primary key,
 an unusable message ID, a source change during the scan or a worker failure

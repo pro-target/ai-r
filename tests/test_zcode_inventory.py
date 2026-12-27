@@ -115,3 +115,76 @@ def test_recovered_equal_positions_keep_single_session_model_order(fake_zcode_db
     expected = zcode.read_session(sid, override=path)
     assert expected.models == ("normal", "A")
     assert {s.uuid: s.models for s in zcode.list_sessions(override=path)}[sid] == expected.models
+
+
+def test_read_ahead_advances_with_parts_and_never_repeats_pages(tmp_path, monkeypatch):
+    import os
+
+    path = tmp_path / "history.sqlite"
+    path.touch()
+    calls = []
+    monkeypatch.setattr(os, "POSIX_FADV_WILLNEED", 3, raising=False)
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, pos, n, advice: calls.append((pos, n)), raising=False)
+    block = 128 * 1024
+    monkeypatch.setattr(inventory, "_MMAP_BYTES", block)
+    monkeypatch.setattr(inventory, "_READ_AHEAD_LIMIT", 2 * block)
+    hints = inventory._read_ahead(str(path), 4 * block + 1, 4)
+    next(hints)
+    assert calls == [(0, block), (block, block)]
+    list(hints)
+    assert calls == [(0, block), (block, block), (2 * block, block), (3 * block, block), (4 * block, 1)]
+    calls.clear()
+    list(inventory._read_ahead(str(path), block, 1))
+    assert calls == [(0, 0)]  # Small stores retain their single, best-effort hint.
+    calls.clear()
+    list(inventory._read_ahead(str(path), 2**40, 85))
+    assert calls == [(0, 0)]
+
+
+def test_read_ahead_unavailable_preserves_inventory(fake_zcode_db, monkeypatch, tmp_path):
+    import os
+
+    path = str(fake_zcode_db)
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path / "ref"))
+    expected = zcode.list_sessions(override=path)
+    monkeypatch.setattr(inventory, "MIN_BYTES", 0)
+    monkeypatch.setattr(inventory, "WORKERS", 2)
+    monkeypatch.setattr(inventory, "_MMAP_BYTES", 4096)
+    monkeypatch.setattr(os, "POSIX_FADV_WILLNEED", 3, raising=False)
+    calls = []
+
+    def unavailable(fd, offset, length, advice):
+        calls.append((offset, length))
+        raise OSError("unsupported")
+
+    def unexpected_rescan(*args):
+        raise AssertionError("read-ahead failure restarted the scan")
+
+    monkeypatch.setattr(zcode, "zcode_counts_and_models", unexpected_rescan)
+    monkeypatch.setattr(os, "posix_fadvise", unavailable, raising=False)
+    _history._inventory.clear()
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path / "parallel"))
+    actual = zcode.list_sessions(override=path)
+    assert calls == [(0, min(fake_zcode_db.stat().st_size, 128 * 1024))]
+    assert actual == expected
+    assert [s.completeness for s in actual] == [s.completeness for s in expected]
+    monkeypatch.delattr(os, "posix_fadvise")
+    assert list(inventory._read_ahead(path, 65536, 1)) == []
+
+
+def test_large_hint_offset_is_optional_on_narrow_platforms(tmp_path, monkeypatch):
+    import os
+
+    path = tmp_path / "history.sqlite"
+    path.touch()
+    offsets = []
+
+    def narrow(fd, offset, length, advice):
+        if offset >= 2**31:
+            offsets.append(offset)
+            raise OverflowError("offset out of range")
+
+    monkeypatch.setattr(os, "POSIX_FADV_WILLNEED", 3, raising=False)
+    monkeypatch.setattr(os, "posix_fadvise", narrow, raising=False)
+    list(inventory._read_ahead(str(path), 3 * 1024**3, 85))
+    assert offsets == [2**31]
