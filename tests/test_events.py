@@ -3,7 +3,7 @@
 Hermetic by default: the autouse ``_isolate_ai_r_home`` fixture (see
 ``conftest.py``) points every parser at a per-test temp ``$HOME`` so no
 real session data leaks in.  The one host-dependent test requests the
-``real_claude_dir`` fixture and is therefore auto-tagged ``@pytest.mark.host``
+``real_claude_home`` fixture and is therefore auto-tagged ``@pytest.mark.host``
 — it *skips* (never fails) when the host carries no Claude data.
 """
 from __future__ import annotations
@@ -726,13 +726,15 @@ def test_relevance_reuses_search_sessions_bm25() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_relevance_order_on_real_data(real_claude_dir: Path) -> None:
+def test_relevance_order_on_real_data(real_claude_home: Path) -> None:
     from ai_r.ranking import bm25_scores, tokenize
 
     term = "the"
+    # BM25 depends on the whole matching corpus. Re-scoring only the first
+    # page changes the document frequencies and average document length.
     events = query(
         text=term, agent="claude", sort="relevance", type="user_turn",
-        limit=25,
+        limit=0,
     )
     if len(events) < 2:
         pytest.skip("not enough matching real user turns for a parity check")
