@@ -7,7 +7,7 @@ import sqlite3
 from hashlib import sha256
 from pathlib import Path
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -19,6 +19,9 @@ from .models import Session
 
 MIN_BYTES = 256 * 1024 * 1024
 WORKERS = min(14, os.cpu_count() or 1)
+_MMAP_BYTES = 0x7FFF0000
+_READ_AHEAD_LIMIT = 1024**3
+_ADVICE_BLOCK = 128 * 1024
 
 
 def message_model(message_data: dict | None) -> str | None:
@@ -122,7 +125,7 @@ def _read_hash_range(job: tuple[str, _HashJob]) -> dict[str, bytes]:
     path, bounds = job
     with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
         db.text_factory = _sqlite_text
-        db.execute("PRAGMA mmap_size=2147418112")
+        db.execute(f"PRAGMA mmap_size={_MMAP_BYTES}")
         return _range_hashes(db, bounds)
 
 
@@ -151,7 +154,7 @@ def session_fingerprints(conn: sqlite3.Connection, ids: set[str]) -> dict[str, s
     if not _has_message_key(conn.cursor()):
         raise sqlite3.DatabaseError("message ownership is ambiguous")
     _check_session_keys(conn, ("message", "tool_usage"))
-    conn.execute("PRAGMA mmap_size=2147418112")
+    conn.execute(f"PRAGMA mmap_size={_MMAP_BYTES}")
     queries = {"session": "SELECT id,* FROM session ORDER BY id"}
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_usage' COLLATE NOCASE").fetchone():
         queries["tool_usage"] = (
@@ -244,7 +247,7 @@ def _scan(job: tuple[str, str, int, int]) -> _Batch:
     result = _Batch()
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)) as db:
         db.text_factory = _sqlite_text
-        db.execute("PRAGMA mmap_size=2147418112")
+        db.execute(f"PRAGMA mmap_size={_MMAP_BYTES}")
         bounds = (start, end)
         if table == "message":
             for mid, sid, created, blob in db.execute(
@@ -316,6 +319,37 @@ def _combine(batches: list[_Batch], sessions: list[Session]) -> dict[str, _Inven
     return {s.uuid: _Inventory(s.message_count, s.models, s.completeness) for s in items}
 
 
+def _read_ahead(path: str, size: int, parts: int) -> Generator[None, None, None]:
+    """Advance optional OS hints as part ranges complete. SQLite still reads all rows."""
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_WILLNEED"):
+        return
+    try:
+        with open(path, "rb") as source:
+            fd = source.fileno()
+            # Keep the original single hint for mapped files and avoid a
+            # file-wide stream of requests on arbitrarily large databases.
+            if size <= _MMAP_BYTES or size > 4 * _READ_AHEAD_LIMIT or not parts:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+                return
+            # File offsets are estimates, never row boundaries. Keep two waves
+            # of ranges in flight, bounded even on sparse or oversized stores.
+            blocks = (size + _ADVICE_BLOCK - 1) // _ADVICE_BLOCK
+            lead = min(_READ_AHEAD_LIMIT // _ADVICE_BLOCK, (2 * WORKERS * blocks + parts - 1) // parts)
+            cursor = 0
+            for done in range(parts):
+                start = done * blocks // parts
+                stop = min(blocks, start + lead)
+                for block in range(max(cursor, start), stop):
+                    pos = block * _ADVICE_BLOCK
+                    os.posix_fadvise(fd, pos, min(_ADVICE_BLOCK, size - pos), os.POSIX_FADV_WILLNEED)
+                cursor = stop
+                if cursor == blocks:
+                    return
+                yield
+    except (OSError, OverflowError):
+        return  # Unsupported advice must never fail or restart a scan.
+
+
 def scan(db: sqlite3.Connection, path: str, stamp: tuple | None, sessions: list[Session]) -> dict[str, _Inventory]:
     if stamp is None or stamp[0][2] < MIN_BYTES or WORKERS < 2 or multiprocessing.current_process().daemon:
         return {}
@@ -327,16 +361,15 @@ def scan(db: sqlite3.Connection, path: str, stamp: tuple | None, sessions: list[
         if not _has_message_key(db.cursor()):
             return {}
         jobs = _jobs(db, path)
-        # Let the OS read ahead during worker startup. SQLite remains the
-        # sole reader of records, including changes in the WAL.
-        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
-            try:
-                with open(path, "rb") as source:
-                    os.posix_fadvise(source.fileno(), 0, 0, os.POSIX_FADV_WILLNEED)
-            except OSError:
-                pass
+        parts = sum(job[1] == "part" for job in jobs)
         with ProcessPoolExecutor(max_workers=WORKERS, mp_context=multiprocessing.get_context("spawn")) as pool:
-            batches = list(pool.map(_scan, jobs))
+            results = pool.map(_scan, jobs)
+            with closing(_read_ahead(path, stamp[0][2], parts)) as hints:
+                next(hints, None)
+                batches = []
+                for batch in results:
+                    batches.append(batch)
+                    next(hints, None)
         if try_source_stamp(path) != stamp:
             return {}
         return _combine(batches, sessions)
