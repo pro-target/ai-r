@@ -5,9 +5,9 @@ say about it?" in one call.  When a user selects a chunk of a prior message
 and comments on it (the "attach selection as context" / quote-reply flow), the
 quoted text may be embedded verbatim in their turn. Without a structured
 selection it is recovered by matching the user's turn against
-the text that came before it.  A *quote* is the longest verbatim (normalized)
-run shared between a user turn and a preceding assistant turn; the rest of the
-user turn is their *comment*.
+the text that came before it. Structured selections retain their individual
+comments and, for Codex annotations, a shared request. A plain-text match uses
+the longest normalized run shared with a preceding assistant turn.
 
 This is a preset over the existing core, NOT a second engine (project preset
 rule):
@@ -153,10 +153,9 @@ def quotes(
 ) -> dict[str, Any]:
     """Find «user quote → user comment» pairs — chat-wide, cross-agent (F5.2).
 
-    The baked chain (see module docstring): ``query`` scans for user turns +
-    assistant turns → per user turn, the longest verbatim (normalized) run
-    shared with a preceding assistant turn → the quote, its source event, and
-    the surrounding comment.
+    Return recorded selections in order with their comments, shared request
+    where available and no inferred source event. For plain text, match the
+    longest normalized run against preceding assistant turns.
 
     Args:
         agent: Optional agent filter (``claude``/``codex``/...); ``None`` = all.

@@ -67,6 +67,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Emit the full body dict as JSON instead of the body text.",
     )
+    gb_p.add_argument("--tool-result", action="store_true",
+                      help="Read the uniquely linked result of a tool call instead of its input.")
     _add_redact_flag(gb_p)
     gb_p.set_defaults(func=_run_get_body)
 
@@ -126,7 +128,7 @@ def _run_get_body(args: argparse.Namespace) -> int:
 
     bodies = [
         _core(event_id, shallow=args.shallow, max_chars=args.max_chars,
-              redact=args.redact, agent=args.agent)
+              redact=args.redact, agent=args.agent, tool_result=args.tool_result)
         for event_id in ids
     ]
     if len(bodies) == 1 and bodies[0].get("error"):
