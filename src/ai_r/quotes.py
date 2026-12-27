@@ -3,9 +3,8 @@
 Answers "where did the user quote something the agent said, and what did they
 say about it?" in one call.  When a user selects a chunk of a prior message
 and comments on it (the "attach selection as context" / quote-reply flow), the
-quoted text is embedded VERBATIM in their turn — no agent records it as a
-structured field (verified across 1120 Claude sessions: zero ``selectedText``/
-``quotedText`` markers), so it is recovered by matching the user's turn against
+quoted text may be embedded verbatim in their turn. Without a structured
+selection it is recovered by matching the user's turn against
 the text that came before it.  A *quote* is the longest verbatim (normalized)
 run shared between a user turn and a preceding assistant turn; the rest of the
 user turn is their *comment*.
@@ -48,12 +47,12 @@ from __future__ import annotations
 
 import difflib
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 from ai_r.events.model import _normalize_rendered_text
 from ai_r.events.query import query as _query
 from ai_r.parsers import PARSERS, Message, target_agents
-from ai_r.redact import merge_redaction_counts, redact_text
+from ai_r._quote_records import quote_response
 
 __all__ = [
     "MIN_QUOTE_CHARS",
@@ -84,10 +83,6 @@ _LOOKBACK_ASSISTANT_TURNS: int = 60
 # no source event is invented.  The ``source_kind`` filter validates against
 # this set.
 SOURCE_KINDS: frozenset[str] = frozenset({"assistant", "structured"})
-
-# Emitted-string caps (chars) — the preset's token budget.
-_QUOTE_CHARS_CAP = 500
-_COMMENT_CHARS_CAP = 500
 
 _DEFAULT_LIMIT = 50
 _ADDITIONAL_METADATA_BLOCK_RE = re.compile(
@@ -168,13 +163,13 @@ def quotes(
         session: Optional session scope — a uuid or a list of uuids (same
             semantics/validation as the ``query`` facet).
         since / until: ISO-8601 bounds (inclusive) on the user turn's ts.
-        source_kind: Optional filter — currently only ``"assistant"``
+        source_kind: Optional filter — ``"assistant"`` or ``"structured"``
             (:data:`SOURCE_KINDS`).  Unknown values fail loud.
         limit: Max records returned (``0`` = no cap, default ``50``).
             ``count``/``by_source_kind`` reflect the FULL matched set.
         noise / project_dir: Session-level filters forwarded to ``query``.
         redact: ``True`` (default) masks secrets in the emitted
-            ``session_title``/``quote``/``comment`` and adds a ``redactions``
+            ``session_title``/``quote``/``comment``/``request`` and adds a ``redactions``
             type→count dict when anything was masked; ``False`` returns raw.
 
     Returns:
@@ -186,12 +181,13 @@ def quotes(
                   "id": "<session>:<seq>",       # the user_turn event id
                   "agent", "session_id", "session_title", "ts",
                   "message_index": int,
-                  "source_id": "<session>:<seq>",  # the quoted assistant turn
-                  "source_message_index": int,
-                  "source_kind": "assistant",
+                  "source_id": "<session>:<seq>" or null,
+                  "source_message_index": int or null,
+                  "source_kind": "assistant" or "structured",
                   "quote_chars": int,
                   "quote": "<capped>",
-                  "comment": "<capped>",           # user turn minus the quote
+                  "comment": "<capped>",
+                  "request": "<capped>",           # Codex annotations only
                 }, ...
               ],
               "count": N,
@@ -227,7 +223,8 @@ def quotes(
         noise=noise, project_dir=project_dir, redact=False,
     )
     user_events = _query(
-        type="user_turn", scanned_sessions_out=scanned_sessions, **common
+        type="user_turn", scanned_sessions_out=scanned_sessions if session is None else None,
+        **common,
     )
     # since/until bound the USER turn only; sources need the whole session, so
     # the assistant scan drops those two bounds.  Skipped when caller only
@@ -274,6 +271,11 @@ def quotes(
             messages: Sequence[Message] = parser.read_messages(sid)
         except (FileNotFoundError, ValueError, OSError):
             continue
+        if sid not in title_by_uuid:
+            try:
+                title_by_uuid[sid] = parser.read_session(sid).title
+            except (FileNotFoundError, ValueError, OSError):
+                title_by_uuid[sid] = None
         sources = asst_by_session.get(sid, [])
         for uev in user_list:
             u_seq = _seq_of(uev.get("id"))
@@ -287,15 +289,15 @@ def quotes(
             # and no source event is guessed.  Turns without the signal fall
             # through to the verbatim matching below, unchanged.
             msg_obj = messages[u_idx] if 0 <= u_idx < len(messages) else None
-            structured = (
-                getattr(msg_obj, "extra", None) or {}
-            ).get("conversation_quotes")
+            extra = getattr(msg_obj, "extra", None) or {}
+            structured = extra.get("conversation_quotes")
+            request = extra.get("annotation_request")
             if isinstance(structured, list) and structured:
                 valid_structured = [
                     sq for sq in structured
                     if isinstance(sq, dict)
                     and isinstance(sq.get("text"), str)
-                    and sq.get("text")
+                    and (sq.get("text") or (isinstance(request, str) and sq.get("comment")))
                 ]
                 if valid_structured:
                     if source_kind == "assistant":
@@ -323,6 +325,8 @@ def quotes(
                                 comment if isinstance(comment, str) else ""
                             ),
                         })
+                        if isinstance(request, str):
+                            records[-1]["request"] = request
                     continue
                 # Non-empty ``conversationQuotes`` where EVERY record was
                 # invalid (no usable ``text``) — fall through to the
@@ -367,52 +371,17 @@ def quotes(
                 "_raw_comment": comment,
             })
 
-    # Chronological order (ts ascending, undated last) — deterministic.
-    records.sort(key=lambda r: (r["ts"] is None, r["ts"] or "", r["id"] or ""))
-
-    total = len(records)
-    by_source_kind: Dict[str, int] = {}
-    for r in records:
-        k = r["source_kind"]
-        by_source_kind[k] = by_source_kind.get(k, 0) + 1
-
-    truncated = False
-    if limit and total > limit:
-        records = records[:limit]
-        truncated = True
-
-    # Emission-time redaction + cap (F2.1): redact the FULL string first, THEN
-    # cap — a secret sliced by the cap edge can never leak partially.
-    redactions: dict[str, int] = {}
-    for r in records:
-        for field, raw, cap in (
-            ("quote", r.pop("_raw_quote"), _QUOTE_CHARS_CAP),
-            ("comment", r.pop("_raw_comment"), _COMMENT_CHARS_CAP),
-        ):
-            emit = raw
-            if redact:
-                emit, counts = redact_text(raw)
-                if counts:
-                    merge_redaction_counts(redactions, counts)
-            if len(emit) > cap:
-                emit = emit[:cap] + "…"
-            r[field] = emit
-        if redact:
-            new_val, counts = redact_text(r.get("session_title"))
-            if counts:
-                r["session_title"] = new_val
-                merge_redaction_counts(redactions, counts)
-
-    response: dict[str, Any] = {
-        "quotes": records,
-        "count": total,
-        "by_source_kind": by_source_kind,
-        "truncated": truncated,
-    }
-    if redactions:
-        response["redactions"] = redactions
-    if total == 0:
+    response = quote_response(records, limit, redact)
+    if not response["count"]:
         from ai_r.diagnostics import empty_result_diagnostics
+        from ai_r.parsers import cached_list_sessions
+
+        if session is not None:
+            for target in target_agents(agent):
+                try:
+                    scanned_sessions[target.value.lower()] = cached_list_sessions(target, PARSERS[target])
+                except (OSError, ValueError):
+                    continue
 
         response["diagnostics"] = empty_result_diagnostics(
             agent=agent,

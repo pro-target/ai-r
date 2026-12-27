@@ -261,6 +261,47 @@ def test_codex_desktop_selection(tmp_sessions_dir: Path, event_first: bool) -> N
     assert parts["composite_parts"] and parts["conversation_quotes_count"] == 1
 
 
+@pytest.mark.parametrize("event_first", [True, False])
+@pytest.mark.parametrize("request_text", ["", "Follow up"])
+def test_codex_response_annotations(tmp_sessions_dir, event_first, request_text):
+    from ai_r.parsers import codex
+    from ai_r.proof import canonical_user_text
+
+    entries = [
+        {"text": "Blue", "annotation": "First"},
+        {"annotation": "Second", "text": "Blue"},
+        {"text": "", "annotation": "Comment alone"},
+        {"text": "No comment"},
+    ]
+    text = (
+        "# Response annotations:\nEach item contains text selected from an earlier Codex response.\n<response-annotations>\n"
+        + json.dumps(entries) + "\n</response-annotations>\n\n## My request:\n" + request_text
+    ).replace("\n", "\r\n")
+    sid = _codex_selections(tmp_sessions_dir, [text], event_first=event_first)
+    result = quotes(agent="codex", session=sid)
+    assert [(r["quote"], r["comment"]) for r in result["quotes"]] == [
+        ("Blue", "First"), ("Blue", "Second"), ("", "Comment alone"), ("No comment", ""),
+    ]
+    assert all(r["request"] == request_text and r["source_id"] is None for r in result["quotes"])
+    assert mcp_server.quotes(agent="codex", session=sid)["quotes"] == result["quotes"]
+    msg, = codex.read_messages(sid)
+    assert msg.text == text
+    assert canonical_user_text(msg)[0] == text.strip().replace("\r\n", "\n")
+
+
+def test_codex_annotation_envelope_rejects_examples_and_damage(tmp_sessions_dir):
+    from ai_r.parsers import codex
+
+    envelope = ('# Response annotations:\n<response-annotations>\n'
+                '[{"text":"Blue","annotation":"Why"}]\n</response-annotations>\n## My request:\n')
+    examples = [envelope, envelope.replace("}]", "}"), "example\n" + envelope,
+                envelope.replace("<response-annotations>", "Example:\n<response-annotations>")]
+    sid = _codex_selections(tmp_sessions_dir, examples)
+    valid, *invalid = codex.read_messages(sid)
+    assert valid.extra["conversation_quotes"] == [{"text": "Blue", "comment": "Why"}]
+    assert all(not msg.extra for msg in invalid)
+
+
 def test_cross_agent_codex(tmp_sessions_dir: Path) -> None:
     """A codex session participates — all agents are equal (cross-client)."""
     uuid = "test-codex-quo"

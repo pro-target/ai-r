@@ -57,8 +57,9 @@ def _run_quotes(args: argparse.Namespace) -> int:
         print("no quotes found")
         return 0
     for rec in rows:
+        request = f" | request={rec['request']!r}" if "request" in rec else ""
         print(
             f"{rec.get('id')} | {rec.get('agent')} | {rec.get('source_kind')} | "
-            f"{rec.get('quote')!r} -> {rec.get('comment')!r}"
+            f"{rec.get('quote')!r} -> {rec.get('comment')!r}{request}"
         )
     return 0
