@@ -41,6 +41,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
+from ._codex_selection import _selection_metadata
 from ._common import (
     _is_valid_uuid,
     _parse_iso_timestamp,
@@ -406,26 +407,6 @@ def _codex_message_text(payload: dict) -> str:
     """Concatenate the text parts of a Codex message payload."""
     content = payload.get("content", [])
     return content if isinstance(content, str) else _extract_text_from_parts(content)
-
-
-def _selection_metadata(text: str) -> dict:
-    """Project a Codex Desktop selection envelope without rewriting the turn."""
-    if not text.lstrip().startswith("# Selected text:"):
-        return {}
-    context, boundary, comment = text.strip().replace("\r\n", "\n").partition(
-        "\n## My request for Codex:\n"
-    )
-    if not boundary or not comment.strip():
-        return {}
-    header, *parts = re.split(r"^## Selection ([0-9]+)\n", context, flags=re.MULTILINE)
-    if header.strip() != "# Selected text:" or not parts:
-        return {}
-    quotes: list[dict[str, str]] = []
-    for number, selection in zip(parts[::2], parts[1::2]):
-        if number != str(len(quotes) + 1) or not selection.strip():
-            return {}
-        quotes.append({"text": selection.strip(), "comment": comment.strip()})
-    return {"conversation_quotes": quotes, "conversation_quotes_inline": True}
 
 
 def _codex_user_refs(payload: dict) -> List[dict]:

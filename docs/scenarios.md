@@ -687,8 +687,8 @@ filters and pagination. The original event keeps `tool_kind="mcp"` and its event
 
 The F5.2 preset: «user quote → user comment» pairs, chat-wide and cross-agent. A baked chain over
 the core (never a second engine): `query` scans supply user + assistant turns, and a deterministic
-verbatim match (`difflib.SequenceMatcher` over `_normalize_rendered_text`) recovers the quoted span —
-no client records a quote marker, so it is reconstructed from the text itself. The cross-agent,
+verbatim match (`difflib.SequenceMatcher` over `_normalize_rendered_text`) recovers the quoted span
+when no structured selection is recorded. The cross-agent,
 chat-wide generalization of `plan(feedback)` (which is Claude-plan-only).
 
 <details>
@@ -701,6 +701,7 @@ chat-wide generalization of `plan(feedback)` (which is Claude-plan-only).
 - **Expected:** `{quotes:[…], count, by_source_kind, truncated}`; each record carries `id` (the user_turn event), `source_id` (the quoted assistant turn, `!= id`), `source_kind="assistant"`, `quote_chars` (≥40), and char-capped `quote` + `comment` (the user's turn with the quote elided); the quote text appears verbatim (normalized) in the `source_id` turn; secrets in `quote`/`comment` are masked by default.
 
 ### QUO-2 — cross-agent + honest non-matches `[hermetic-ok]`
+- **Codex check:** Feed a user turn with two identical selections carrying distinct annotations, a comment without selected text and an empty shared request. Compare CLI and MCP. Expect three records in array order with distinct comments, the same user event ID, an empty `request` and no guessed source ID. Reversing the order of the mirrored user records must preserve the pairs.
 - **Function:** `quotes`
 - **Steps:** run over a **codex** session where a user quotes an assistant line; then a session where the user pastes text NOT present earlier; then `mcp__ai-r__quotes(source_kind="tool")`.
 - **Expected:** the codex quote is found (all agents equal — the match runs on the normalized event stream, not client markup); the external paste yields NO record (a quote with no in-session source is never fabricated); an unknown `source_kind` fails loud with `invalid_argument`; a filtered-to-zero corpus returns `count=0` + `diagnostics`.

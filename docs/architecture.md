@@ -181,7 +181,12 @@ server cache. Direct Python calls without a budget remain in process.
 The Codex parser skips inherited history only after matching the child and
 parent headers. Child events start at the child's settings marker. Only one
 opposite-format mirror of the same full user text is suppressed per pair.
-Inline selections remain part of the original text for proof verification.
+The `parsers/_codex_selection.py` decoder handles both selection formats.
+`_quote_records.py` orders, limits and redacts the resulting quote records.
+Inline selections and response annotations remain part of the original text
+for proof verification. Both Codex user record formats share the envelope
+parser. The quote preset retains individual comments and exposes the shared
+request separately with the same redaction and length cap as comments.
 After compaction, Codex reconciles unique local `response_id` usage with
 `thread_token_usage` before replacing a short cumulative snapshot. Conflicts
 without corroboration fall back to a labeled estimate or unknown. Legacy
