@@ -173,6 +173,10 @@ ZCode also reuses a completed inventory across processes. The private
 session IDs, counts, model identifiers, diagnostic codes and a fingerprint
 of the database and WAL. Titles, paths and conversation text stay in the
 source. The first scan and any changed database require full validation.
+`parsers/_zcode_inventory.py` splits large databases into disjoint row ranges
+read by up to twelve processes. It folds model IDs in message order and
+attributes parts through their owning message. If the source changes during
+the scan or a worker fails, the serial reader takes over.
 `_local_index.py` shares the size limit, ownership checks, checksum and
 atomic replacement with the UUID index.
 
@@ -510,7 +514,8 @@ limited to 32 MiB each. The index lives under `~/.cache/ai-r/uuid-index`
 The first plain UUID query prepares it. The next process reads matching
 events from their original sources. A damaged index is rebuilt.
 
-Codex validates files independently when the active rollout grows. OpenCode
+Codex skips unchanged non-matches by file fingerprint before reading the
+header. It validates changed files independently when the active rollout grows. OpenCode
 checks each database and WAL separately. After a change, it fingerprints the
 session, message and part rows for each session, including legacy tails.
 Legacy parts follow their owning message. Unchanged sessions with no match

@@ -83,8 +83,9 @@ from ._opencode_db import _RowLoss, _json_or_none, _sqlite_text
 from ..redact import truncate_title
 from ._history import (
     JsonlDiagnostics, annotate_history, annotate_inventory, cached_zcode_counts,
-    mark_interrupted, try_source_stamp, zcode_counts_and_models,
+    mark_interrupted, try_source_stamp, zcode_counts_and_models, store_zcode_inventory,
 )
+from . import _zcode_inventory
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -1206,6 +1207,11 @@ def list_sessions(
             rows = list_cursor.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
             subagent_meta = _subagent_meta_map()
             cached = cached_zcode_counts(db_path, stamp)
+            if stamp is not None and not cached:
+                summaries = [_row_to_session(row, db_path, subagent_meta) for row in rows]
+                cached = _zcode_inventory.scan(conn, db_path, stamp, summaries)
+                if cached:
+                    store_zcode_inventory(db_path, stamp, cached)
             counts_by_sid: Optional[dict[str, int]]
             models_by_sid: Optional[dict[str, Tuple[str, ...]]]
             corrupt_sids: set[str]

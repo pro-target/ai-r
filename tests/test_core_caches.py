@@ -225,6 +225,30 @@ def test_interrupted_brain_walk_does_not_persist_a_false_miss(
     assert len(query(agent="antigravity", text=needle)) == 1
 
 
+def test_codex_restart_skips_unchanged_headers_when_another_file_changes(
+    fake_codex_session, monkeypatch, tmp_path
+):
+    from ai_r.events import query, _uuid_index
+    from ai_r.parsers import codex
+
+    needle = "b56f5089-009f-45eb-a9fc-cac33296f607"
+    monkeypatch.setenv("AI_R_UUID_INDEX_DIR", str(tmp_path / "cache"))
+    assert not query(agent="codex", text=needle)
+    _uuid_index._entries.clear()
+    _common._agent_sessions_cache.clear()
+    _common._msg_cache.clear()
+    other = fake_codex_session.with_name("rollout-new.jsonl")
+    other.write_text(fake_codex_session.read_text().replace("test-codex-1", "new-session").replace("Done.", needle))
+    read = codex._header_uuid
+
+    def check(path, stamp):
+        assert path != fake_codex_session
+        return read(path, stamp)
+
+    monkeypatch.setattr(codex, "_header_uuid", check)
+    assert [row["session_id"] for row in query(agent="codex", text=needle)] == ["new-session"]
+
+
 def test_transient_header_failure_does_not_persist_a_false_miss(fake_codex_session, monkeypatch):
     from ai_r.events import query, _uuid_index
     from ai_r.parsers import codex

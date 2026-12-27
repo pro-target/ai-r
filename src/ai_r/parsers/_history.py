@@ -279,6 +279,11 @@ def _remember_inventory(key: tuple, items: dict[str, _Inventory]) -> None:
             _inventory.popitem(last=False)
 
 
+def store_zcode_inventory(path: str, stamp: tuple, items: dict[str, _Inventory]) -> None:
+    _remember_inventory((path, stamp, True, None), items)
+    _save_zcode_inventory(path, stamp, items)
+
+
 def annotate_inventory(
     conn: sqlite3.Connection, sessions: list[Session], stamp: tuple | None, *, zcode: bool = False
 ) -> list[Session]:
@@ -303,9 +308,10 @@ def annotate_inventory(
         return sessions
     result = {s.uuid: _Inventory(s.message_count, s.models, deepcopy(s.completeness))
               for s in sessions}
-    _remember_inventory(key, result)
     if zcode:
-        _save_zcode_inventory(path, stamp, result)
+        store_zcode_inventory(path, stamp, result)
+    else:
+        _remember_inventory(key, result)
     return sessions
 
 
@@ -378,6 +384,13 @@ def annotate_history(
         for item in sessions:
             item.completeness.update(status="unknown", issues={"inspection_failed": 1})
         return sessions
+    return _apply_diagnostics(sessions, issues, parts, compactions, inline, prefix + "message" in tables)
+
+
+def _apply_diagnostics(
+    sessions: list[Session], issues: dict[str, dict[str, int]], parts: dict[str, int],
+    compactions: dict[str, int], inline: set[str], has_messages: bool,
+) -> list[Session]:
     for item in sessions:
         errors = issues.get(item.uuid, {})
         count = parts.get(item.uuid, 0)
@@ -386,7 +399,7 @@ def annotate_history(
             errors["schemas_diverge"] = 1
         if errors:
             status = "partial"
-        elif prefix + "message" not in tables or (item.message_count and not count and item.uuid not in inline):
+        elif not has_messages or (item.message_count and not count and item.uuid not in inline):
             status = "metadata_only"
         elif compacted and count == compacted and item.uuid not in inline:
             status = "compaction_only"

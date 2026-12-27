@@ -86,6 +86,25 @@ def test_wal_updates_invalidate_inventory_and_bodies(request, parser, fixture, s
         assert not query(agent=agent, session=sid, type="user_turn")
 
 
+def test_large_zcode_scan_preserves_owner_order_and_diagnostics(fake_zcode_db, monkeypatch, tmp_path):
+    from ai_r.parsers import _history, _zcode_inventory
+
+    path = str(fake_zcode_db)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE part SET session_id='wrong',data='{' WHERE message_id='zc-m-0'")
+        db.execute("UPDATE message SET data=? WHERE id='zc-m-1'",
+                   ('{"role":"assistant","modelId":"example-model"}',))
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path / "reference"))
+    expected = zcode.list_sessions(override=path)
+    _history._inventory.clear()
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path / "candidate"))
+    monkeypatch.setattr(_zcode_inventory, "MIN_BYTES", 0)
+    monkeypatch.setattr(_zcode_inventory, "WORKERS", 2)
+    monkeypatch.setattr(zcode, "zcode_counts_and_models", lambda *a: pytest.fail("unexpected full rescan"))
+    assert zcode.list_sessions(override=path) == expected
+    assert next(s for s in expected if s.uuid == "sess_test-zc-1").completeness["issues"] == {"parts": 1}
+
+
 def test_zcode_inventory_survives_restart_and_revalidates_wal(fake_zcode_db, monkeypatch, tmp_path):
     from ai_r.parsers import _history
 

@@ -14,8 +14,19 @@ from ai_r.parsers._common import _cached_agent_sessions
 from ai_r.parsers._history import read_checked, try_source_stamp
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-# Query uses substring matching, including two UUIDs sharing a suffix/prefix.
-_MENTION = re.compile(r"(?=(" + _UUID.pattern + r"))")
+
+
+def _mentions(text: str) -> set[str]:
+    """Use the regex engine's fast search and keep overlapping UUIDs."""
+    if len(text) < 36 or "-" not in text:
+        return set()
+    lowered = text.lower()
+    result = set()
+    pos = 0
+    while (match := _UUID.search(lowered, pos)) is not None:
+        result.add(match.group())
+        pos = match.start() + 1
+    return result
 
 
 def uuid_needle(text: str | None) -> str | None:
@@ -78,8 +89,8 @@ def matching_events(
     weight = 512
     for event in events:
         text, body = event.text or "", event.body or ""
-        mentions = set(_MENTION.findall(text.lower()))
-        mentions.update(_MENTION.findall(body.lower()))
+        mentions = _mentions(text)
+        mentions.update(_mentions(body))
         ids.update(mentions)
         if needle in mentions:
             hits.append(event)
@@ -113,6 +124,8 @@ class SearchIndex:
                 self.complete = False
                 return
             key = source[1]
+        elif self.agent == "CODEX":
+            key = digest((session.path, stamp[0]))
         else:
             key = digest((session.path, stamp, session.uuid))
         self.records[key] = (session.uuid, ids)
@@ -151,13 +164,16 @@ class SearchIndex:
         if self.agent == "CODEX" and store.records:
             # The current rollout can grow during every audit. Reuse the
             # validated files independently, even when the root has changed.
-            def skip(path: str, sid: str) -> bool:
-                key = digest((path, try_source_stamp(path), sid))
+            def skip(path: str, stamp: tuple, sid: str | None = None) -> str | None:
+                key = digest((path, stamp))
                 record = store.records.get(key)
+                if record is None and sid is not None:
+                    # Migrate entries from the previous path/stamp/ID format.
+                    record = store.records.get(digest((path, (stamp, None), sid)))
                 if record is None or self.needle in record[1]:
-                    return False
+                    return None
                 self.records[key] = record
-                return True
+                return record[0]
 
             self.partial_inventory = True
             sessions, interrupted = read_checked(self.parser.candidate_sessions, skip)

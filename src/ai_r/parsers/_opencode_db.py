@@ -61,6 +61,7 @@ def _sqlite_text(raw: bytes) -> Optional[str]:
 
 def session_fingerprints(conn: sqlite3.Connection, ids: set[str]) -> dict[str, str]:
     """Hash the rows used by both readers, including legacy tails and tool parts."""
+    conn.execute("PRAGMA mmap_size=2147418112")
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     hashes = {sid: sha256() for sid in ids}
     queries = {

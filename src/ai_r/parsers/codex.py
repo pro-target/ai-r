@@ -335,7 +335,9 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     return candidate_sessions(None, base_dir)
 
 
-def candidate_sessions(skip: Callable[[str, str], bool] | None, base_dir: Optional[str] = None) -> List[Session]:
+def candidate_sessions(
+    skip: Callable[[str, _FileSignature, str | None], str | None] | None, base_dir: Optional[str] = None,
+) -> List[Session]:
     """Resolve duplicate rollouts before excluding verified non-matches."""
     roots = _resolve_base_dir(base_dir)
     sessions: List[Session] = []
@@ -344,10 +346,14 @@ def candidate_sessions(skip: Callable[[str, str], bool] | None, base_dir: Option
         try:
             stamp = file_stamp(path)
             if skip is not None:
+                verified = skip(str(path), stamp, None)
+                if verified is not None:
+                    seen_uuids.add(verified)
+                    continue
                 sid = _header_uuid(path, stamp)
                 if sid in seen_uuids:
                     continue
-                if skip(str(path), sid):
+                if skip(str(path), stamp, sid) is not None:
                     seen_uuids.add(sid)
                     continue
             cached = _inventory_summary(path, stamp)

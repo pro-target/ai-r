@@ -211,7 +211,8 @@ Coverage: Claude / Codex / OpenCode / Pi / Antigravity capture reasoning (Antigr
 Python `Session.completeness`, CLI `list --json` and `read --json`, and MCP `list_sessions` and `read_session` expose per-session source diagnostics. `status` is `complete` when the adapter detected no loss in available conversation records, `partial` for detected loss, `empty` for an empty source, `metadata_only` for metadata without conversation, `overview_only` for an Antigravity overview, `compaction_only` for compaction markers alone, `unavailable` for a failed read, or `unknown` when inspection failed. `issues` counts observed defects by class and `compactions` counts markers. These fields contain no paths or message text. The status covers the inspected source. Missing sessions with no discoverable identity require separate inventory reconciliation.
 
 ZCode reuses verified counts and diagnostics across processes while the database
-and WAL are unchanged. A new or changed database requires a full scan. See
+and WAL are unchanged. A new or changed database requires a full scan.
+Large ZCode databases can be checked in parallel. See
 [session source diagnostics](architecture.md#session-source-diagnostics).
 
 ## Session outcome (`read_session.outcome`)
