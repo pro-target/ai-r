@@ -51,6 +51,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ..redact import truncate_title
+from ._history import JsonlDiagnostics
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -139,14 +140,14 @@ def _parent_id(payload: dict) -> Optional[str]:
     return parent_val if isinstance(parent_val, str) and parent_val else None
 
 
-def _session_records(path: Path) -> Iterator[dict]:
+def _session_records(path: Path, diagnostics: Optional[JsonlDiagnostics] = None) -> Iterator[dict]:
     """Share the same session view across metadata, messages and usage."""
     # Full-history forks prepend a child header directly to the copied
     # parent rollout. Do not infer a fork from parent_id alone (fresh
     # children also carry it). Truncated copies have no proven child work.
     child = parent = None
     inherited = False
-    for index, record in enumerate(iter_jsonl_records(path)):
+    for index, record in enumerate(iter_jsonl_records(path, diagnostics=diagnostics)):
         payload = record.get("payload")
         if not isinstance(payload, dict):
             continue
@@ -175,11 +176,13 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
     parent_uuid: Optional[str] = None
     is_subagent = False
     message_count = 0
+    has_events = False
     # Unique ``turn_context`` model values, in order of first appearance
     # (Codex records the model per turn, not per message) → ``Session.models``.
     models: List[str] = []
 
-    for record in _session_records(jsonl_path):
+    diagnostics = JsonlDiagnostics()
+    for record in _session_records(jsonl_path, diagnostics):
         rec_type = record.get("type")
         payload = record.get("payload") or {}
         if not isinstance(payload, dict):
@@ -229,12 +232,18 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
                 is_subagent = True
             continue
 
+        if rec_type == "compacted":
+            diagnostics.compactions += 1
+        if rec_type == "event_msg" and payload.get("type") == "user_message":
+            msg = payload.get("message")
+            if isinstance(msg, str) and msg.strip() and not _is_system_noise(msg):
+                has_events = True
         if (
             rec_type == "response_item"
             and payload.get("type") == "message"
         ):
             role = payload.get("role", "")
-            text = _extract_text_from_parts(payload.get("content", []))
+            text = _codex_message_text(payload)
             if not text or _is_system_noise(text):
                 continue
             message_count += 1
@@ -277,6 +286,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         launch_surface=originator,
         models=tuple(models),
         extra={"cwd": cwd} if cwd else {},
+        completeness=diagnostics.completeness(message_count or int(has_events)),
     )
 
 
@@ -335,7 +345,7 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
         except OSError:
             continue
         # Session is frozen, but callers may annotate the extra mapping.
-        session = replace(cached, extra=cached.extra.copy())
+        session = _copy_summary(cached)
         if session.uuid in seen_uuids:
             # Two files claiming the same session id — keep the first
             # (newest mtime) and ignore the rest.
@@ -344,6 +354,12 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
         sessions.append(session)
     sessions.sort(key=lambda s: s.date, reverse=True)
     return sessions
+
+
+def _copy_summary(session: Session) -> Session:
+    status = session.completeness
+    return replace(session, extra=session.extra.copy(),
+                   completeness={**status, "issues": status.get("issues", {}).copy()})
 
 
 def _peek_session_uuid(path: Path) -> Optional[str]:
@@ -375,7 +391,7 @@ def _find_session_file(
             session = _inventory_summary(path, signature)
         except OSError:
             continue
-        return path, replace(session, extra=session.extra.copy())
+        return path, _copy_summary(session)
     raise FileNotFoundError(f"Codex session {uuid!r} not found under {roots}")
 
 

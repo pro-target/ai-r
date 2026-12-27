@@ -66,7 +66,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ._common import (
     _is_valid_uuid,
@@ -81,6 +81,7 @@ from ._common import (
 from ..user_refs import make_user_ref
 from ._opencode_db import _RowLoss, _json_or_none, _sqlite_text
 from ..redact import truncate_title
+from ._history import JsonlDiagnostics, annotate_history
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -866,7 +867,8 @@ def _scan_rollout_file(
     max_message_count = 0
     query_source: Optional[str] = None
 
-    for record in iter_jsonl_records(path):
+    diagnostics = JsonlDiagnostics()
+    for record in iter_jsonl_records(path, diagnostics=diagnostics):
         records.append(record)
         sid = record.get("sessionId")
         if isinstance(sid, str) and sid and session_id is None:
@@ -920,6 +922,7 @@ def _scan_rollout_file(
         if isinstance(val, str) and val:
             extra[key] = val
 
+    messages = _replay_rollout(records, diagnostics)
     return session_id, Session(
         uuid=session_id,
         agent=AgentName.ZCODE,
@@ -936,6 +939,7 @@ def _scan_rollout_file(
         # the Codex-originator precedent, no invented taxonomy.  DB
         # sessions carry no equivalent signal → ``None`` there.
         launch_surface=query_source,
+        completeness=diagnostics.completeness(len(messages)),
         models=tuple(models),
         extra=extra,
     )
@@ -1080,9 +1084,13 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
     mid-session or skip positions, so store only observed messages.
     The final response has not appeared in a subsequent request yet.
     """
+    return _replay_rollout(iter_jsonl_records(path))
+
+
+def _replay_rollout(records: Iterable[dict], diagnostics: Optional[JsonlDiagnostics] = None) -> List[Message]:
     conversation: List[Tuple[int, Any]] = []
     last_record: Optional[dict] = None
-    for record in iter_jsonl_records(path):
+    for record in records:
         req = record.get("request")
         if not isinstance(req, dict):
             continue
@@ -1102,6 +1110,9 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
             offset = conversation[-1][0] + 1 if conversation else 0
         while conversation and conversation[-1][0] >= offset:
             conversation.pop()
+        if diagnostics is not None:
+            expected = conversation[-1][0] + 1 if conversation else 0
+            diagnostics.missing_messages += max(0, offset - expected)
         conversation.extend(enumerate(msgs, start=offset))
 
     messages: List[Message] = []
@@ -1239,6 +1250,7 @@ def list_sessions(
             counts_by_sid, models_by_sid, corrupt_sids = (
                 _batch_counts_and_models(count_cursor)
             )
+            start = len(sessions)
             for row in rows:
                 sid = row["id"]
                 if not isinstance(sid, str) or sid in seen:
@@ -1262,6 +1274,7 @@ def list_sessions(
                         models=models,
                     )
                 )
+            annotate_history(conn, sessions[start:], zcode=True)
         except sqlite3.Error:
             continue
         finally:
@@ -1365,11 +1378,12 @@ def _read_session_by_uuid(
                     session,
                     extra={**session.extra, **input_extras},
                 )
-            return dataclasses.replace(
+            item = dataclasses.replace(
                 session,
                 message_count=int(count or 0),
                 models=_session_models(cursor, uuid),
             )
+            return annotate_history(conn, [item], single=True, zcode=True)[0]
         except sqlite3.Error:
             continue
         finally:

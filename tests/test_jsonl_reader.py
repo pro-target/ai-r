@@ -8,9 +8,35 @@ buffer regrow chunk-by-chunk up to ``max_total_bytes``.
 
 from __future__ import annotations
 
+import json
 import tracemalloc
 
+import pytest
+
+from ai_r.parsers import antigravity, claude, codex, pi, zcode
 from ai_r.parsers._common import iter_jsonl_records
+
+
+@pytest.mark.parametrize("parser,fixture", [
+    (claude, "fake_claude_session"), (codex, "fake_codex_session"),
+    (pi, "fake_pi_session"), (antigravity, "fake_antigravity_brain"),
+])
+def test_session_completeness_after_torn_tail(request, parser, fixture):
+    path = request.getfixturevalue(fixture)
+    if parser is antigravity:
+        path = path / ".system_generated/logs/overview.txt"
+        path = path.rename(path.with_name("transcript_full.jsonl"))
+    session = parser.list_sessions()[0]
+    assert session.completeness["status"] == "complete"
+    before = parser.read_messages(session.uuid)
+    with path.open("ab") as fh:
+        fh.write(b'{"type":"private')
+    listed = parser.list_sessions()[0]
+    read = parser.read_session(session.uuid)
+    assert read.completeness == listed.completeness
+    assert read.completeness["status"] == "partial"
+    assert read.completeness["issues"] == {"malformed": 1}
+    assert parser.read_messages(session.uuid) == before
 
 
 def _write(tmp_path, text: str):
@@ -19,9 +45,65 @@ def _write(tmp_path, text: str):
     return p
 
 
+def test_empty_metadata_overview_and_compaction_are_distinct(
+    fake_claude_session, fake_antigravity_brain, fake_codex_session,
+):
+    fake_claude_session.write_bytes(b"")
+    assert claude.read_session(fake_claude_session.stem).completeness["status"] == "empty"
+    assert antigravity.read_session(fake_antigravity_brain.name).completeness["status"] == "overview_only"
+    header = fake_codex_session.read_text().splitlines()[0]
+    fake_codex_session.write_text(header + "\n")
+    assert codex.read_session("test-codex-1").completeness["status"] == "metadata_only"
+    fake_codex_session.write_text(header + '\n{"type":"compacted","payload":{}}\n')
+    status = codex.read_session("test-codex-1").completeness
+    assert status["status"] == "compaction_only"
+    assert status["compactions"] == 1
+
+
 def test_reads_all_valid_records(tmp_path) -> None:
     p = _write(tmp_path, '{"a":1}\n{"b":2}\n{"c":3}\n')
     assert list(iter_jsonl_records(p)) == [{"a": 1}, {"b": 2}, {"c": 3}]
+
+
+def test_invalid_encoding_does_not_look_complete(fake_claude_session):
+    data = fake_claude_session.read_bytes()
+    fake_claude_session.write_bytes(data + b'{"type":"user","message":{"content":"\xff"}}\n')
+    status = claude.read_session(fake_claude_session.stem).completeness
+    assert status["status"] == "partial"
+    assert status["issues"] == {"invalid_encoding": 1}
+
+
+def test_codex_event_only_and_isolated_diagnostics(fake_codex_session):
+    header = fake_codex_session.read_text().splitlines()[0]
+    fake_codex_session.write_text(header + '\n{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n')
+    item = codex.list_sessions()[0]
+    assert item.completeness["status"] == "complete"
+    item.completeness["issues"]["fake"] = 1
+    assert not codex.read_session(item.uuid).completeness["issues"]
+
+
+def test_overview_fallback_after_system_only_transcript(fake_antigravity_brain):
+    path = fake_antigravity_brain / ".system_generated/logs/transcript_full.jsonl"
+    path.write_text('{"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"notice"}\n')
+    assert antigravity.read_session(fake_antigravity_brain.name).completeness["status"] == "overview_only"
+
+
+def test_empty_antigravity_transcript_preserves_id(fake_antigravity_brain):
+    path = fake_antigravity_brain / ".system_generated/logs/overview.txt"
+    path.rename(path.with_name("transcript_full.jsonl")).write_bytes(b"")
+    assert antigravity.read_session(fake_antigravity_brain.name).completeness["status"] == "empty"
+
+
+def test_zcode_rollout_gap(fake_zcode_rollout):
+    record = json.loads(fake_zcode_rollout.read_text().splitlines()[0])
+    record["request"].update(messagesKind="tail", messageOffset=8, messageCount=9)
+    fake_zcode_rollout.write_text(json.dumps(record))
+    assert zcode.read_session(record["sessionId"]).completeness["status"] == "partial"
+
+
+def test_claude_malformed_payload(fake_claude_session):
+    fake_claude_session.write_text('{"type":"assistant","message":"wrong"}\n')
+    assert claude.read_session(fake_claude_session.stem).completeness["status"] == "partial"
 
 
 def test_skips_blank_invalid_and_non_dict(tmp_path) -> None:

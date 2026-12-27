@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import logging
 import os
 import re
 import threading
@@ -28,6 +27,7 @@ from pathlib import Path
 from typing import Any, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from ..redact import truncate_title
+from ._history import JsonlDiagnostics, mark_interrupted
 from .models import Message, Session
 
 
@@ -64,24 +64,10 @@ MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024
 MAX_JSONL_TOTAL_BYTES = 1024 * 1024 * 1024
 
 
-@dataclasses.dataclass
-class _JsonlDiagnostics:
-    malformed: int = 0
-    non_object: int = 0
-    oversized: int = 0
-    total_limit: bool = False
-
-    def report(self) -> None:
-        if self.malformed or self.non_object or self.oversized or self.total_limit:
-            logging.getLogger(__name__).warning(
-                "JSONL read incomplete: malformed=%d non_object=%d oversized=%d total_limit=%s",
-                self.malformed, self.non_object, self.oversized, self.total_limit,
-            )
-
-
 def iter_jsonl_records(
     path: Path,
     *,
+    diagnostics: Optional[JsonlDiagnostics] = None,
     max_line_bytes: int = MAX_JSONL_LINE_BYTES,
     max_total_bytes: int = MAX_JSONL_TOTAL_BYTES,
     errors: str = "replace",
@@ -112,9 +98,11 @@ def iter_jsonl_records(
     ends) so callers keep whatever they collected — matching the prior
     per-parser ``except OSError`` behaviour.
     """
-    stats = _JsonlDiagnostics()
+    stats = diagnostics if diagnostics is not None else JsonlDiagnostics()
     try:
-        with path.open("r", encoding="utf-8", errors=errors) as fh:
+        # Distinguish invalid bytes from a literal replacement character.
+        decoder = "surrogateescape" if errors == "replace" and diagnostics is not None else errors
+        with path.open("r", encoding="utf-8", errors=decoder) as fh:
             remaining = max(0, max_total_bytes)
             pending = ""
             over_long = False  # current physical line already exceeded cap
@@ -122,8 +110,8 @@ def iter_jsonl_records(
                 chunk = fh.read(min(1024 * 1024, remaining + 1))
                 if not chunk:
                     break
-                stats.total_limit = len(chunk) > remaining
-                if stats.total_limit:
+                if len(chunk) > remaining:
+                    stats.total_limit = True
                     chunk = chunk[:remaining]
                 remaining -= len(chunk)
                 pending += chunk
@@ -162,16 +150,21 @@ def iter_jsonl_records(
             if pending and not over_long and not stats.total_limit:
                 yield from _parse_jsonl_line_str(pending, max_line_bytes, stats)
     except OSError:
+        stats.unavailable = True
+        mark_interrupted()
         return
     finally:
         stats.report()
 
 
-def _parse_jsonl_line_str(raw: str, max_line_bytes: int, stats: _JsonlDiagnostics) -> Iterator[dict]:
+def _parse_jsonl_line_str(raw: str, max_line_bytes: int, stats: JsonlDiagnostics) -> Iterator[dict]:
     """Parse one physical JSONL line into at most one ``dict`` record."""
     if len(raw) > max_line_bytes:
         stats.oversized += 1
         return
+    if not raw.isascii() and re.search(r"[\udc80-\udcff]", raw):
+        stats.invalid_encoding += 1
+        raw = raw.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
     line = raw.strip()
     if not line:
         return
@@ -187,6 +180,9 @@ def _parse_jsonl_line_str(raw: str, max_line_bytes: int, stats: _JsonlDiagnostic
         stats.malformed += 1
         return
     if isinstance(record, dict):
+        stats.records += 1
+        if record.get("type") == "compaction" or record.get("subtype") == "compact_boundary":
+            stats.compactions += 1
         yield record
     else:
         stats.non_object += 1

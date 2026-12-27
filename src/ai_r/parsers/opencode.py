@@ -114,6 +114,7 @@ from ._opencode_v2 import (
 )
 from ._common import _qa_from_structured_answers, fold_orphan_thinking
 from ..redact import truncate_title
+from ._history import annotate_history
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -532,7 +533,7 @@ def _v1_sessions_from_conn(
             message_count=int(count),
             models=_session_models(count_cursor, sid),
         ))
-    return out
+    return annotate_history(conn, out, scoped=bool(params))
 
 
 def list_sessions(
@@ -544,7 +545,7 @@ def list_sessions(
     seen_ids: set[str] = set()
     for db_path, conn in _iter_dbs(base_dir, override):
         try:
-            for s in _v2_list_sessions(conn, db_path):
+            for s in annotate_history(conn, _v2_list_sessions(conn, db_path)):
                 if s.uuid not in seen_ids:
                     seen_ids.add(s.uuid)
                     sessions.append(s)
@@ -572,7 +573,7 @@ def _read_session_by_uuid(
         try:
             v2_sess = _v2_read_session(conn, db_path, uuid)
             if v2_sess is not None:
-                return v2_sess
+                return annotate_history(conn, [v2_sess], single=True)[0]
             if not _has_table(conn, "session"):
                 continue
             conn.row_factory = sqlite3.Row
@@ -588,11 +589,12 @@ def _read_session_by_uuid(
             ).fetchone()[0]
             session = _row_to_session(row, db_path)
             # See list_sessions: replace() preserves kind / parent_uuid.
-            return dataclasses.replace(
+            item = dataclasses.replace(
                 session,
                 message_count=int(count),
                 models=_session_models(count_cursor, uuid),
             )
+            return annotate_history(conn, [item], single=True)[0]
         except sqlite3.Error:
             continue
     raise FileNotFoundError(f"OpenCode session {uuid!r} not found")
@@ -1147,7 +1149,7 @@ def children_of(
     seen_ids: set[str] = set()
     for db_path, conn in _iter_dbs(base_dir, override):
         try:
-            for s in _v2_list_sessions(conn, db_path, parent_id=parent_uuid):
+            for s in annotate_history(conn, _v2_list_sessions(conn, db_path, parent_id=parent_uuid), scoped=True):
                 if s.uuid not in seen_ids:
                     seen_ids.add(s.uuid)
                     sessions.append(s)

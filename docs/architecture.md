@@ -157,6 +157,15 @@ Explicit database paths retain priority. ZCode user messages preserve the
 source in `extra.semantics` and normalize `real_user` to `human`, and
 `system` or `agent_runtime` to `harness`. Unknown event origins stay unset.
 
+### Session source diagnostics
+
+`parsers/_history.py` records JSONL losses during the existing scan and checks
+SQLite message and part rows with the history decoder. SQLite inventory reads
+payloads to validate them, including recovered OpenCode tails. Single-session
+checks restrict the query to the requested IDs. The CLI and MCP expose the
+same `Session.completeness` before pagination. For large SQLite databases the
+validation cost grows with the number and size of stored payloads.
+
 ### Search deadlines
 
 The CLI and MCP transport route session searches through

@@ -548,6 +548,11 @@ def test_partial_migration_recovers_only_proven_tail(mixed_v24_db: Path) -> None
     assert next(s for s in opencode.list_sessions(override=path) if s.uuid == sid) == item
     usage = opencode.read_token_usage(sid, override=path)
     assert usage and (usage["input"], usage["output"], usage["total"]) == (10, 27, 37)
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
+        db.execute("UPDATE part SET data='{' WHERE id='tail-part'")
+    assert opencode.read_session(sid, override=path).completeness["issues"] == {"parts": 1}
+    listed = next(s for s in opencode.list_sessions(override=path) if s.uuid == sid)
+    assert listed.completeness["status"] == "partial"
 
 @pytest.mark.parametrize("legacy_id", ["ov-v1-m0", "ov-v2-m0"])
 def test_incompatible_legacy_history_keeps_v2(mixed_v24_db: Path, legacy_id: str) -> None:

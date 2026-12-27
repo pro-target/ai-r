@@ -102,6 +102,7 @@ from ai_r.parsers._common import (  # noqa: E402
     project_dir_matches,
 )
 from ai_r.parsers._noise import NOISE_MODES, noise_allows  # noqa: E402
+from ai_r.parsers._history import read_checked  # noqa: E402
 from ai_r.ranking import bm25_scores as _bm25_scores, tokenize as _tokenize  # noqa: E402
 from ai_r.semantic import semantic_order as _semantic_order  # noqa: E402
 from ai_r.outcome import session_outcome as _session_outcome  # noqa: E402
@@ -411,6 +412,7 @@ def _session_summary(
         "title": session.title,
         "date": date_iso,
         "message_count": session.message_count,
+        "completeness": session.completeness,
         "kind": session.kind,
         "parent_uuid": session.parent_uuid,
         "project_dir": session.project_dir,
@@ -1381,11 +1383,13 @@ def read_session(
     # second parse of the transcript.
     session_parser: Optional[ParserModule] = _PARSERS.get(session.agent)
     raw_messages: List[Any] = []
+    message_read_failed = False
     if session_parser is not None:
         try:
-            raw_messages = session_parser.read_messages(session.uuid)
+            raw_messages, message_read_failed = read_checked(session_parser.read_messages, session.uuid)
         except (FileNotFoundError, ValueError, OSError):
             raw_messages = []
+            message_read_failed = True
     projected = _project_messages(
         raw_messages, hard_cap=_MESSAGES_HARD_CAP + 1,
         include_thinking=include_thinking,
@@ -1417,6 +1421,7 @@ def read_session(
         projected = projected[:limit]
 
     summary = _session_summary(session)
+    summary["completeness"] = session.after_read(raw_messages, message_read_failed)
     summary["messages"] = projected
     summary["total"] = total
     summary["offset"] = offset
