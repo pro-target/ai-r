@@ -726,22 +726,25 @@ def test_relevance_reuses_search_sessions_bm25() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_relevance_order_on_real_data(real_claude_home: Path) -> None:
+def _real_relevance_scores() -> list[float]:
+    """Keep the source text local and return only scores to the assertion."""
     from ai_r.ranking import bm25_scores, tokenize
 
     term = "the"
-    # BM25 depends on the whole matching corpus. Re-scoring only the first
-    # page changes the document frequencies and average document length.
+    # query ranks before pagination and redaction. Both would change the
+    # document lengths or frequencies used when recomputing BM25.
     events = query(
         text=term, agent="claude", sort="relevance", type="user_turn",
-        limit=0,
+        limit=0, redact=False,
     )
-    if len(events) < 2:
+    docs = [tokenize((e["text"] or "").lower()) for e in events]
+    return bm25_scores(tokenize(term), docs)
+
+
+def test_relevance_order_on_real_data(real_claude_home: Path) -> None:
+    scores = _real_relevance_scores()
+    if len(scores) < 2:
         pytest.skip("not enough matching real user turns for a parity check")
-    # Recompute BM25 over the returned texts; the returned order must be
-    # non-increasing in score (identical scorer, identical inputs).
-    docs = [(e["text"] or "").lower() for e in events]
-    scores = bm25_scores(tokenize(term), [tokenize(d) for d in docs])
     assert scores == sorted(scores, reverse=True)
 
 
