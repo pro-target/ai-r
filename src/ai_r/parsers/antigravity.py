@@ -1147,6 +1147,10 @@ def _scan_brain(
     pending_tool_calls = 0
 
     for record in records:
+        content = record.get("content")
+        parts = content if isinstance(content, list) else [content]
+        if any(isinstance(p, dict) and not isinstance(p.get("type", ""), str) for p in parts):
+            diagnostics.invalid_payload += 1
         ts = _parse_record_timestamp(record)
         if ts is not None and (latest_ts is None or ts > latest_ts):
             latest_ts = ts
@@ -1632,14 +1636,15 @@ def _antigravity_message_from_record(
             if not isinstance(part, dict):
                 continue
             ptype = part.get("type", "")
-            if ptype in _TOOL_PART_TYPES:
+            if isinstance(ptype, str) and ptype in _TOOL_PART_TYPES:
                 _record_tool(part)
                 continue
             t = part.get("text", "")
             if isinstance(t, str) and t:
                 text_chunks.append(t)
     elif isinstance(content, dict):
-        if content.get("type", "") in _TOOL_PART_TYPES:
+        ptype = content.get("type", "")
+        if isinstance(ptype, str) and ptype in _TOOL_PART_TYPES:
             _record_tool(content)
     elif isinstance(content, str):
         if content:

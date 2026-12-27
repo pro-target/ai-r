@@ -82,6 +82,16 @@ def test_codex_event_only_and_isolated_diagnostics(fake_codex_session):
     assert not codex.read_session(item.uuid).completeness["issues"]
 
 
+@pytest.mark.parametrize("content", [{"type": []}, [{"type": {}}]])
+def test_antigravity_bad_part_type_preserves_neighbor(fake_antigravity_brain_with_transcript, content):
+    brain = fake_antigravity_brain_with_transcript
+    path = brain / ".system_generated/logs/transcript_full.jsonl"
+    bad = {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": content}
+    path.write_text(json.dumps(bad) + "\n" + path.read_text())
+    assert antigravity.read_session(brain.name).completeness["status"] == "partial"
+    assert any(m.text == "Set up the lab" for m in antigravity.read_messages(brain.name))
+
+
 def test_overview_fallback_after_system_only_transcript(fake_antigravity_brain):
     path = fake_antigravity_brain / ".system_generated/logs/transcript_full.jsonl"
     path.write_text('{"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"notice"}\n')
