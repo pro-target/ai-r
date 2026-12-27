@@ -101,18 +101,24 @@ def _hash_session_rows(conn: sqlite3.Connection, ids: set[str], queries: dict[st
                 sql = sql.replace(",time_updated,", ",")
         # Storage order can change after VACUUM. A different order only causes
         # a fresh parse, so the large part tables need no sorting.
-        for row in conn.execute(sql):
-            checksum = hashes.get(row[0])
-            if checksum is None:
-                continue
-            checksum.update(table.encode())
-            # Keep large JSON bodies out of repr() and never store them in the index.
-            checksum.update(repr(tuple(row[1:-1])).encode())
-            value = row[-1]
-            content = value if isinstance(value, bytes) else repr(value).encode()
-            checksum.update(len(content).to_bytes(8, "big"))
-            checksum.update(content)
+        _update_row_hashes(hashes, table, conn.execute(sql))
     return {sid: checksum.hexdigest() for sid, checksum in hashes.items()}
+
+
+def _update_row_hashes(hashes, table: str, rows: sqlite3.Cursor, *, collect: bool = False) -> None:
+    tag = table.encode()
+    for row in rows:
+        checksum = hashes.get(row[0])
+        if checksum is None:
+            if not collect or not isinstance(row[0], str):
+                continue
+            checksum = hashes[row[0]] = sha256()
+        checksum.update(tag)
+        checksum.update(repr(tuple(row[1:-1])).encode())
+        value = row[-1]
+        content = value if isinstance(value, bytes) else repr(value).encode()
+        checksum.update(len(content).to_bytes(8, "big"))
+        checksum.update(content)
 
 
 def verified_exclusions(

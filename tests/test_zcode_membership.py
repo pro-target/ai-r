@@ -142,3 +142,59 @@ def test_opencode_valid_text_becoming_blob_reopens_membership(fake_opencode_db, 
     direct = read_checked(query, agent="opencode", text=_NEEDLE, scanned_sessions_out={})
     assert direct == ([], True)
     assert read_checked(query, agent="opencode", text=_NEEDLE) == direct
+
+
+def test_parallel_zcode_fingerprints_stable_across_workers_and_growth(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _zcode_inventory as inventory
+
+    monkeypatch.setattr(inventory, "_FINGERPRINT_ROWS", 4)
+    monkeypatch.setattr(inventory, "MIN_BYTES", 0)
+    with closing(sqlite3.connect(fake_zcode_db)) as db:
+        ids = {sid for (sid,) in db.execute("SELECT id FROM session")}
+        monkeypatch.setattr(inventory, "WORKERS", 1)
+        serial = inventory.session_fingerprints(db, ids)
+        monkeypatch.setattr(inventory, "WORKERS", 2)
+        assert inventory.session_fingerprints(db, ids) == serial
+        db.execute("UPDATE part SET rowid=9223372036854775807 WHERE id='zc-p-0'")
+        db.commit()
+        grown = inventory.session_fingerprints(db, ids)
+        assert {sid for sid in ids if grown[sid] != serial[sid]} == {"sess_test-zc-1"}
+
+
+def test_shadowed_rowid_keeps_zcode_events_visible(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _zcode_inventory as inventory
+
+    monkeypatch.setattr(inventory, "MIN_BYTES", 0)
+    monkeypatch.setattr(inventory, "WORKERS", 2)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("ALTER TABLE part ADD COLUMN ROWID INTEGER")
+        db.commit()
+        assert query(agent="zcode", text=_NEEDLE) == []
+        db.execute("UPDATE part SET data=? WHERE id='zc-p-0'", (json.dumps({"type": "text", "text": _NEEDLE}),))
+        db.commit()
+        assert len(query(agent="zcode", text=_NEEDLE)) == 1
+
+
+def test_zcode_hashes_read_view_and_recover_after_worker_failure(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _zcode_inventory as inventory
+
+    with closing(sqlite3.connect(fake_zcode_db)) as db:
+        ids = {sid for (sid,) in db.execute("SELECT id FROM session")}
+        monkeypatch.setattr(inventory, "MIN_BYTES", 0)
+        monkeypatch.setattr(inventory, "WORKERS", 1)
+        expected = inventory.session_fingerprints(db, ids)
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("worker unavailable")
+
+        monkeypatch.setattr(inventory, "WORKERS", 2)
+        monkeypatch.setattr(inventory, "ProcessPoolExecutor", fail)
+        assert inventory.session_fingerprints(db, ids) == expected
+
+        db.executescript("ALTER TABLE part RENAME TO restored; CREATE VIEW part AS SELECT * FROM restored;")
+        assert query(agent="zcode", text=_NEEDLE) == []
+        db.execute("UPDATE restored SET data=? WHERE id='zc-p-0'", (json.dumps({"type": "text", "text": _NEEDLE}),))
+        db.commit()
+        expected_rows = query(agent="zcode", text=_NEEDLE, scanned_sessions_out={})
+        assert len(expected_rows) == 1
+        assert query(agent="zcode", text=_NEEDLE) == expected_rows

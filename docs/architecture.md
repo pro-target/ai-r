@@ -556,7 +556,11 @@ private index directory. A matching database and WAL generation permits
 reuse. After a write, the reader hashes the source rows for each session,
 including SQLite value types, before skipping unchanged non-matches.
 The hash follows message ownership for legacy parts and includes ZCode
-part order and tool usage. OpenCode also covers legacy tails. Nonstandard
+part order and tool usage. OpenCode also covers legacy tails.
+Large ZCode stores hash message and part rows in fixed ranges. Workers
+return only per-session digests. The reader combines them in range order,
+retries serially on worker failure and checks that the database and WAL
+remained stable before using the exclusions. Nonstandard
 ownership comparisons can require a full read. An unreadable JSON row
 keeps its session eligible for retry while other verified memberships
 remain reusable. After canonical source selection,
