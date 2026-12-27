@@ -25,7 +25,7 @@ from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
 from ai_r.origin import classify_origin
 from ai_r.find_file_edits import to_utc_aware
-from ai_r.parsers import PARSERS, Message, iso, target_agents
+from ai_r.parsers import PARSERS, Message, ParserModule, iso, target_agents
 from ai_r.parsers._common import (
     _cached_agent_sessions,
     cached_read_messages,
@@ -43,7 +43,7 @@ from ai_r.events._common import (
     classify_tool,
     resolve_tool,
 )
-from ai_r.events._uuid_index import SearchIndex, matching_events
+from ai_r.events._uuid_index import SearchIndex, matching_events, prepare_inventories
 
 
 # --- plan signals (INTERNAL, agent-specific normalization) ----------------
@@ -1126,7 +1126,18 @@ def iter_events(
     """
     validate_noise(noise)
     wanted_sessions = normalize_session_filter(session)
-    for agent_name in target_agents(agent):
+    agents = target_agents(agent)
+    inventories = {}
+    index_needle = (
+        _uuid_text if wanted_sessions is None and not parent and not project_dir and noise == "include" else None
+    )
+    if index_needle:
+        parallel: dict[str, ParserModule] = {
+            name.value: PARSERS[name] for name in agents if name.value in ("CODEX", "OPENCODE")
+        }
+        if len(parallel) == 2:
+            inventories = prepare_inventories(index_needle, parallel)
+    for agent_name in agents:
         parser = PARSERS[agent_name]
         if (
             wanted_sessions is not None
@@ -1145,9 +1156,13 @@ def iter_events(
             continue
         agent_lc = agent_name.value.lower()
         index = None
-        if _uuid_text and wanted_sessions is None and not parent and not project_dir and noise == "include":
-            index = SearchIndex(agent_name.value, parser, _uuid_text)
-        sessions = index.sessions() if index else _cached_agent_sessions(agent_name.value, parser)
+        if agent_name.value in inventories:
+            index, sessions = inventories[agent_name.value]
+        elif index_needle:
+            index = SearchIndex(agent_name.value, parser, index_needle)
+            sessions = index.sessions()
+        else:
+            sessions = _cached_agent_sessions(agent_name.value, parser)
         if scanned_sessions_out is not None and not (index and index.partial_inventory):
             scanned_sessions_out[agent_lc] = sessions
         # ``parent`` subtree closure is per-agent (parent_uuid never crosses

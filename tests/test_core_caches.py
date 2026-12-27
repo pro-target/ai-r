@@ -193,6 +193,38 @@ def test_opencode_uuid_search_rechecks_changed_parts_only(fake_opencode_db, monk
     assert scanned == ["test-oc-1", "test-oc-1"]
 
 
+def test_opencode_reuses_unchanged_database_fingerprints(fake_opencode_db, monkeypatch, tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from shutil import copyfile
+
+    from ai_r.events import query
+    from ai_r.parsers import opencode
+
+    archive = tmp_path / "archive.db"
+    copyfile(fake_opencode_db, archive)
+    with closing(sqlite3.connect(archive)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("UPDATE session SET id='archived' WHERE id='test-oc-2'")
+        db.execute("UPDATE message SET session_id='archived' WHERE session_id='test-oc-2'")
+    monkeypatch.setattr(opencode, "_resolve_db_paths", lambda *args: [str(fake_opencode_db), str(archive)])
+    needle = "6492b334-31ca-4740-accf-c80caa66bc86"
+    assert not query(agent="opencode", text=needle)
+    scanned = []
+    read = opencode.session_fingerprints
+
+    def trace(conn, ids):
+        scanned.append(ids)
+        return read(conn, ids)
+
+    monkeypatch.setattr(opencode, "session_fingerprints", trace)
+    with closing(sqlite3.connect(fake_opencode_db)) as db, db:
+        db.execute("UPDATE part SET data=? WHERE message_id='m-0'",
+                   ('{"type":"text","text":"' + needle + '"}',))
+    assert [hit["session_id"] for hit in query(agent="opencode", text=needle)] == ["test-oc-1"]
+    assert scanned == [{"test-oc-1", "test-oc-2"}]
+
+
 def test_damaged_index_is_rebuilt(fake_codex_session, monkeypatch, tmp_path):
     from ai_r.events import query
     from ai_r.events._uuid_store import Store, digest
@@ -378,6 +410,27 @@ def test_uuid_plan_result_masks_copied_refs_on_each_read(fake_antigravity_brain_
     assert secret in str(raw)
     assert secret not in str(query(**params))
     assert query(**params, redact=False) == raw
+
+
+def test_uuid_search_overlaps_independent_inventory_reads(
+    fake_codex_session, fake_opencode_db, monkeypatch
+):
+    from ai_r.events import query
+    from ai_r.events._uuid_index import SearchIndex
+
+    needle = "6815af1f-6190-4cd3-8c09-7618581fd596"
+    fake_codex_session.write_text(fake_codex_session.read_text().replace("Done.", needle))
+    monkeypatch.setenv("OPENCODE_DB", str(fake_opencode_db))
+    barrier = threading.Barrier(2)
+    read = SearchIndex.sessions
+
+    def check(index):
+        if index.agent in ("CODEX", "OPENCODE"):
+            barrier.wait(timeout=2)
+        return read(index)
+
+    monkeypatch.setattr(SearchIndex, "sessions", check)
+    assert [r["session_id"] for r in query(text=needle)] == ["test-codex-1"]
 
 
 def test_uuid_query_matches_full_event_scan_across_six_agents(

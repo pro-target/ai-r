@@ -58,6 +58,10 @@ def source_stamp(path: str) -> tuple:
         return stamp, tree
     try:
         wal = file_stamp(os.path.realpath(path) + "-wal")
+        # Opening a database for reading may create an empty WAL. Only a
+        # nonempty journal can contain changes outside the main database.
+        if wal[2] == 0:
+            return stamp, None
     except FileNotFoundError:
         wal = None
     return stamp, wal

@@ -14,7 +14,7 @@ from ._opencode_db import _json_or_none, _sqlite_text
 from .models import Session
 
 MIN_BYTES = 256 * 1024 * 1024
-WORKERS = min(12, os.cpu_count() or 1)
+WORKERS = min(14, os.cpu_count() or 1)
 
 
 @dataclass
