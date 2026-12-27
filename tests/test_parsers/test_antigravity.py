@@ -719,6 +719,55 @@ def test_fallback_3_subagents_json_in_parent_brain(tmp_sessions_dir: Path) -> No
 # ---------------------------------------------------------------------------
 
 
+def test_restarted_steps_keep_order_and_distinct_results(tmp_sessions_dir: Path) -> None:
+    from ai_r.events import get_body, query
+
+    uid = "ag-restarted"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    records = []
+    for label in ("before", "after"):
+        records.extend([
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": label},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+             "tool_calls": [{"name": "read_file", "args": {"path": label}}]},
+            {"step_index": 2, "type": "GENERIC", "source": "MODEL", "content": label + " result"},
+        ])
+    _write_jsonl_lines(path, records)
+    messages = antigravity.read_messages(uid)
+    assert [m.role for m in messages] == ["user", "assistant", "user", "assistant"]
+    assert [m.text for m in messages[::2]] == ["before", "after"]
+    calls = query(agent="antigravity", session=uid, type="tool_call", limit=0)
+    assert len(calls) == 2
+    results = [get_body(e["id"], agent="antigravity", tool_result=True) for e in calls]
+    assert [r["body"] for r in results] == ["before result", "after result"]
+    assert results[0]["tool_use_id"] != results[1]["tool_use_id"]
+
+
+def test_explicit_result_ids_take_priority_over_arrival_order(tmp_sessions_dir: Path) -> None:
+    from ai_r.events import get_body, query
+
+    uid = "ag-explicit-links"
+    path = (tmp_sessions_dir / ".gemini" / "antigravity" / "brain" / uid
+            / ".system_generated" / "logs" / "transcript_full.jsonl")
+    records = [
+        {"step_index": 0, "type": "PLANNER_RESPONSE", "source": "MODEL",
+         "tool_calls": [{"name": "first", "id": "a"}, {"name": "second", "id": "b"}]},
+        {"step_index": 1, "type": "GENERIC", "source": "MODEL", "tool_use_id": "b", "content": "B"},
+        {"step_index": 2, "type": "GENERIC", "source": "MODEL", "tool_use_id": "unknown", "content": "other"},
+        {"step_index": 3, "type": "GENERIC", "source": "MODEL", "tool_use_id": "a", "content": "A"},
+    ]
+    _write_jsonl_lines(path, records)
+    assistant, orphan = antigravity.read_messages(uid)
+    assert {r["tool_use_id"]: r["content"] for r in assistant.tool_result} == {"a": "A", "b": "B"}
+    assert orphan.role == "tool"
+    assert orphan.tool_result[0]["content"] == "other"
+    assert orphan.tool_result[0]["tool_use_id"] == "unknown"
+    _write_jsonl_lines(path, records + [{**records[-1], "step_index": 4}])
+    first = query(agent="antigravity", session=uid, type="tool_call")[0]
+    assert get_body(first["id"], agent="antigravity", tool_result=True)["error"] == "ambiguous_result"
+
+
 def test_non_monotonic_step_index_and_tool_correlation(tmp_sessions_dir: Path) -> None:
     uid = "ag-corr-1"
     transcript = (

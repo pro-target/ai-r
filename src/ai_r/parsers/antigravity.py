@@ -46,7 +46,7 @@ import os
 import re
 import sqlite3
 import urllib.parse
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -976,18 +976,24 @@ def _step_index_of(record: dict) -> Optional[int]:
 
 
 def _sort_records_by_step_index(records: List[dict]) -> List[dict]:
-    """Stably sort transcript records by ``step_index`` when present."""
-    if not records:
-        return records
-    indexed = list(enumerate(records))
-    indexed.sort(
-        key=lambda item: (
-            0 if _step_index_of(item[1]) is not None else 1,
-            _step_index_of(item[1]) or 0,
-            item[0],
-        )
-    )
-    return [rec for _, rec in indexed]
+    """Sort within each run. A resumed transcript can start again at user step zero."""
+    ordered: List[dict] = []
+    start = 0
+    seen_zero = False
+    for i, record in enumerate(records):
+        if _step_index_of(record) != 0 or record.get("type") != "USER_INPUT":
+            continue
+        if seen_zero:
+            ordered.extend(sorted(records[start:i], key=_step_order))
+            start = i
+        seen_zero = True
+    ordered.extend(sorted(records[start:], key=_step_order))
+    return ordered
+
+
+def _step_order(record: dict) -> tuple[bool, int]:
+    index = _step_index_of(record)
+    return index is None, index or 0
 
 
 def _safe_nonneg_int(val: Any) -> Optional[int]:
@@ -1222,16 +1228,17 @@ def _scan_brain(
         else:
             content_part = ""
         tail_blob = f"{err_part} {content_part}".lower()
+        system_error = _is_system_error_record(tail) and bool(_extract_system_error_text(tail))
         has_err_context = (
             bool(err_part.strip())
             or tail_status in ("ERROR", "INVALID")
-            or _is_system_error_record(tail)
+            or system_error
         )
         if has_err_context and (
             "resource_exhausted" in tail_blob or "429" in tail_blob
         ):
             stop_reason = "quota_exhausted"
-        elif tail_status in ("ERROR", "INVALID"):
+        elif has_err_context:
             stop_reason = "error"
         elif (
             tail_status == "RUNNING"
@@ -1572,7 +1579,7 @@ def _extract_antigravity_quotes(
 
 
 def _antigravity_message_from_record(
-    record: dict, *, fallback_step_id: int = 0
+    record: dict, *, fallback_step_id: int = 0, step_occurrence: int = 1
 ) -> Optional[Message]:
     """Map one Antigravity user, assistant, or system-error record to :class:`Message`."""
     source = record.get("source", "")
@@ -1635,6 +1642,8 @@ def _antigravity_message_from_record(
             entry["tool_use_id"] = raw_id
         elif assign_id:
             entry["tool_use_id"] = f"ag-step-{step_id}-{len(tool_use)}"
+            if step_occurrence > 1:
+                entry["tool_use_id"] += f"-{step_occurrence}"
         tool_use.append(entry)
 
     if role == "assistant":
@@ -1732,6 +1741,7 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
     active_assistant_idx: Optional[int] = None
     pending_calls: deque[Tuple[str, str]] = deque()
     active_tool_results: List[dict] = []
+    step_occurrences: Counter[int] = Counter()
 
     def _flush_active() -> None:
         nonlocal active_assistant_idx, active_tool_results
@@ -1756,20 +1766,29 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
             and isinstance(rtype, str)
             and rtype in _TOOL_RESULT_TYPES
         ):
-            if active_assistant_idx is not None and pending_calls:
-                call_id, call_name = pending_calls.popleft()
+            link = record.get("tool_use_id")
+            call = None
+            if isinstance(link, str) and link:
+                call = next((item for item in pending_calls if item[0] == link), None)
+                if call is not None:
+                    pending_calls.remove(call)
+            elif pending_calls:
+                call = pending_calls.popleft()
+            if call is not None:
+                call_id, call_name = call
                 active_tool_results.append(
                     _extract_tool_result_entry(
                         record, tool_use_id=call_id, tool_name=call_name
                     )
                 )
             else:
-                _flush_active()
                 messages.append(
                     Message(
                         role="tool",
                         text="",
-                        tool_result=(_extract_tool_result_entry(record),),
+                        tool_result=(_extract_tool_result_entry(
+                            record, tool_use_id=link if isinstance(link, str) and link else None
+                        ),),
                         timestamp=_parse_record_timestamp(record),
                     )
                 )
@@ -1778,7 +1797,13 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
         # SYSTEM / SYSTEM_SDK and other non-conversation records: skip
         # non-error notices without disrupting pending tool-call correlation,
         # while surfacing quota/execution errors with explicit text.
-        parsed = _antigravity_message_from_record(record, fallback_step_id=rec_idx)
+        step_id = _step_index_of(record)
+        if step_id is None:
+            step_id = rec_idx
+        step_occurrences[step_id] += 1
+        parsed = _antigravity_message_from_record(
+            record, fallback_step_id=rec_idx, step_occurrence=step_occurrences[step_id]
+        )
         if parsed is None:
             continue
 

@@ -418,6 +418,8 @@ def _session_summary(
     }
     if "record_counts" in session.extra:
         result["record_counts"] = session.extra["record_counts"]
+    if "stop_reason" in session.extra:
+        result["stop_reason"] = session.extra["stop_reason"]
     if now is not None:
         threshold = stall_seconds() if stale_sec is None else stale_sec
         recency = session_activity(session.date, now, threshold)

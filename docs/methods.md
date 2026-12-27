@@ -155,6 +155,11 @@ Redaction runs before the character limit.
 Antigravity session summaries expose `record_counts` with `messages`,
 `tool_results`, `system` and `other`. The legacy `message_count` counts all
 source records. The projected message list can fold results into their calls.
+Antigravity preserves run order across step resets and matches explicit result
+IDs before using arrival order. Its summaries expose `stop_reason` when
+available. A terminal system failure reports `error` or `quota_exhausted`.
+For failed ZCode tools with empty output, the result contains the recorded
+error text when present.
 
 ## Tool calls under wrappers (`tool_kind` / `tool_resolved`)
 

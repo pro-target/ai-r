@@ -295,6 +295,11 @@ Check that `record_counts` sums to `message_count`. Compare the call input
 with the result of `get_body(id, tool_result=True)` and
 `ai-r get-body ID --tool-result --json`. Check the result against its source.
 Remove the link or duplicate the result and expect an explicit error.
+Repeat a user step at index zero with the same tool in each run. Check the
+message order and retrieve each result separately. Reverse two explicitly
+identified results and verify their call IDs. Compare `stop_reason` for a
+terminal system failure and a peer notice. For a failed ZCode call with empty
+output, check the recorded error text and `is_error`.
 
 </details>
 

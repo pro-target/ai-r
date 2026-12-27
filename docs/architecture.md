@@ -250,7 +250,11 @@ the same non-empty tool ID. The default input and opt-in output share
 redaction and character limits. Antigravity classifies source records during
 its existing metadata scan. Its `record_counts` separates messages, results,
 system records and other entries. The legacy `message_count` remains the
-source record total.
+source record total. Antigravity sorts steps within each run when a user step
+restarts at zero. Generated call IDs distinguish repeated steps. Explicit
+result IDs take priority over arrival order. A terminal system failure can
+set `stop_reason` even when delivery of the notice has status `DONE`.
+ZCode uses the recorded error text when a failed tool has empty output.
 
 The **model dimension** rides on that same taxonomy, not beside it: parsers
 extract the producing model where the format records one (`Message.model`,

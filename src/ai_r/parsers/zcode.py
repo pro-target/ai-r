@@ -649,7 +649,7 @@ def _build_message(
             tool_use.append(tu_entry)
             output = state.get("output")
             is_error = state.get("status") == "error"
-            if output is None and is_error:
+            if is_error and (output is None or output == ""):
                 # An errored call frequently carries no ``output``; the
                 # ``state.error`` string IS the result — surface it.
                 err = state.get("error")
