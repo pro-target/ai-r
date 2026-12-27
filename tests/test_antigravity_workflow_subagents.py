@@ -2,8 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 from ai_r.parsers import antigravity
 
@@ -256,3 +261,118 @@ def test_root_session_with_self_root_uuid_not_subagent(
     for sess in (read_s, listed[session_uuid]):
         assert sess.parent_uuid is None
         assert sess.kind == "agent"
+
+
+def _metadata_session(tmp_sessions_dir: Path) -> tuple[Path, str]:
+    root = tmp_sessions_dir / ".gemini" / "antigravity"
+    uuid = "11111111-1111-4111-8111-111111111111"
+    _write_transcript(root / "brain" / uuid, [{
+        "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+        "status": "DONE", "created_at": "2026-12-04T19:00:00Z", "content": "test",
+    }])
+    return root, uuid
+
+
+@pytest.mark.parametrize("source", ["conversation", "summaries"])
+@pytest.mark.parametrize("sidecar", [None, "-wal", "-journal", "-shm"])
+def test_readonly_metadata_first_query(
+    tmp_sessions_dir: Path, monkeypatch, source: str, sidecar: str | None
+) -> None:
+    """A read-only connection can open successfully and fail on its first query."""
+    root, uuid = _metadata_session(tmp_sessions_dir)
+    if source == "conversation":
+        db = root / "conversations" / f"{uuid}.db"
+        _write_conv_db(db, _build_meta_blob(project_uri="file:///repo/proj"))
+    else:
+        db = root / "conversation_summaries.db"
+        _write_summaries_db(db, conversation_id=uuid, agent_name="")
+    with closing(sqlite3.connect(db)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    if sidecar:
+        Path(str(db) + sidecar).touch()
+    original = db.read_bytes()
+    connect = sqlite3.connect
+    calls = []
+
+    class CannotOpenSidecar(sqlite3.Connection):
+        def execute(self, *args, **kwargs):
+            calls.append(args[0])
+            exc = sqlite3.OperationalError("unable to open database file")
+            exc.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+            raise exc
+
+    def readonly(path, **kwargs):
+        if str(db) + "?mode=ro" in str(path) and "immutable" not in str(path):
+            kwargs["factory"] = CannotOpenSidecar
+        return connect(path, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", readonly)
+    monkeypatch.setattr(shutil, "copyfile", lambda *args: pytest.fail("copied entire database"))
+    expected = None if sidecar else "/repo/proj"
+    assert antigravity.read_session(uuid).project_dir == expected
+    assert next(s for s in antigravity.list_sessions() if s.uuid == uuid).project_dir == expected
+    assert calls and db.read_bytes() == original
+
+
+def test_live_metadata_in_wal(tmp_sessions_dir: Path) -> None:
+    root, uuid = _metadata_session(tmp_sessions_dir)
+    db = root / "conversations" / f"{uuid}.db"
+    _write_conv_db(db, _build_meta_blob(project_uri="file:///old"))
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("UPDATE trajectory_metadata_blob SET data=?",
+                       (_build_meta_blob(project_uri="file:///new"),))
+        writer.commit()
+        assert Path(str(db) + "-wal").stat().st_size > 0
+        assert antigravity.read_session(uuid).project_dir == "/new"
+
+
+@pytest.mark.parametrize("change", ["replace", "new_wal"])
+def test_unstable_metadata_snapshot(tmp_sessions_dir: Path, monkeypatch, change: str) -> None:
+    root, uuid = _metadata_session(tmp_sessions_dir)
+    db = root / "conversations" / f"{uuid}.db"
+    _write_conv_db(db, _build_meta_blob(project_uri="file:///old"))
+    connect = sqlite3.connect
+    queries = []
+
+    class RacingConnection(sqlite3.Connection):
+        def execute(self, statement, *args, **kwargs):
+            cursor = super().execute(statement, *args, **kwargs)
+            queries.append(statement)
+            if change == "new_wal":
+                Path(str(db) + "-wal").touch()
+            else:
+                replacement = db.with_suffix(".new")
+                _write_conv_db(replacement, _build_meta_blob(project_uri="file:///new"))
+                os.replace(replacement, db)
+            return cursor
+
+    def readonly(path, **kwargs):
+        if "immutable=1" in str(path):
+            kwargs["factory"] = RacingConnection
+        elif str(db) + "?mode=ro" in str(path):
+            exc = sqlite3.OperationalError("read-only directory")
+            exc.sqlite_errorcode = sqlite3.SQLITE_READONLY_DIRECTORY
+            raise exc
+        return connect(path, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", readonly)
+    assert antigravity.read_session(uuid).project_dir is None
+    assert len(queries) == 1
+
+
+def test_temporary_metadata_failure_is_not_cached(tmp_sessions_dir: Path, monkeypatch) -> None:
+    from ai_r.parsers._common import cached_list_sessions
+    from ai_r.parsers.models import AgentName
+
+    root, uuid = _metadata_session(tmp_sessions_dir)
+    db = root / "conversations" / f"{uuid}.db"
+    _write_conv_db(db, _build_meta_blob(project_uri="file:///recovered"))
+    with monkeypatch.context() as blocked:
+        def fail(*args, **kwargs):
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        blocked.setattr(sqlite3, "connect", fail)
+        assert cached_list_sessions(AgentName.ANTIGRAVITY, antigravity)[0].project_dir is None
+    assert cached_list_sessions(AgentName.ANTIGRAVITY, antigravity)[0].project_dir == "/recovered"

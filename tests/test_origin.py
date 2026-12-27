@@ -52,3 +52,15 @@ def test_standalone_workspace_rules_preserve_text_without_inventing_human_proven
     assert events[0].sha256 == _sha256("user_turn", rules, ())
     assert [classify_origin(m) for m in messages] == ["ambiguous", "human", "human"]
     assert {"origin": "ambiguous"} in events[0].refs
+
+
+def test_archived_codex_context_keeps_positions_without_attributing_rules_to_user():
+    rules = "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nOK\n</INSTRUCTIONS>"
+    envelope = rules + "\n<environment_context>\n  <cwd>/work</cwd>\n</environment_context>"
+    texts = [envelope, rules, envelope + "\nPlease explain", rules + "\nPlease explain",
+             "# AGENTS.md instructions", "Proceed"]
+    messages = [Message(role="user", text=text) for text in texts]
+    events = _messages_to_events(messages, session_id="s", agent="codex", session_ts=None)
+    assert [e.id for e in events] == [f"s:{i}" for i in range(len(texts))]
+    assert [e.sha256 for e in events] == [_sha256("user_turn", t, ()) for t in texts]
+    assert [e.refs[-1]["origin"] for e in events] == ["ambiguous"] * 2 + ["human"] * 4

@@ -66,13 +66,6 @@ def _id_matches_str(candidate: str, needles: tuple[str, ...]) -> bool:
     )
 
 
-def _safe_mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
-
-
 def _read_matched(
     sids: List[str], read_fn: Callable[[str], Session], needle_l: str
 ) -> List[Session]:
@@ -217,24 +210,20 @@ def _fast_claude(
 
 def _fast_codex(needles: tuple[str, ...], needle_l: str) -> List[Session]:
     from ai_r.parsers import codex
+    from ai_r.parsers._codex_files import discover_files
 
-    matched_paths: List[Path] = []
-    for root in codex._resolve_base_dir(None):
-        if not root.is_dir():
-            continue
-        for p in root.glob("**/rollout-*.jsonl"):
-            stem_l = p.stem.lower()
-            if _id_matches_str(stem_l, needles) or any(f"-{n}" in stem_l for n in needles):
-                if p.is_file():
-                    matched_paths.append(p)
-    matched_paths.sort(key=_safe_mtime, reverse=True)
+    def matches(p: Path) -> bool:
+        stem_l = p.name.removesuffix(".zst").removesuffix(".jsonl").lower()
+        return _id_matches_str(stem_l, needles) or any(f"-{n}" in stem_l for n in needles)
+
+    matched_paths = discover_files(codex._resolve_base_dir(None), matches)
     out: List[Session] = []
     seen_uids: set[str] = set()
     for p in matched_paths:
         sess = codex._scan_file(p)
         if sess is not None and sess.uuid not in seen_uids and _match_kind(sess, needle_l) == "id":
             seen_uids.add(sess.uuid)
-            out.append(sess)
+            out.append(codex.read_session(sess.uuid) if codex._interrupted(sess) else sess)
     return out
 
 

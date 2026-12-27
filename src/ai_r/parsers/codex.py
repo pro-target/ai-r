@@ -2,8 +2,8 @@
 
 Source layout (recursive)::
 
-    ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
-    ~/.codex/archived_sessions/YYYY/MM/DD/rollout-*.jsonl
+    ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]
+    ~/.codex/archived_sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]
 
 Each line is a JSON object with one of the following ``type`` values:
 
@@ -41,6 +41,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
+from ._codex_files import discover_files
 from ._codex_selection import _selection_metadata
 from ._common import (
     _is_valid_uuid,
@@ -291,22 +292,6 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
     )
 
 
-def _discover_files(roots: List[Path]) -> List[Path]:
-    """Return Codex rollout files under any of ``roots``, deduped and sorted by mtime desc."""
-    seen: set[Path] = set()
-    files: List[Path] = []
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for p in root.glob("**/rollout-*.jsonl"):
-            if not p.is_file() or p in seen:
-                continue
-            seen.add(p)
-            files.append(p)
-    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return files
-
-
 _FileSignature = Tuple[int, int, int, int, int]
 
 
@@ -318,8 +303,13 @@ def _header_uuid(path: Path, signature: _FileSignature) -> str:
     return uid
 
 
+class _IncompleteSummary(Exception):
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+
 @lru_cache(maxsize=4096)
-def _inventory_summary(
+def _cacheable_summary(
     path: Path, signature: _FileSignature,
 ) -> Session:
     """Reuse only metadata for unchanged files when a live rollout grows."""
@@ -327,7 +317,16 @@ def _inventory_summary(
     if session is None:
         # Exceptions are not cached. A failed read may succeed on retry.
         raise FileNotFoundError("no session metadata")
+    if session.completeness.get("issues", {}).get("unavailable"):
+        raise _IncompleteSummary(session)
     return session
+
+
+def _inventory_summary(path: Path, signature: _FileSignature) -> Session:
+    try:
+        return _cacheable_summary(path, signature)
+    except _IncompleteSummary as exc:
+        return exc.session
 
 
 def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
@@ -340,36 +339,46 @@ def candidate_sessions(
 ) -> List[Session]:
     """Resolve duplicate rollouts before excluding verified non-matches."""
     roots = _resolve_base_dir(base_dir)
-    sessions: List[Session] = []
-    seen_uuids: set[str] = set()
-    for path in _discover_files(roots):
+    chosen: dict[str, Session] = {}
+    excluded: set[str] = set()
+    for path in discover_files(roots):
         try:
             stamp = file_stamp(path)
             if skip is not None:
                 verified = skip(str(path), stamp, None)
-                if verified is not None:
-                    seen_uuids.add(verified)
+                if verified is not None and verified not in chosen:
+                    excluded.add(verified)
                     continue
-                sid = _header_uuid(path, stamp)
-                if sid in seen_uuids:
+                sid = verified or _header_uuid(path, stamp)
+                previous = chosen.get(sid)
+                if sid in excluded or (previous is not None and not _interrupted(previous)):
                     continue
-                if skip(str(path), stamp, sid) is not None:
-                    seen_uuids.add(sid)
+                if previous is None and skip(str(path), stamp, sid) is not None:
+                    excluded.add(sid)
                     continue
-            cached = _inventory_summary(path, stamp)
+            candidate = _inventory_summary(path, stamp)
         except OSError:
             mark_interrupted()
             continue
-        # Session is frozen, but callers may annotate the extra mapping.
-        session = _copy_summary(cached)
-        if session.uuid in seen_uuids:
-            # Two files claiming the same session id — keep the first
-            # (newest mtime) and ignore the rest.
-            continue
-        seen_uuids.add(session.uuid)
-        sessions.append(session)
+        if candidate.uuid not in excluded and _prefer(candidate, chosen.get(candidate.uuid)):
+            chosen[candidate.uuid] = candidate
+    sessions = [_copy_summary(session) for session in chosen.values()]
     sessions.sort(key=lambda s: s.date, reverse=True)
     return sessions
+
+
+def _interrupted(session: Session) -> bool:
+    return bool(session.completeness.get("issues", {}).get("unavailable"))
+
+
+def _prefer(candidate: Session, previous: Session | None) -> bool:
+    if previous is None:
+        return True
+    if not _interrupted(previous):
+        return False
+    if candidate.completeness.get("status") == "complete":
+        return True
+    return candidate.message_count > previous.message_count
 
 
 def _copy_summary(session: Session) -> Session:
@@ -399,7 +408,8 @@ def _find_session_file(
     if not _is_valid_uuid(uuid):
         raise ValueError(f"Invalid Codex session uuid: {uuid!r}")
     roots = _resolve_base_dir(base_dir)
-    for path in _discover_files(roots):
+    best: Session | None = None
+    for path in discover_files(roots):
         try:
             signature = file_stamp(path)
             if _header_uuid(path, signature) != uuid:
@@ -407,7 +417,12 @@ def _find_session_file(
             session = _inventory_summary(path, signature)
         except OSError:
             continue
-        return path, _copy_summary(session)
+        if _prefer(session, best):
+            best = session
+            if not _interrupted(session):
+                break
+    if best is not None:
+        return Path(best.path), _copy_summary(best)
     raise FileNotFoundError(f"Codex session {uuid!r} not found under {roots}")
 
 
@@ -800,7 +815,8 @@ def read_token_usage(
     requests: dict[str, dict[str, int]] = {}
     compacted = invalid = False
     thread_total: Optional[dict[str, int]] = None
-    for record in _session_records(path):
+    diagnostics = JsonlDiagnostics()
+    for record in _session_records(path, diagnostics):
         kind = record.get("type")
         payload = record["payload"]
         if kind not in ("compacted", "token_usage_record", "event_msg"):
@@ -841,6 +857,8 @@ def read_token_usage(
             for key, value in counters.items():
                 fallback[key] = fallback.get(key, 0) + value
 
+    if diagnostics.unavailable or diagnostics.total_limit:
+        return None
     usage = last_usage or fallback
     if compacted and (requests or invalid):
         if invalid:

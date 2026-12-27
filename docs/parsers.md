@@ -10,7 +10,7 @@ this file.
 | Agent        | Sessions found | Messages non-empty? | Notes                                  |
 |--------------|----------------|---------------------|----------------------------------------|
 | claude       | yes            | yes                 | Fully working.                         |
-| codex        | yes            | yes                 | Fully working.                         |
+| codex        | yes            | yes                 | JSONL and [Zstandard archives](methods.md#source-completeness). |
 | opencode     | yes            | yes                 | Reads message bodies from `part` table.|
 | pi           | yes            | yes (sparse)        | Working; many system/meta-only rows.   |
 | antigravity  | yes            | yes                 | Two-layer v1.5+ store across 4 roots:  |

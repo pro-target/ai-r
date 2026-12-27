@@ -7,7 +7,9 @@ from ai_r.parsers._history import sessions_scan_signature
 # Bump an agent's version when its searchable event text or body changes.
 # Antigravity v2 includes HTTP 429 notices previously omitted from events.
 # SQLite v2 retries damaged rows that previously looked like verified misses.
-_VERSIONS = {"ANTIGRAVITY": 2, "ZCODE": 2, "OPENCODE": 2}
+# Codex v2 discovers compressed rollouts. Antigravity v3 recovers metadata
+# from checkpointed databases in read-only directories.
+_VERSIONS = {"ANTIGRAVITY": 3, "CODEX": 2, "ZCODE": 2, "OPENCODE": 2}
 
 
 class Store:
