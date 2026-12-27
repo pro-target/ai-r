@@ -551,10 +551,15 @@ Unscoped UUID searches check Codex and OpenCode inventories concurrently.
 The event reader still emits the agents in their original order.
 Codex skips unchanged non-matches by file fingerprint before reading the
 header. It validates changed files independently when the active rollout grows.
-OpenCode keeps a fingerprint map per database in the same private index directory.
-The database and its nonempty WAL must match before reuse. After a change, it fingerprints the
-session, message and part rows for each session, including legacy tails.
-Legacy parts follow their owning message. After canonical source selection,
+OpenCode and ZCode keep separate fingerprint maps per database in the
+private index directory. A matching database and WAL generation permits
+reuse. After a write, the reader hashes the source rows for each session,
+including SQLite value types, before skipping unchanged non-matches.
+The hash follows message ownership for legacy parts and includes ZCode
+part order and tool usage. OpenCode also covers legacy tails. Nonstandard
+ownership comparisons can require a full read. An unreadable JSON row
+keeps its session eligible for retry while other verified memberships
+remain reusable. After canonical source selection,
 unchanged non-matches can skip message decoding even when another transcript
 changes. Antigravity includes sibling conversation metadata in the source
 signature because it can change which copy wins. Interrupted inventory

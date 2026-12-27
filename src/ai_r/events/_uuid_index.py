@@ -121,7 +121,7 @@ class SearchIndex:
         self.partial_inventory = False
 
     def _record_key(self, session: Session, stamp: tuple) -> str | None:
-        if self.agent == "OPENCODE":
+        if self.agent == "OPENCODE" or (self.agent == "ZCODE" and session.extra.get("source") != "rollout"):
             source = self.db_keys.get((session.path, session.uuid))
             return source[1] if source and source[0] == stamp else None
         if self.agent == "CODEX":
@@ -161,7 +161,7 @@ class SearchIndex:
                     pass
                 self.partial_inventory = False
                 self.records.clear()
-        if self.agent == "OPENCODE":
+        if self.agent in ("OPENCODE", "ZCODE") and hasattr(self.parser, "candidate_sessions"):
             def skip_db(path: str, stamp: tuple, fingerprints: dict[str, str]) -> set[str]:
                 excluded = set()
                 for sid, fingerprint in fingerprints.items():
@@ -200,7 +200,7 @@ class SearchIndex:
         return sessions
 
     def finish(self) -> None:
-        incremental = self.agent in ("CODEX", "OPENCODE")
+        incremental = self.agent in ("CODEX", "OPENCODE", "ZCODE")
         if self.complete or incremental:
             self.store.save(self.records, incremental=incremental, complete=self.complete)
 

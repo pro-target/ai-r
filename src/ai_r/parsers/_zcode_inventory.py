@@ -5,13 +5,14 @@ import multiprocessing
 import os
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 
 from .._local_index import Inventory as _Inventory
 from ._history import _apply_diagnostics, try_source_stamp
-from ._opencode_db import _json_or_none, _sqlite_text
+from ._opencode_db import _check_session_keys, _hash_session_rows, _json_or_none, _sqlite_text, verified_exclusions
 from .models import Session
 
 MIN_BYTES = 256 * 1024 * 1024
@@ -26,6 +27,25 @@ def message_model(message_data: dict | None) -> str | None:
     if isinstance(model, str) and model.strip():
         return model.strip()
     return None
+
+
+SELECT_MESSAGE_DATA = (
+    "SELECT data FROM message WHERE session_id = ? "
+    "ORDER BY time_created, id"
+)
+
+
+def session_models(cursor: sqlite3.Cursor, sid: str) -> tuple[str, ...]:
+    """Unique assistant ``modelId`` values for one session, in order."""
+    models: list[str] = []
+    for (blob,) in cursor.execute(SELECT_MESSAGE_DATA, (sid,)):
+        data = _json_or_none(blob)
+        if data is None or data.get("role") != "assistant":
+            continue
+        model = message_model(data)
+        if model is not None and model not in models:
+            models.append(model)
+    return tuple(models)
 
 
 _Positions = dict[tuple[str, str], tuple[int, str]]
@@ -45,6 +65,46 @@ def _ordered_models(ranges: list[_Positions]) -> dict[str, tuple[str, ...]]:
     for _, sid, model in sorted(positions):
         models[sid][model] = None
     return {sid: tuple(names) for sid, names in models.items()}
+
+
+def session_fingerprints(conn: sqlite3.Connection, ids: set[str]) -> dict[str, str]:
+    """Follow the ZCode reader's message owner, SQLite value type and part order."""
+    if not _has_message_key(conn.cursor()):
+        raise sqlite3.DatabaseError("message ownership is ambiguous")
+    _check_session_keys(conn, ("message", "tool_usage"))
+    conn.execute("PRAGMA mmap_size=2147418112")
+    # Use the same owner join as reading a session. A recovered part's
+    # redundant session_id can disagree with the owning message.
+    queries = {
+        "session": "SELECT id,* FROM session ORDER BY id",
+        "message": "SELECT session_id,id,time_created,typeof(data),CAST(data AS BLOB) FROM message NOT INDEXED",
+        "part": "SELECT m.session_id,p.id,p.message_id,p.time_created,p.sequence,typeof(p.data),"
+                "CAST(p.data AS BLOB) FROM part p NOT INDEXED JOIN message m ON p.message_id=m.id",
+    }
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_usage' COLLATE NOCASE").fetchone():
+        queries["tool_usage"] = (
+            "SELECT session_id,tool_call_id,approval_status,destructive,cancelled_by_user,"
+            "exit_code,duration_ms FROM tool_usage NOT INDEXED"
+        )
+    return _hash_session_rows(conn, ids, queries)
+
+
+def candidate_rows(
+    conn: sqlite3.Connection, path: str, stamp: tuple, rows: list[sqlite3.Row], seen: set[str],
+    skip: Callable[[str, tuple, dict[str, str]], set[str]],
+) -> list[sqlite3.Row] | None:
+    ids = {r["id"] for r in rows if isinstance(r["id"], str)}
+    excluded = verified_exclusions(conn, path, stamp, ids, seen, "zcode-fingerprints", session_fingerprints, skip)
+    if excluded is None:
+        return None
+    seen.update(excluded)
+    candidates = []
+    for row in rows:
+        sid = row["id"]
+        if isinstance(sid, str) and sid not in seen:
+            seen.add(sid)
+            candidates.append(row)
+    return candidates
 
 
 def _has_message_key(cursor: sqlite3.Cursor) -> bool:
