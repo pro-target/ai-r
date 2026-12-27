@@ -87,6 +87,8 @@ def test_wal_updates_invalidate_inventory_and_bodies(request, parser, fixture, s
 
 
 def test_large_zcode_scan_preserves_owner_order_and_diagnostics(fake_zcode_db, monkeypatch, tmp_path):
+    import os
+
     from ai_r.parsers import _history, _zcode_inventory
 
     path = str(fake_zcode_db)
@@ -100,8 +102,17 @@ def test_large_zcode_scan_preserves_owner_order_and_diagnostics(fake_zcode_db, m
     monkeypatch.setenv("AI_R_HOME", str(tmp_path / "candidate"))
     monkeypatch.setattr(_zcode_inventory, "MIN_BYTES", 0)
     monkeypatch.setattr(_zcode_inventory, "WORKERS", 2)
+    hints = []
+
+    def unavailable(fd, offset, length, advice):
+        hints.append(os.fstat(fd).st_ino)
+        raise OSError("unsupported")
+
+    monkeypatch.setattr(os, "posix_fadvise", unavailable, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_WILLNEED", 3, raising=False)
     monkeypatch.setattr(zcode, "zcode_counts_and_models", lambda *a: pytest.fail("unexpected full rescan"))
     assert zcode.list_sessions(override=path) == expected
+    assert hints == [fake_zcode_db.stat().st_ino]
     assert next(s for s in expected if s.uuid == "sess_test-zc-1").completeness["issues"] == {"parts": 1}
 
 

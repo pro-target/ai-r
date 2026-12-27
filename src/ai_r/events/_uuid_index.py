@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 from ai_r.events._common import Event
 from ai_r.events._uuid_store import Store, digest
@@ -187,3 +188,13 @@ class SearchIndex:
         incremental = self.agent in ("CODEX", "OPENCODE")
         if self.complete or incremental:
             self.store.save(self.records, incremental=incremental, complete=self.complete)
+
+
+def prepare_inventories(needle: str, parsers: Mapping[str, Any]) -> dict[str, tuple[SearchIndex, list[Session]]]:
+    """Overlap independent source checks while preserving event order in the caller."""
+    def read(agent: str) -> tuple[SearchIndex, list[Session]]:
+        index = SearchIndex(agent, parsers[agent], needle)
+        return index, index.sessions()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        return dict(zip(parsers, pool.map(read, parsers)))

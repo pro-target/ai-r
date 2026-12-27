@@ -21,6 +21,11 @@ def cache_dir(name: str) -> Path:
     return home / ".cache" / "ai-r" / name
 
 
+def uuid_index_dir() -> Path:
+    root = os.environ.get("AI_R_UUID_INDEX_DIR")
+    return Path(root).expanduser() if root else cache_dir("uuid-index")
+
+
 def load_index(path: Path) -> Any:
     try:
         info = path.lstat()

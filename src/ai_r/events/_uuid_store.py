@@ -1,26 +1,16 @@
 """Persistent UUID membership only. Never deserialize transcripts or source paths."""
 from __future__ import annotations
 
-import os
-from pathlib import Path
-
-from ai_r._local_index import cache_dir, digest, load_index, save_index
+from ai_r._local_index import digest, load_index, save_index, uuid_index_dir
 from ai_r.parsers._history import sessions_scan_signature
 
 _VERSION = 1
 
 
-def _folder() -> Path:
-    root = os.environ.get("AI_R_UUID_INDEX_DIR")
-    if root:
-        return Path(root).expanduser()
-    return cache_dir("uuid-index")
-
-
 class Store:
     def __init__(self, agent: str, roots: list[str]) -> None:
         self.roots = roots
-        self.path = _folder() / (digest((agent, roots, _VERSION)) + ".json")
+        self.path = uuid_index_dir() / (digest((agent, roots, _VERSION)) + ".json")
         self.signature = sessions_scan_signature(roots)
         self.version = ""
         self.records: dict[str, tuple[str, frozenset[str]]] = {}
