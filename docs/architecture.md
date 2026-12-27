@@ -163,8 +163,10 @@ source in `extra.semantics` and normalize `real_user` to `human`, and
 SQLite message and part rows with the history decoder. SQLite inventory reads
 payloads to validate them, including recovered OpenCode tails. Single-session
 checks restrict the query to the requested IDs. The CLI and MCP expose the
-same `Session.completeness` before pagination. For large SQLite databases the
-validation cost grows with the number and size of stored payloads.
+same `Session.completeness` before pagination. The first full SQLite scan
+reads every payload. A bounded process-local cache reuses completed inventory
+checks for the same file and WAL. File replacement and uncheckpointed writes
+invalidate the cached checks.
 
 ### Search deadlines
 
@@ -385,7 +387,9 @@ records adding an optional shared transport as the fix.
   `stateless_http` / `transport_security` kwargs +
   `TransportSecuritySettings`).
 - **Haystack cache correctness.** The warm-scan cache keys on
-  `(agent, uuid, mtime)`; on an mtime change the stale key is now **purged**
+  `(agent, uuid, source identity, mode)`. The identity includes device, inode,
+  size, modification and change times of the file and its SQLite WAL when present.
+  A changed identity evicts the stale key
   (one live version per session, no dead-key pileup / LRU thrash), and
   eviction is bounded by **both** entry count (`AI_R_HAYSTACK_CACHE_MAX`) and
   total characters (`AI_R_HAYSTACK_CACHE_CHARS_MAX`) so a long-lived shared

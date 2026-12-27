@@ -51,7 +51,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ..redact import truncate_title
-from ._history import JsonlDiagnostics
+from ._history import JsonlDiagnostics, file_stamp
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -309,11 +309,6 @@ def _discover_files(roots: List[Path]) -> List[Path]:
 _FileSignature = Tuple[int, int, int, int, int]
 
 
-def _file_signature(path: Path) -> _FileSignature:
-    st = path.stat()
-    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
-
-
 @lru_cache(maxsize=4096)
 def _header_uuid(path: Path, signature: _FileSignature) -> str:
     uid = _peek_session_uuid(path)
@@ -341,7 +336,7 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     seen_uuids: set[str] = set()
     for path in _discover_files(roots):
         try:
-            cached = _inventory_summary(path, _file_signature(path))
+            cached = _inventory_summary(path, file_stamp(path))
         except OSError:
             continue
         # Session is frozen, but callers may annotate the extra mapping.
@@ -385,7 +380,7 @@ def _find_session_file(
     roots = _resolve_base_dir(base_dir)
     for path in _discover_files(roots):
         try:
-            signature = _file_signature(path)
+            signature = file_stamp(path)
             if _header_uuid(path, signature) != uuid:
                 continue
             session = _inventory_summary(path, signature)

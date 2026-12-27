@@ -3,29 +3,93 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import sqlite3
+from collections import OrderedDict
 from contextvars import ContextVar
-from typing import Callable
+from copy import deepcopy
+from threading import Lock
+from pathlib import Path
+from typing import Callable, ParamSpec, Sequence, TypeVar
 
 from ._opencode_db import _json_or_none
-from .models import Message, Session
+from .models import Session
 
 
 _read_interrupted: ContextVar[bool] = ContextVar("read_interrupted", default=False)
 
 
-def read_checked(reader: Callable[[str], list[Message]], uuid: str) -> tuple[list[Message], bool]:
+T = TypeVar("T")
+P = ParamSpec("P")
+
+
+def read_checked(reader: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> tuple[T, bool]:
     """Keep the fail-soft message API and isolate interruptions per request."""
     token = _read_interrupted.set(False)
     try:
-        result = reader(uuid)
+        result = reader(*args, **kwargs)
         return result, _read_interrupted.get()
     finally:
+        interrupted = _read_interrupted.get()
         _read_interrupted.reset(token)
+        if interrupted:
+            _read_interrupted.set(True)
 
 
 def mark_interrupted() -> None:
     _read_interrupted.set(True)
+
+
+def file_stamp(path: str | Path) -> tuple[int, int, int, int, int]:
+    st = os.stat(path)
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def source_stamp(path: str) -> tuple:
+    """Include committed SQLite writes before checkpoint, and file replacement."""
+    stamp = file_stamp(path)
+    try:
+        wal = file_stamp(os.path.realpath(path) + "-wal")
+    except FileNotFoundError:
+        wal = None
+    return stamp, wal
+
+
+def sessions_scan_signature(roots: Sequence[str]) -> tuple | None:
+    """Stat-only change signature for the file trees under ``roots``.
+
+    Returns a hashable tuple of per-file path and source identity entries
+    plus a ``(root, kind)`` presence marker per root (so a root appearing,
+    vanishing, or flipping dir/file changes the signature even when no file
+    entry does).  A file root (the OpenCode SQLite DB) is statted directly.
+    ``None`` when any stat fails — the caller must treat this round as
+    uncacheable rather than risk serving pinned-stale content.
+    """
+    entries: list[tuple] = []
+    try:
+        for root in sorted(roots):
+            if os.path.isfile(root):
+                entries.append((root, source_stamp(root)))
+                continue
+            if not os.path.isdir(root):
+                entries.append((root, "missing"))
+                continue
+            entries.append((root, "dir"))
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames.sort()
+                for name in sorted(filenames):
+                    path = os.path.join(dirpath, name)
+                    entries.append((path, file_stamp(path)))
+    except OSError:
+        return None
+    return tuple(entries)
+
+
+def try_source_stamp(path: str) -> tuple | None:
+    try:
+        return source_stamp(path)
+    except OSError:
+        return None
 
 
 @dataclasses.dataclass
@@ -72,6 +136,100 @@ class JsonlDiagnostics:
                 "JSONL read incomplete: malformed=%d non_object=%d oversized=%d total_limit=%s",
                 self.malformed, self.non_object, self.oversized, self.total_limit,
             )
+
+
+_inventory_lock = Lock()
+_inventory: OrderedDict[tuple, dict[str, Session]] = OrderedDict()
+
+
+def zcode_counts_and_models(
+    cursor: sqlite3.Cursor,
+) -> tuple[dict[str, int] | None, dict[str, tuple[str, ...]] | None, set[str]]:
+    """Fetch per-session message counts and ordered unique models in batch.
+
+    Falls back cleanly on ``sqlite3.Error`` (e.g. missing ``json_valid`` /
+    ``json_extract`` or edge schemas) so callers degrade to per-session
+    queries without failing.
+    """
+    counts_by_sid: dict[str, int] | None = None
+    try:
+        counts_by_sid = {
+            sid: int(cnt or 0)
+            for sid, cnt in cursor.execute(
+                "SELECT session_id, COUNT(*) FROM message GROUP BY session_id"
+            ).fetchall()
+            if isinstance(sid, str)
+        }
+    except sqlite3.Error:
+        counts_by_sid = None
+
+    models_by_sid: dict[str, tuple[str, ...]] | None = None
+    corrupt_sids: set[str] = set()
+    try:
+        model_rows = cursor.execute(
+            "SELECT session_id, json_extract(data, '$.modelId') "
+            "FROM message "
+            "WHERE json_valid(data) AND json_extract(data, '$.role') = 'assistant' "
+            "ORDER BY time_created, id"
+        ).fetchall()
+        corrupt_rows = cursor.execute(
+            "SELECT DISTINCT session_id FROM message "
+            "WHERE data IS NOT NULL AND NOT json_valid(data)"
+        ).fetchall()
+        corrupt_sids = {r[0] for r in corrupt_rows if isinstance(r[0], str)}
+        grouped: dict[str, list[str]] = {}
+        for sid, raw_model in model_rows:
+            if not isinstance(sid, str) or sid in corrupt_sids:
+                continue
+            if isinstance(raw_model, str):
+                model = raw_model.strip()
+                if model:
+                    bucket = grouped.setdefault(sid, [])
+                    if model not in bucket:
+                        bucket.append(model)
+        models_by_sid = {sid: tuple(mods) for sid, mods in grouped.items()}
+    except sqlite3.Error:
+        models_by_sid = None
+        corrupt_sids = set()
+
+    return counts_by_sid, models_by_sid, corrupt_sids
+
+
+def cached_zcode_counts(path: str, stamp: tuple | None) -> dict[str, Session]:
+    """Reuse immutable message counts and model tuples from the same DB version."""
+    with _inventory_lock:
+        return _inventory.get((path, stamp, True, None), {})
+
+
+def annotate_inventory(
+    conn: sqlite3.Connection, sessions: list[Session], stamp: tuple | None, *, zcode: bool = False
+) -> list[Session]:
+    """Reuse completed checks only while the original file and its WAL match."""
+    if not sessions:
+        return sessions
+    path = sessions[0].path
+    if stamp is None or try_source_stamp(path) != stamp or getattr(conn, "_ai_r_temp_path", None):
+        return annotate_history(conn, sessions, zcode=zcode)
+    key = (path, stamp, zcode, sessions[0].extra.get("schema"))
+    with _inventory_lock:
+        cached = _inventory.get(key)
+        if cached is not None and all(s.uuid in cached for s in sessions):
+            _inventory.move_to_end(key)
+            for session in sessions:
+                session.completeness.update(deepcopy(cached[session.uuid].completeness))
+            return sessions
+    annotate_history(conn, sessions, zcode=zcode)
+    if any(s.completeness["status"] in ("unknown", "unavailable") for s in sessions):
+        return sessions
+    if try_source_stamp(path) != stamp:
+        return sessions
+    result = {s.uuid: dataclasses.replace(s, extra={}, completeness=deepcopy(s.completeness))
+              for s in sessions}
+    with _inventory_lock:
+        _inventory[key] = result
+        while len(_inventory) > 8:
+            _inventory.popitem(last=False)
+    return sessions
 
 
 def annotate_history(
@@ -139,6 +297,7 @@ def annotate_history(
                     elif source and any(data.get(key) for key in ("text", "content", "files")):
                         inline.add(sid)
     except sqlite3.Error:
+        mark_interrupted()
         for item in sessions:
             item.completeness.update(status="unknown", issues={"inspection_failed": 1})
         return sessions

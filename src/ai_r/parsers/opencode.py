@@ -114,7 +114,7 @@ from ._opencode_v2 import (
 )
 from ._common import _qa_from_structured_answers, fold_orphan_thinking
 from ..redact import truncate_title
-from ._history import annotate_history
+from ._history import annotate_history, annotate_inventory, mark_interrupted, try_source_stamp
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -160,17 +160,7 @@ class _TemporaryCopyConnection(sqlite3.Connection):
                 self._ai_r_temp_path = None
 
 
-# --- temp-copy orphan reaping -------------------------------------------
-#
-# A module-level registry of active temp-copy connections plus a
-# best-effort sweeper.  The sweeper unlinks any ``/tmp/ai_r_opencode_*.db``
-# older than ``_TEMP_DB_TTL_SEC`` and additionally enforces a hard
-# ``_MAX_TEMP_FILES`` cap on orphans.  It is throttled to run at most
-# every ``_SWEEP_MIN_INTERVAL_SEC`` (lazy, driven by :func:`_open_db`
-# calls — never at import time to keep tests side-effect free) so a
-# long-lived MCP server reaps orphans created mid-lifetime.  An
-# :func:`atexit` hook closes any connections still tracked at normal
-# shutdown so their temp files are unlinked too.
+# Protect live temporary copies from the age and count limits of the sweeper.
 _active_temp_conns: set[sqlite3.Connection] = set()
 _active_temp_conns_lock = threading.Lock()
 _last_sweep_ts: float = 0.0
@@ -194,15 +184,7 @@ def _untrack_temp_connection(conn: sqlite3.Connection) -> None:
 
 
 def _sweep_temp_copies() -> None:
-    """Best-effort unlink of orphaned ``/tmp/ai_r_opencode_*.db`` files.
-
-    Two passes: (1) age-reap files older than :data:`_TEMP_DB_TTL_SEC`;
-    (2) enforce :data:`_MAX_TEMP_FILES` by unlinking the oldest once
-    orphans exceed the cap (defense under sustained lock contention, so
-    newer-than-TTL files cannot accumulate unbounded).  Live (tracked)
-    temp files are never touched in either pass.  All unlink errors are
-    swallowed.
-    """
+    """Remove expired or excess orphan copies, oldest first. Keep all live copies."""
 
     def _mtime(p: str) -> float:
         try:
@@ -365,6 +347,9 @@ def _open_db(db_path: str) -> Optional[sqlite3.Connection]:
             break
 
     try:
+        stamp = try_source_stamp(db_path)
+        if stamp is None or stamp[1] is not None:
+            return None
         h = hashlib.sha1(db_path.encode()).hexdigest()[:16]
         fd, tmp_path = tempfile.mkstemp(
             prefix=f"ai_r_opencode_{h}_",
@@ -372,6 +357,9 @@ def _open_db(db_path: str) -> Optional[sqlite3.Connection]:
         )
         os.close(fd)
         shutil.copy2(db_path, tmp_path)
+        if try_source_stamp(db_path) != stamp:
+            os.unlink(tmp_path)
+            return None
         os.chmod(tmp_path, 0o600)
         conn = sqlite3.connect(
             tmp_path,
@@ -512,6 +500,7 @@ def _v1_sessions_from_conn(
     sql: str,
     legacy_sql: str,
     params: tuple = (),
+    stamp: tuple | None = None,
 ) -> List[Session]:
     """Read legacy ``session`` rows from ``conn``, skipping ``seen_ids``."""
     if not _has_table(conn, "session"):
@@ -533,7 +522,7 @@ def _v1_sessions_from_conn(
             message_count=int(count),
             models=_session_models(count_cursor, sid),
         ))
-    return annotate_history(conn, out, scoped=bool(params))
+    return annotate_history(conn, out, scoped=True) if params else annotate_inventory(conn, out, stamp)
 
 
 def list_sessions(
@@ -543,16 +532,19 @@ def list_sessions(
     """Return every OpenCode session, deduplicated across v2/v1 and all DBs."""
     sessions: List[Session] = []
     seen_ids: set[str] = set()
+    stamps = {path: try_source_stamp(path) for path in _resolve_db_paths(base_dir, override)}
     for db_path, conn in _iter_dbs(base_dir, override):
         try:
-            for s in annotate_history(conn, _v2_list_sessions(conn, db_path)):
+            stamp = stamps.get(db_path)
+            for s in annotate_inventory(conn, _v2_list_sessions(conn, db_path), stamp):
                 if s.uuid not in seen_ids:
                     seen_ids.add(s.uuid)
                     sessions.append(s)
             sessions.extend(_v1_sessions_from_conn(
-                conn, db_path, seen_ids, _SELECT_ALL_SESSIONS, _SELECT_ALL_SESSIONS_LEGACY
+                conn, db_path, seen_ids, _SELECT_ALL_SESSIONS, _SELECT_ALL_SESSIONS_LEGACY, stamp=stamp
             ))
         except sqlite3.Error:
+            mark_interrupted()
             continue
 
     sessions.sort(key=lambda s: s.date, reverse=True)
@@ -596,6 +588,7 @@ def _read_session_by_uuid(
             )
             return annotate_history(conn, [item], single=True)[0]
         except sqlite3.Error:
+            mark_interrupted()
             continue
     raise FileNotFoundError(f"OpenCode session {uuid!r} not found")
 

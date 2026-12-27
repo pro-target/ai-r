@@ -55,6 +55,111 @@ def test_v2_salvages_parts_and_reports_once(tmp_path, caplog, bad):
     assert "messages=2 parts=1" in caplog.text and "SECRET" not in caplog.text
 
 
+@pytest.mark.parametrize("parser,fixture,sid", [
+    (zcode, "fake_zcode_db", "sess_test-zc-1"),
+    (opencode, "fake_opencode_db", "test-oc-1"),
+])
+@pytest.mark.parametrize("alias", [True, False])
+def test_wal_updates_invalidate_inventory_and_bodies(request, parser, fixture, sid, monkeypatch, alias):
+    from ai_r.events import query
+    from ai_r.parsers._common import _cached_agent_sessions
+
+    path = request.getfixturevalue(fixture)
+    source = path
+    if alias:
+        source = path.with_name("alias.db")
+        source.symlink_to(path)
+    monkeypatch.setenv("OPENCODE_DB" if parser is opencode else "ZCODE_DB", str(source))
+    agent = parser.__name__.split(".")[-1]
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        first = _cached_agent_sessions(agent.upper(), parser)
+        assert next(s for s in first if s.uuid == sid).completeness["status"] == "complete"
+        assert query(agent=agent, session=sid, type="user_turn")
+        before = path.stat().st_mtime_ns
+        with db:
+            db.execute("UPDATE part SET data='{' WHERE session_id=?", (sid,))
+        assert path.stat().st_mtime_ns == before
+        second = _cached_agent_sessions(agent.upper(), parser)
+        assert next(s for s in second if s.uuid == sid).completeness["status"] == "partial"
+        assert not query(agent=agent, session=sid, type="user_turn")
+
+
+def test_repeated_zcode_inventory_reuses_verified_diagnostics(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _history
+
+    original = _history._json_or_none
+    calls = []
+
+    def count(raw):
+        calls.append(1)
+        return original(raw)
+
+    monkeypatch.setattr(_history, "_json_or_none", count)
+    first = zcode.list_sessions(override=str(fake_zcode_db))
+    assert calls
+    expected = first[0].completeness.copy()
+    first[0].completeness["status"] = "edited"
+    calls.clear()
+    second = zcode.list_sessions(override=str(fake_zcode_db))
+    assert second[0].completeness == expected
+    assert not calls
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("UPDATE part SET data='{' WHERE session_id=?", (first[0].uuid,))
+    changed = zcode.list_sessions(override=str(fake_zcode_db))
+    assert changed[0].completeness["status"] == "partial"
+    assert calls
+
+
+@pytest.mark.parametrize("parser,fixture,sid", [
+    (zcode, "fake_zcode_db", "sess_test-zc-1"),
+    (opencode, "fake_opencode_db", "test-oc-1"),
+])
+def test_database_replaced_during_inventory_does_not_poison_next_read(request, parser, fixture, sid, monkeypatch):
+    path = request.getfixturevalue(fixture)
+    replacement = path.with_name("replacement.db")
+    with closing(sqlite3.connect(path)) as original, closing(sqlite3.connect(replacement)) as new:
+        original.backup(new)
+        with new:
+            new.execute("UPDATE part SET data='{' WHERE session_id=?", (sid,))
+    old = parser._open_db
+
+    def replace(source):
+        result = old(source)
+        replacement.replace(path)
+        monkeypatch.setattr(parser, "_open_db", old)
+        return result
+
+    monkeypatch.setattr(parser, "_open_db", replace)
+    parser.list_sessions(override=str(path))
+    sessions = parser.list_sessions(override=str(path))
+    assert next(s for s in sessions if s.uuid == sid).completeness["status"] == "partial"
+
+
+def test_locked_opencode_with_wal_cannot_cache_an_incomplete_copy(fake_opencode_db, monkeypatch):
+    from ai_r.parsers._common import _cached_agent_sessions
+
+    monkeypatch.setenv("OPENCODE_DB", str(fake_opencode_db))
+    connect = sqlite3.connect
+    with closing(connect(fake_opencode_db)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        with db:
+            db.execute("UPDATE part SET data='{' WHERE session_id='test-oc-1'")
+
+        def locked(*args, **kwargs):
+            if kwargs.get("uri"):
+                raise sqlite3.OperationalError("database is locked")
+            return connect(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", locked)
+        monkeypatch.setattr(opencode.time, "sleep", lambda _: None)
+        assert not _cached_agent_sessions("OPENCODE", opencode)
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        items = _cached_agent_sessions("OPENCODE", opencode)
+        assert next(s for s in items if s.uuid == "test-oc-1").completeness["status"] == "partial"
+
+
 def test_zcode_compaction_only(fake_zcode_db):
     sid = "sess_test-zc-1"
     with closing(sqlite3.connect(fake_zcode_db)) as db, db:

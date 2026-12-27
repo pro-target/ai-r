@@ -103,14 +103,15 @@ def _run_read(args: argparse.Namespace) -> int:
             )
         else:
             try:
-                raw_messages, message_read_failed = read_checked(read_messages, session.uuid)
+                messages, message_read_failed = read_checked(read_messages, session.uuid)
+                raw_messages = messages
                 if want_messages:
-                    total_msgs = len(raw_messages)
+                    total_msgs = len(messages)
                     if tail is not None and total_msgs > tail:
                         start_index = total_msgs - tail + 1
-                        sliced = raw_messages[-tail:]
+                        sliced = messages[-tail:]
                     else:
-                        sliced = raw_messages
+                        sliced = messages
                     message_dicts = _messages_to_dicts(sliced)
             except Exception as exc:  # noqa: BLE001
                 message_read_failed = True

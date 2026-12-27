@@ -81,7 +81,10 @@ from ._common import (
 from ..user_refs import make_user_ref
 from ._opencode_db import _RowLoss, _json_or_none, _sqlite_text
 from ..redact import truncate_title
-from ._history import JsonlDiagnostics, annotate_history
+from ._history import (
+    JsonlDiagnostics, annotate_history, annotate_inventory, cached_zcode_counts,
+    mark_interrupted, try_source_stamp, zcode_counts_and_models,
+)
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -229,6 +232,7 @@ def _open_db(db_path: str) -> Optional[sqlite3.Connection]:
             if backoff:
                 time.sleep(backoff)
             continue
+    mark_interrupted()
     return None
 
 
@@ -715,6 +719,7 @@ def _extract_messages_from_db(
     try:
         rows = cursor.execute(_SELECT_MESSAGES_WITH_PARTS, (sid,)).fetchall()
     except sqlite3.Error:
+        mark_interrupted()
         return []
     tool_usage_by_call = _tool_usage_by_call_id(conn, sid)
 
@@ -1177,59 +1182,6 @@ def _rollout_token_usage(path: Path) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 
-def _batch_counts_and_models(
-    cursor: sqlite3.Cursor,
-) -> Tuple[Optional[dict[str, int]], Optional[dict[str, Tuple[str, ...]]], set[str]]:
-    """Fetch per-session message counts and ordered unique models in batch.
-
-    Falls back cleanly on ``sqlite3.Error`` (e.g. missing ``json_valid`` /
-    ``json_extract`` or edge schemas) so callers degrade to per-session
-    queries without failing.
-    """
-    counts_by_sid: Optional[dict[str, int]] = None
-    try:
-        counts_by_sid = {
-            sid: int(cnt or 0)
-            for sid, cnt in cursor.execute(
-                "SELECT session_id, COUNT(*) FROM message GROUP BY session_id"
-            ).fetchall()
-            if isinstance(sid, str)
-        }
-    except sqlite3.Error:
-        counts_by_sid = None
-
-    models_by_sid: Optional[dict[str, Tuple[str, ...]]] = None
-    corrupt_sids: set[str] = set()
-    try:
-        model_rows = cursor.execute(
-            "SELECT session_id, json_extract(data, '$.modelId') "
-            "FROM message "
-            "WHERE json_valid(data) AND json_extract(data, '$.role') = 'assistant' "
-            "ORDER BY time_created, id"
-        ).fetchall()
-        corrupt_rows = cursor.execute(
-            "SELECT DISTINCT session_id FROM message "
-            "WHERE data IS NOT NULL AND NOT json_valid(data)"
-        ).fetchall()
-        corrupt_sids = {r[0] for r in corrupt_rows if isinstance(r[0], str)}
-        grouped: dict[str, List[str]] = {}
-        for sid, raw_model in model_rows:
-            if not isinstance(sid, str) or sid in corrupt_sids:
-                continue
-            if isinstance(raw_model, str):
-                model = raw_model.strip()
-                if model:
-                    bucket = grouped.setdefault(sid, [])
-                    if model not in bucket:
-                        bucket.append(model)
-        models_by_sid = {sid: tuple(mods) for sid, mods in grouped.items()}
-    except sqlite3.Error:
-        models_by_sid = None
-        corrupt_sids = set()
-
-    return counts_by_sid, models_by_sid, corrupt_sids
-
-
 def list_sessions(
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
@@ -1238,6 +1190,7 @@ def list_sessions(
     sessions: List[Session] = []
     seen: set = set()
     for db_path in _resolve_db_paths(base_dir, override):
+        stamp = try_source_stamp(db_path)
         conn = _open_db(db_path)
         if conn is None:
             continue
@@ -1247,9 +1200,16 @@ def list_sessions(
             count_cursor = conn.cursor()
             rows = list_cursor.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
             subagent_meta = _subagent_meta_map()
-            counts_by_sid, models_by_sid, corrupt_sids = (
-                _batch_counts_and_models(count_cursor)
-            )
+            cached = cached_zcode_counts(db_path, stamp)
+            counts_by_sid: Optional[dict[str, int]]
+            models_by_sid: Optional[dict[str, Tuple[str, ...]]]
+            corrupt_sids: set[str]
+            if all(row["id"] in cached for row in rows):
+                counts_by_sid = {sid: s.message_count for sid, s in cached.items()}
+                models_by_sid = {sid: s.models for sid, s in cached.items()}
+                corrupt_sids = set()
+            else:
+                counts_by_sid, models_by_sid, corrupt_sids = zcode_counts_and_models(count_cursor)
             start = len(sessions)
             for row in rows:
                 sid = row["id"]
@@ -1274,8 +1234,9 @@ def list_sessions(
                         models=models,
                     )
                 )
-            annotate_history(conn, sessions[start:], zcode=True)
+            annotate_inventory(conn, sessions[start:], stamp, zcode=True)
         except sqlite3.Error:
+            mark_interrupted()
             continue
         finally:
             conn.close()

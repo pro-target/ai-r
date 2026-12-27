@@ -24,10 +24,11 @@ import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Iterator, List, Mapping, Optional, Tuple
 
 from ..redact import truncate_title
-from ._history import JsonlDiagnostics, mark_interrupted
+from ._history import JsonlDiagnostics, mark_interrupted, read_checked, source_stamp
+from ._history import sessions_scan_signature as _sessions_scan_signature
 from .models import Message, Session
 
 
@@ -534,42 +535,10 @@ _agent_sessions_cache: "dict[str, tuple[tuple, List[Session]]]" = {}
 _agent_sessions_cache_lock = threading.Lock()
 
 
-def _sessions_scan_signature(roots: Sequence[str]) -> Optional[tuple]:
-    """Stat-only change signature for the file trees under ``roots``.
-
-    Returns a hashable tuple of per-file ``(path, mtime_ns, size)`` entries
-    plus a ``(root, kind)`` presence marker per root (so a root appearing,
-    vanishing, or flipping dir/file changes the signature even when no file
-    entry does).  A file root (the OpenCode SQLite DB) is statted directly.
-    ``None`` when any stat fails — the caller must treat this round as
-    uncacheable rather than risk serving pinned-stale content.
-    """
-    entries: list[tuple] = []
-    try:
-        for root in sorted(roots):
-            if os.path.isfile(root):
-                st = os.stat(root)
-                entries.append((root, st.st_mtime_ns, st.st_size))
-                continue
-            if not os.path.isdir(root):
-                entries.append((root, "missing"))
-                continue
-            entries.append((root, "dir"))
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames.sort()
-                for name in sorted(filenames):
-                    path = os.path.join(dirpath, name)
-                    st = os.stat(path)
-                    entries.append((path, st.st_mtime_ns, st.st_size))
-    except OSError:
-        return None
-    return tuple(entries)
-
-
 def _cached_agent_sessions(agent_key: str, parser: Any) -> List[Session]:
     """Return ``parser.list_sessions()``, reusing the last scan when unchanged.
 
-    Invalidation is STAT-SIGNATURE based (per-file ``mtime_ns`` + ``size``,
+    Invalidation is STAT-SIGNATURE based (per-file identity including SQLite WAL,
     never directory mtimes — appending to a live session file changes the
     file but not its parent directory, which would freeze ``date`` /
     ``message_count`` for exactly the actively-running sessions).  Any
@@ -598,8 +567,8 @@ def _cached_agent_sessions(agent_key: str, parser: Any) -> List[Session]:
             cached = _agent_sessions_cache.get(agent_key)
             if cached is not None and cached[0] == signature:
                 return cached[1]
-    sessions = parser.list_sessions()
-    if signature is not None:
+    sessions, interrupted = read_checked(parser.list_sessions)
+    if signature is not None and not interrupted:
         with _agent_sessions_cache_lock:
             _agent_sessions_cache[agent_key] = (signature, sessions)
     return sessions
@@ -631,7 +600,7 @@ sessions_scan_signature = _sessions_scan_signature
 # unchanged session — exactly what ``get_body``/``query``/the plan
 # projections/``audit_brief`` do within one call batch — reuse the cached
 # parse, keyed by the session file's STAT IDENTITY
-# ``(agent, uuid, path, mtime_ns, size)``.  A live session being appended
+# ``(agent, uuid, path, source stamp)``.  A live session being appended
 # to changes ``mtime_ns``/``size`` → the key changes → fresh parse, so a HIT
 # is byte-identical to a MISS (the same invariant the ``mcp_server``
 # haystack cache uses; for OpenCode the shared SQLite DB bumps mtime on any
@@ -750,17 +719,19 @@ def cached_read_messages(
         # roots the walk could not sign): read directly, never guess a key.
         return parser.read_messages(uuid)
     try:
-        st = os.stat(path)
+        stamp = source_stamp(path)
     except OSError:
         # Unstattable source: fail open to a direct read (never pin stale).
         return parser.read_messages(uuid)
-    key = (agent_key, uuid, path, st.st_mtime_ns, st.st_size)
+    key = (agent_key, uuid, path, stamp)
     with _msg_cache_lock:
         cached = _msg_cache.get(key)
         if cached is not None:
             _msg_cache.move_to_end(key)
             return cached[0]
-    messages = parser.read_messages(uuid)
+    messages, interrupted = read_checked(parser.read_messages, uuid)
+    if interrupted:
+        return messages
     global _msg_cache_bytes
     with _msg_cache_lock:
         racing = _msg_cache.get(key)
@@ -769,8 +740,9 @@ def cached_read_messages(
             # object identity per key — serve theirs, drop ours.
             _msg_cache.move_to_end(key)
             return racing[0]
-        _msg_cache[key] = (messages, st.st_size)
-        _msg_cache_bytes += st.st_size
+        size = stamp[0][2]
+        _msg_cache[key] = (messages, size)
+        _msg_cache_bytes += size
         _evict_msg_cache_locked()
     return messages
 
