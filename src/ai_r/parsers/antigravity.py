@@ -46,7 +46,7 @@ import os
 import re
 import sqlite3
 import urllib.parse
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -54,10 +54,23 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ai_r.user_refs import make_user_ref
 
+from ._antigravity_records import (
+    _ERROR_RECORD_TYPES,
+    _TOOL_RESULT_TYPES,
+    _invalid_tool_calls,
+    _is_system_error_record,
+    _is_tool_result,
+    _matching_result_calls,
+    _parse_ag_timestamp,
+    _parse_record_timestamp,
+    _record_timestamp_str,
+    _sort_records_by_step_index,
+    _step_id,
+)
 from ._common import (
     _is_valid_uuid,
     _normalise_title,
-    _parse_iso_timestamp,
+    _parse_iso_timestamp as _parse_iso_timestamp,
     iter_jsonl_records,
 )
 from ._history import JsonlDiagnostics, mark_interrupted
@@ -83,7 +96,6 @@ _NON_HUMAN_WRAPPERS = (
     "<system-reminder>",
 )
 _HEADING_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
-_FRAC_SECS_RE = re.compile(r"(\.\d{6})\d+")
 _MARKDOWN_CANDIDATES: tuple[str, ...] = (
     "implementation_plan.md",
     "walkthrough.md",
@@ -114,29 +126,12 @@ _TOOL_PART_TYPES: frozenset[str] = frozenset({
     "TOOL_USE",
 })
 
-_TOOL_RESULT_TYPES: frozenset[str] = frozenset({
-    "GENERIC",
-    "VIEW_FILE",
-    "RUN_COMMAND",
-    "GREP_SEARCH",
-    "CODE_ACTION",
-    "LIST_DIRECTORY",
-    "SEARCH_WEB",
-    "INVOKE_SUBAGENT",
-})
-
-_ERROR_RECORD_TYPES: frozenset[str] = frozenset({
-    "ERROR",
-    "ERROR_MESSAGE",
-})
-
 _MAILBOX_HEADER_RE = re.compile(
     r"^\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=", re.MULTILINE
 )
-_SYSTEM_ERROR_MARKERS: tuple[str, ...] = (
-    "resource_exhausted",
-    "code 429",
-    "encountered an error",
+_QUOTA_RE = re.compile(
+    r"\b(?:resource_exhausted|(?:http(?:/[\d.]+)?|code|status)\s*[:=]?\s*429|429\s+too many requests)\b",
+    re.IGNORECASE,
 )
 
 # Safety caps for untrusted protobuf blobs, subagent JSON, and workflow task logs.
@@ -439,14 +434,6 @@ def _connect_sqlite_ro(db_path: Path) -> Optional[sqlite3.Connection]:
         return sqlite3.connect(uri, uri=True, timeout=0.5)
     except (sqlite3.Error, OSError):
         return None
-
-
-def _parse_ag_timestamp(raw: Any) -> Optional[datetime]:
-    """Parse ISO-8601 / space-separated timestamps, trimming nanosecond tails."""
-    if not raw or not isinstance(raw, str):
-        return None
-    cleaned = _FRAC_SECS_RE.sub(r"\1", raw.strip())
-    return _parse_iso_timestamp(cleaned)
 
 
 def _read_conv_db_meta(db_path: Path) -> Optional[_BrainMeta]:
@@ -952,50 +939,6 @@ def _brain_rank(brain: Path, root_idx: int) -> Tuple[int, int, int, float]:
 # ---------------------------------------------------------------------------
 
 
-def _record_timestamp_str(record: dict) -> Optional[str]:
-    """Return the raw ISO timestamp string (``created_at`` preferred)."""
-    ts = record.get("created_at")
-    if isinstance(ts, str) and ts:
-        return ts
-    ts = record.get("timestamp")
-    if isinstance(ts, str) and ts:
-        return ts
-    return None
-
-
-def _parse_record_timestamp(record: dict) -> Optional[datetime]:
-    raw = _record_timestamp_str(record)
-    return _parse_ag_timestamp(raw) if raw else None
-
-
-def _step_index_of(record: dict) -> Optional[int]:
-    val = record.get("step_index")
-    if isinstance(val, int) and not isinstance(val, bool):
-        return val
-    return None
-
-
-def _sort_records_by_step_index(records: List[dict]) -> List[dict]:
-    """Sort within each run. A resumed transcript can start again at user step zero."""
-    ordered: List[dict] = []
-    start = 0
-    seen_zero = False
-    for i, record in enumerate(records):
-        if _step_index_of(record) != 0 or record.get("type") != "USER_INPUT":
-            continue
-        if seen_zero:
-            ordered.extend(sorted(records[start:i], key=_step_order))
-            start = i
-        seen_zero = True
-    ordered.extend(sorted(records[start:], key=_step_order))
-    return ordered
-
-
-def _step_order(record: dict) -> tuple[bool, int]:
-    index = _step_index_of(record)
-    return index is None, index or 0
-
-
 def _safe_nonneg_int(val: Any) -> Optional[int]:
     """Accept only non-negative ``int`` (explicitly rejecting ``bool``)."""
     if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
@@ -1150,13 +1093,18 @@ def _scan_brain(
     model_last: Optional[str] = None
     context_window_last: Optional[int] = None
     last_planner: Optional[dict] = None
-    pending_tool_calls = 0
+    pending_planner: Optional[int] = None
     counts = {"messages": 0, "tool_results": 0, "system": 0, "other": 0}
 
-    for record in records:
+    for rec_idx, record in enumerate(records):
         content = record.get("content")
         parts = content if isinstance(content, list) else [content]
-        if any(isinstance(p, dict) and not isinstance(p.get("type", ""), str) for p in parts):
+        invalid_calls = _invalid_tool_calls(record.get("tool_calls"))
+        link = record.get("tool_use_id")
+        invalid_link = _is_tool_result(record) and link is not None and not isinstance(link, str)
+        if invalid_calls or invalid_link or any(
+            isinstance(p, dict) and not isinstance(p.get("type", ""), str) for p in parts
+        ):
             diagnostics.invalid_payload += 1
         ts = _parse_record_timestamp(record)
         if ts is not None and (latest_ts is None or ts > latest_ts):
@@ -1201,18 +1149,17 @@ def _scan_brain(
             rec_tokens = _extract_record_tokens(record)
             if rec_tokens is not None:
                 context_window_last = rec_tokens["input"] + rec_tokens["cache_read"]
-            if rtype == "PLANNER_RESPONSE" or isinstance(record.get("tool_calls"), list):
+            if not _is_system_error_record(record):
                 last_planner = record
-                raw_tcs = record.get("tool_calls")
-                pending_tool_calls = len(raw_tcs) if isinstance(raw_tcs, list) else 0
-        elif isinstance(source, str) and source == "MODEL" and is_tool_res:
-            if record.get("status") != "RUNNING" and pending_tool_calls > 0:
-                pending_tool_calls -= 1
+                pending_planner = rec_idx if (
+                    invalid_calls or record.get("tool_calls") or isinstance(content, (dict, list))
+                    or (isinstance(rtype, str) and rtype in _TOOL_PART_TYPES)
+                ) else None
         elif (
             (isinstance(source, str) and source.startswith("USER"))
             or (isinstance(rtype, str) and rtype.startswith("USER"))
         ):
-            pending_tool_calls = 0
+            pending_planner = None
 
     stop_reason: Optional[str] = None
     if records:
@@ -1234,16 +1181,14 @@ def _scan_brain(
             or tail_status in ("ERROR", "INVALID")
             or system_error
         )
-        if has_err_context and (
-            "resource_exhausted" in tail_blob or "429" in tail_blob
-        ):
+        if has_err_context and _QUOTA_RE.search(tail_blob):
             stop_reason = "quota_exhausted"
         elif has_err_context:
             stop_reason = "error"
         elif (
             tail_status == "RUNNING"
             or (last_planner is not None and last_planner.get("status") == "RUNNING")
-            or pending_tool_calls > 0
+            or (pending_planner is not None and _planner_tools_pending(records, pending_planner))
         ):
             stop_reason = "running"
         else:
@@ -1488,14 +1433,15 @@ def _extract_system_error_text(record: dict) -> Optional[str]:
         if header and header.group(1) == "system":
             content_body = content_str[header.end():].lower()
             if content_body.startswith("the subagent ") and (
-                "stalled" in content_body or any(m in content_body for m in _SYSTEM_ERROR_MARKERS)
+                "stalled" in content_body or "encountered an error" in content_body
+                or _QUOTA_RE.search(content_body)
             ):
                 return content_str
         low = content_str.lower()
         has_quota_marker = (
             bool(content_str)
             and not is_envelope
-            and any(marker in low for marker in _SYSTEM_ERROR_MARKERS)
+            and ("encountered an error" in low or _QUOTA_RE.search(low))
         )
         if not (err_str or has_err_status or has_quota_marker):
             return None
@@ -1505,16 +1451,6 @@ def _extract_system_error_text(record: dict) -> Optional[str]:
     if content_str and err_str:
         return content_str if err_str in content_str else f"{content_str}\n{err_str}"
     return err_str or content_str or None
-
-
-def _is_system_error_record(record: dict) -> bool:
-    """Return True if ``record`` is a ``SYSTEM`` / ``ERROR*`` record."""
-    source = record.get("source", "")
-    rtype = record.get("type", "")
-    return (isinstance(source, str) and source.startswith("SYSTEM")) or (
-        isinstance(rtype, str)
-        and (rtype in _ERROR_RECORD_TYPES or rtype == "SYSTEM_MESSAGE" or rtype.startswith("ERROR"))
-    )
 
 
 def _extract_antigravity_quotes(
@@ -1623,9 +1559,7 @@ def _antigravity_message_from_record(
     content = record.get("content", "")
     text_chunks: List[str] = []
     tool_use: List[dict] = []
-    step_id = _step_index_of(record)
-    if step_id is None:
-        step_id = fallback_step_id
+    step_id = _step_id(record, fallback_step_id)
 
     def _record_tool(part: dict, *, assign_id: bool = False) -> None:
         name = part.get("name", "") if isinstance(part, dict) else ""
@@ -1733,13 +1667,28 @@ def _antigravity_message_from_record(
     )
 
 
+def _planner_tools_pending(records: List[dict], index: int) -> bool:
+    record = records[index]
+    if _invalid_tool_calls(record.get("tool_calls")):
+        return True
+    step_id = _step_id(record, index)
+    occurrence = 1 + sum(
+        1 for i in range(index) if _step_id(records[i], i) == step_id and not _is_tool_result(records[i])
+    )
+    msg = _antigravity_message_from_record(record, fallback_step_id=index, step_occurrence=occurrence)
+    if msg is None:
+        return False
+    _, pending = _matching_result_calls(records, index, msg.tool_use)
+    return pending
+
+
 def _extract_messages_from_transcript(path: Path) -> List[Message]:
     """Read and correlate an Antigravity transcript/overview JSONL into messages."""
     records = _sort_records_by_step_index(list(iter_jsonl_records(path)))
     messages: List[Message] = []
 
     active_assistant_idx: Optional[int] = None
-    pending_calls: deque[Tuple[str, str]] = deque()
+    result_calls: dict[int, dict] = {}
     active_tool_results: List[dict] = []
     step_occurrences: Counter[int] = Counter()
 
@@ -1752,33 +1701,18 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
                 tool_result=target.tool_result + tuple(active_tool_results),
             )
         active_assistant_idx = None
-        pending_calls.clear()
+        result_calls.clear()
         active_tool_results = []
 
     for rec_idx, record in enumerate(records):
-        source = record.get("source", "")
-        rtype = record.get("type", "")
-
         # Tool result record (MODEL/GENERIC or legacy tool-result types).
-        if (
-            isinstance(source, str)
-            and source == "MODEL"
-            and isinstance(rtype, str)
-            and rtype in _TOOL_RESULT_TYPES
-        ):
+        if _is_tool_result(record):
             link = record.get("tool_use_id")
-            call = None
-            if isinstance(link, str) and link:
-                call = next((item for item in pending_calls if item[0] == link), None)
-                if call is not None:
-                    pending_calls.remove(call)
-            elif pending_calls:
-                call = pending_calls.popleft()
+            call = result_calls.get(rec_idx)
             if call is not None:
-                call_id, call_name = call
                 active_tool_results.append(
                     _extract_tool_result_entry(
-                        record, tool_use_id=call_id, tool_name=call_name
+                        record, tool_use_id=call["tool_use_id"], tool_name=call["name"]
                     )
                 )
             else:
@@ -1797,9 +1731,7 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
         # SYSTEM / SYSTEM_SDK and other non-conversation records: skip
         # non-error notices without disrupting pending tool-call correlation,
         # while surfacing quota/execution errors with explicit text.
-        step_id = _step_index_of(record)
-        if step_id is None:
-            step_id = rec_idx
+        step_id = _step_id(record, rec_idx)
         step_occurrences[step_id] += 1
         parsed = _antigravity_message_from_record(
             record, fallback_step_id=rec_idx, step_occurrence=step_occurrences[step_id]
@@ -1807,7 +1739,7 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
         if parsed is None:
             continue
 
-        if _is_system_error_record(record) and pending_calls:
+        if _is_system_error_record(record) and active_assistant_idx is not None:
             # Keep active_assistant_idx intact so subsequent MODEL/GENERIC
             # tool results still bind to the preceding PLANNER_RESPONSE.
             messages.append(parsed)
@@ -1816,15 +1748,8 @@ def _extract_messages_from_transcript(path: Path) -> List[Message]:
         _flush_active()
         messages.append(parsed)
         if parsed.role == "assistant" and parsed.tool_use:
-            calls = [
-                (tc["tool_use_id"], str(tc.get("name", "")))
-                for tc in parsed.tool_use
-                if isinstance(tc.get("tool_use_id"), str)
-            ]
-            if calls:
-                active_assistant_idx = len(messages) - 1
-                pending_calls.extend(calls)
-                active_tool_results = []
+            active_assistant_idx = len(messages) - 1
+            result_calls, _ = _matching_result_calls(records, rec_idx, parsed.tool_use)
 
     _flush_active()
     return messages

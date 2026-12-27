@@ -250,10 +250,17 @@ the same non-empty tool ID. The default input and opt-in output share
 redaction and character limits. Antigravity classifies source records during
 its existing metadata scan. Its `record_counts` separates messages, results,
 system records and other entries. The legacy `message_count` remains the
-source record total. Antigravity sorts steps within each run when a user step
-restarts at zero. Generated call IDs distinguish repeated steps. Explicit
-result IDs take priority over arrival order. A terminal system failure can
-set `stop_reason` even when delivery of the notice has status `DONE`.
+source record total. `parsers/_antigravity_records.py` orders steps within
+each run and associates results with calls. A repeated user step zero starts
+a new run. When the initial zero is missing, a later zero after another user
+step also starts a run unless timestamps place it at or before the first user
+step. Generated call IDs distinguish repeated steps. Explicit
+result IDs reserve their calls within a response before positional matching.
+The summary and message reader share that matching rule. A duplicate ID or
+an unmatched call prevents the final response from appearing complete.
+A malformed result ID leaves the result unlinked and counts as an invalid
+payload. A terminal system failure can set `stop_reason` even when delivery
+of the notice has status `DONE`.
 ZCode uses the recorded error text when a failed tool has empty output.
 
 The **model dimension** rides on that same taxonomy, not beside it: parsers
