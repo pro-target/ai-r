@@ -75,6 +75,11 @@ Each scenario resolves to one of:
 
 ---
 
+For ZCode, compare `list --agent zcode --json` in two processes on the same
+database. Check session order, model IDs, counts and completeness. Change a
+part in a WAL transaction and confirm the new process reports the damage
+while an unaffected session keeps its status.
+
 ## `query`
 
 The workhorse verb: filters the unified, agent-neutral event stream

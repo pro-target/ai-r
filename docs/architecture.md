@@ -168,6 +168,14 @@ reads every payload. A bounded process-local cache reuses completed inventory
 checks for the same file and WAL. File replacement and uncheckpointed writes
 invalidate the cached checks.
 
+ZCode also reuses a completed inventory across processes. The private
+`zcode-inventory` directory under `~/.cache/ai-r` (or `AI_R_HOME`) stores
+session IDs, counts, model identifiers, diagnostic codes and a fingerprint
+of the database and WAL. Titles, paths and conversation text stay in the
+source. The first scan and any changed database require full validation.
+`_local_index.py` shares the size limit, ownership checks, checksum and
+atomic replacement with the UUID index.
+
 ### Search deadlines
 
 The CLI and MCP transport route session searches through

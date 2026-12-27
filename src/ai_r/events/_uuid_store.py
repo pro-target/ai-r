@@ -1,29 +1,20 @@
 """Persistent UUID membership only. Never deserialize transcripts or source paths."""
 from __future__ import annotations
 
-import hashlib
-import json
 import os
-import stat
-import tempfile
 from pathlib import Path
 
+from ai_r._local_index import cache_dir, digest, load_index, save_index
 from ai_r.parsers._history import sessions_scan_signature
 
-_MAX_BYTES = 32 * 1024 * 1024
 _VERSION = 1
-
-
-def digest(value: object) -> str:
-    return hashlib.sha256(repr(value).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _folder() -> Path:
     root = os.environ.get("AI_R_UUID_INDEX_DIR")
     if root:
         return Path(root).expanduser()
-    home = Path(os.environ.get("AI_R_HOME") or "~").expanduser()
-    return home / ".cache" / "ai-r" / "uuid-index"
+    return cache_dir("uuid-index")
 
 
 class Store:
@@ -38,16 +29,7 @@ class Store:
 
     def _load(self) -> None:
         try:
-            info = self.path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:
-                return
-            if info.st_uid != os.getuid() or info.st_mode & 0o077:
-                return
-            raw = self.path.read_bytes()
-            checksum, data = raw.split(b"\n", 1)
-            if hashlib.sha256(data).hexdigest().encode() != checksum:
-                return
-            version, rows = json.loads(data)
+            version, rows = load_index(self.path)
             if not isinstance(version, str) or not isinstance(rows, list):
                 return
             records = {}
@@ -74,18 +56,4 @@ class Store:
             return
         version = digest(self.signature) if stable else ""
         rows = [[key, sid, sorted(ids)] for key, (sid, ids) in records.items()]
-        data = json.dumps([version, rows], separators=(",", ":")).encode()
-        if len(data) + 65 > _MAX_BYTES:
-            return
-        try:
-            self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as stream:
-                temporary = Path(stream.name)
-                stream.write(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
-            temporary.replace(self.path)
-        except OSError:
-            if "temporary" in locals():
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        save_index(self.path, [version, rows])

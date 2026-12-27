@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import re
 import sqlite3
 from collections import OrderedDict
 from contextvars import ContextVar
@@ -12,6 +13,7 @@ from threading import Lock
 from pathlib import Path
 from typing import Callable, ParamSpec, Sequence, TypeVar
 
+from .._local_index import cache_dir, digest, load_index, save_index
 from ._opencode_db import _json_or_none
 from .models import Session
 
@@ -148,8 +150,57 @@ class JsonlDiagnostics:
             )
 
 
+@dataclasses.dataclass(frozen=True)
+class _Inventory:
+    message_count: int
+    models: tuple[str, ...]
+    completeness: dict
+
+
 _inventory_lock = Lock()
-_inventory: OrderedDict[tuple, dict[str, Session]] = OrderedDict()
+_inventory: OrderedDict[tuple, dict[str, _Inventory]] = OrderedDict()
+_MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,127}")
+
+
+def _zcode_cache_path(path: str) -> Path:
+    return cache_dir("zcode-inventory") / (digest(("zcode", 1, path)) + ".json")
+
+
+def _read_zcode_inventory(path: str, stamp: tuple) -> dict[str, _Inventory]:
+    """Reuse only an entire verified inventory for this exact database and WAL."""
+    try:
+        version, rows = load_index(_zcode_cache_path(path))
+        if version != digest(stamp) or not isinstance(rows, list):
+            return {}
+        result = {}
+        for sid, count, models, status, issues, compactions in rows:
+            if not isinstance(sid, str) or sid in result or not isinstance(models, list):
+                return {}
+            if not all(isinstance(m, str) and _MODEL_ID.fullmatch(m) for m in models):
+                return {}
+            if status not in ("complete", "partial", "empty", "metadata_only", "compaction_only"):
+                return {}
+            if not isinstance(issues, dict) or not issues.keys() <= {"messages", "parts"}:
+                return {}
+            if not all(type(n) is int and n >= 0 for n in (count, compactions, *issues.values())):
+                return {}
+            result[sid] = _Inventory(count, tuple(models), {
+                "status": status, "issues": issues, "compactions": compactions,
+            })
+        return result
+    except (ValueError, TypeError, RecursionError):
+        return {}
+
+
+def _save_zcode_inventory(path: str, stamp: tuple, items: dict[str, _Inventory]) -> None:
+    rows = []
+    for sid, item in items.items():
+        if any(not _MODEL_ID.fullmatch(model) for model in item.models):
+            return
+        meta = item.completeness
+        rows.append([sid, item.message_count, item.models, meta["status"],
+                     meta["issues"], meta["compactions"]])
+    save_index(_zcode_cache_path(path), [digest(stamp), rows])
 
 
 def zcode_counts_and_models(
@@ -205,10 +256,27 @@ def zcode_counts_and_models(
     return counts_by_sid, models_by_sid, corrupt_sids
 
 
-def cached_zcode_counts(path: str, stamp: tuple | None) -> dict[str, Session]:
+def cached_zcode_counts(path: str, stamp: tuple | None) -> dict[str, _Inventory]:
     """Reuse immutable message counts and model tuples from the same DB version."""
+    if stamp is None:
+        return {}
+    key = (path, stamp, True, None)
     with _inventory_lock:
-        return _inventory.get((path, stamp, True, None), {})
+        existing = _inventory.get(key)
+    if existing is not None:
+        return existing
+    cached = _read_zcode_inventory(path, stamp)
+    if cached and try_source_stamp(path) == stamp:
+        _remember_inventory(key, cached)
+        return cached
+    return {}
+
+
+def _remember_inventory(key: tuple, items: dict[str, _Inventory]) -> None:
+    with _inventory_lock:
+        _inventory[key] = items
+        while len(_inventory) > 8:
+            _inventory.popitem(last=False)
 
 
 def annotate_inventory(
@@ -228,17 +296,16 @@ def annotate_inventory(
             for session in sessions:
                 session.completeness.update(deepcopy(cached[session.uuid].completeness))
             return sessions
-    annotate_history(conn, sessions, zcode=zcode)
-    if any(s.completeness["status"] in ("unknown", "unavailable") for s in sessions):
+    _, interrupted = read_checked(annotate_history, conn, sessions, zcode=zcode)
+    if interrupted or any(s.completeness["status"] in ("unknown", "unavailable") for s in sessions):
         return sessions
     if try_source_stamp(path) != stamp:
         return sessions
-    result = {s.uuid: dataclasses.replace(s, extra={}, completeness=deepcopy(s.completeness))
+    result = {s.uuid: _Inventory(s.message_count, s.models, deepcopy(s.completeness))
               for s in sessions}
-    with _inventory_lock:
-        _inventory[key] = result
-        while len(_inventory) > 8:
-            _inventory.popitem(last=False)
+    _remember_inventory(key, result)
+    if zcode:
+        _save_zcode_inventory(path, stamp, result)
     return sessions
 
 

@@ -86,6 +86,38 @@ def test_wal_updates_invalidate_inventory_and_bodies(request, parser, fixture, s
         assert not query(agent=agent, session=sid, type="user_turn")
 
 
+def test_zcode_inventory_survives_restart_and_revalidates_wal(fake_zcode_db, monkeypatch, tmp_path):
+    from ai_r.parsers import _history
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    path = str(fake_zcode_db)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("UPDATE session SET title='private title'")
+        db.commit()
+        # A failed read of a different source must not invalidate this scan.
+        monkeypatch.setattr(_history, "_read_interrupted", _history.ContextVar("prior_failure", default=True))
+        expected = zcode.list_sessions(override=path)
+        files = list((tmp_path / ".cache" / "ai-r" / "zcode-inventory").glob("*.json"))
+        assert len(files) == 1
+        assert not files[0].stat().st_mode & 0o077
+        assert b"private title" not in files[0].read_bytes()
+        assert path.encode() not in files[0].read_bytes()
+        _history._inventory.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(zcode, "zcode_counts_and_models", lambda *args: pytest.fail("repeated full scan"))
+            assert zcode.list_sessions(override=path) == expected
+        _history._inventory.clear()
+        files[0].write_bytes(b"damaged")
+        assert zcode.list_sessions(override=path) == expected
+        db.execute("UPDATE part SET data='{' WHERE session_id=?", (expected[0].uuid,))
+        db.commit()
+        _history._inventory.clear()
+        changed = zcode.list_sessions(override=path)
+        assert changed[0].completeness["status"] == "partial"
+        assert changed[1].completeness == expected[1].completeness
+
+
 def test_repeated_zcode_inventory_reuses_verified_diagnostics(fake_zcode_db, monkeypatch):
     from ai_r.parsers import _history
 
