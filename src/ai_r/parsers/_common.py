@@ -544,24 +544,11 @@ _agent_sessions_cache_lock = threading.Lock()
 def _cached_agent_sessions(agent_key: str, parser: Any) -> List[Session]:
     """Return ``parser.list_sessions()``, reusing the last scan when unchanged.
 
-    Invalidation is STAT-SIGNATURE based (per-file identity including SQLite WAL,
-    never directory mtimes — appending to a live session file changes the
-    file but not its parent directory, which would freeze ``date`` /
-    ``message_count`` for exactly the actively-running sessions).  Any
-    change — new/removed file, mtime bump, or a same-mtime size change —
-    produces a different signature and forces a fresh scan, so a HIT is
-    byte-identical to a MISS.  The walk stats every file but reads none.
-
-    The signature is sampled BEFORE the scan: a write racing the scan then
-    leaves a pre-change signature next to post-change data, so the next
-    call re-validates and rescans — never the reverse.  The lock guards
-    only the cheap dict check/store; the signature walk and the (slow)
-    corpus scan run outside it.  Callers must treat the returned list as
-    immutable — the SAME list is shared across calls.
-
-    ``parser`` is duck-typed (``source_roots()`` + ``list_sessions()``): the
-    ``ParserModule`` protocol lives in :mod:`ai_r.parsers` and cannot be
-    imported here without a package-load cycle.
+    The parser supplies source_roots() and list_sessions(). Per-file stat
+    identities include SQLite WAL changes. Sample them before parsing so
+    a racing write invalidates the result on the next request. Signature
+    walks and parsing run outside the lock. Treat a returned list as
+    immutable because callers of the same generation share it.
     """
     try:
         roots = list(parser.source_roots())
@@ -578,6 +565,13 @@ def _cached_agent_sessions(agent_key: str, parser: Any) -> List[Session]:
         with _agent_sessions_cache_lock:
             _agent_sessions_cache[agent_key] = (signature, sessions)
     return sessions
+
+
+def inventory_version(agent: str, sessions: List[Session]) -> tuple | None:
+    """Return the existing stat signature only for this exact cached scan."""
+    with _agent_sessions_cache_lock:
+        entry = _agent_sessions_cache.get(agent)
+        return entry[0] if entry is not None and entry[1] is sessions else None
 
 
 def cached_list_sessions(agent_name, parser):

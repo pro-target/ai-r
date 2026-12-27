@@ -4,7 +4,6 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
-import re
 import sqlite3
 from collections import OrderedDict
 from contextvars import ContextVar
@@ -13,7 +12,7 @@ from threading import Lock
 from pathlib import Path
 from typing import Callable, ParamSpec, Sequence, TypeVar
 
-from .._local_index import cache_dir, digest, load_index, save_index
+from .._local_index import Inventory as _Inventory, read_zcode_inventory, save_zcode_inventory
 from ._opencode_db import _json_or_none
 from .models import Session
 
@@ -88,6 +87,10 @@ def sessions_scan_signature(roots: Sequence[str]) -> tuple | None:
                 continue
             entries.append((root, "dir"))
             for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
+                # Some parsers follow directory links. os.walk omits their
+                # descendants, so this tree cannot attest to a cache hit.
+                if any(os.path.islink(os.path.join(dirpath, name)) for name in dirnames):
+                    return None
                 dirnames.sort()
                 for name in sorted(filenames):
                     path = os.path.join(dirpath, name)
@@ -154,110 +157,8 @@ class JsonlDiagnostics:
             )
 
 
-@dataclasses.dataclass(frozen=True)
-class _Inventory:
-    message_count: int
-    models: tuple[str, ...]
-    completeness: dict
-
-
 _inventory_lock = Lock()
 _inventory: OrderedDict[tuple, dict[str, _Inventory]] = OrderedDict()
-_MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,127}")
-
-
-def _zcode_cache_path(path: str) -> Path:
-    return cache_dir("zcode-inventory") / (digest(("zcode", 1, path)) + ".json")
-
-
-def _read_zcode_inventory(path: str, stamp: tuple) -> dict[str, _Inventory]:
-    """Reuse only an entire verified inventory for this exact database and WAL."""
-    try:
-        version, rows = load_index(_zcode_cache_path(path))
-        if version != digest(stamp) or not isinstance(rows, list):
-            return {}
-        result = {}
-        for sid, count, models, status, issues, compactions in rows:
-            if not isinstance(sid, str) or sid in result or not isinstance(models, list):
-                return {}
-            if not all(isinstance(m, str) and _MODEL_ID.fullmatch(m) for m in models):
-                return {}
-            if status not in ("complete", "partial", "empty", "metadata_only", "compaction_only"):
-                return {}
-            if not isinstance(issues, dict) or not issues.keys() <= {"messages", "parts"}:
-                return {}
-            if not all(type(n) is int and n >= 0 for n in (count, compactions, *issues.values())):
-                return {}
-            result[sid] = _Inventory(count, tuple(models), {
-                "status": status, "issues": issues, "compactions": compactions,
-            })
-        return result
-    except (ValueError, TypeError, RecursionError):
-        return {}
-
-
-def _save_zcode_inventory(path: str, stamp: tuple, items: dict[str, _Inventory]) -> None:
-    rows = []
-    for sid, item in items.items():
-        if any(not _MODEL_ID.fullmatch(model) for model in item.models):
-            return
-        meta = item.completeness
-        rows.append([sid, item.message_count, item.models, meta["status"],
-                     meta["issues"], meta["compactions"]])
-    save_index(_zcode_cache_path(path), [digest(stamp), rows])
-
-
-def zcode_counts_and_models(
-    cursor: sqlite3.Cursor,
-) -> tuple[dict[str, int] | None, dict[str, tuple[str, ...]] | None, set[str]]:
-    """Fetch per-session message counts and ordered unique models in batch.
-
-    Falls back cleanly on ``sqlite3.Error`` (e.g. missing ``json_valid`` /
-    ``json_extract`` or edge schemas) so callers degrade to per-session
-    queries without failing.
-    """
-    counts_by_sid: dict[str, int] | None = None
-    try:
-        counts_by_sid = {
-            sid: int(cnt or 0)
-            for sid, cnt in cursor.execute(
-                "SELECT session_id, COUNT(*) FROM message GROUP BY session_id"
-            ).fetchall()
-            if isinstance(sid, str)
-        }
-    except sqlite3.Error:
-        counts_by_sid = None
-
-    models_by_sid: dict[str, tuple[str, ...]] | None = None
-    corrupt_sids: set[str] = set()
-    try:
-        model_rows = cursor.execute(
-            "SELECT session_id, json_extract(data, '$.modelId') "
-            "FROM message "
-            "WHERE json_valid(data) AND json_extract(data, '$.role') = 'assistant' "
-            "ORDER BY time_created, id"
-        ).fetchall()
-        corrupt_rows = cursor.execute(
-            "SELECT DISTINCT session_id FROM message "
-            "WHERE data IS NOT NULL AND NOT json_valid(data)"
-        ).fetchall()
-        corrupt_sids = {r[0] for r in corrupt_rows if isinstance(r[0], str)}
-        grouped: dict[str, list[str]] = {}
-        for sid, raw_model in model_rows:
-            if not isinstance(sid, str) or sid in corrupt_sids:
-                continue
-            if isinstance(raw_model, str):
-                model = raw_model.strip()
-                if model:
-                    bucket = grouped.setdefault(sid, [])
-                    if model not in bucket:
-                        bucket.append(model)
-        models_by_sid = {sid: tuple(mods) for sid, mods in grouped.items()}
-    except sqlite3.Error:
-        models_by_sid = None
-        corrupt_sids = set()
-
-    return counts_by_sid, models_by_sid, corrupt_sids
 
 
 def cached_zcode_counts(path: str, stamp: tuple | None) -> dict[str, _Inventory]:
@@ -269,7 +170,7 @@ def cached_zcode_counts(path: str, stamp: tuple | None) -> dict[str, _Inventory]
         existing = _inventory.get(key)
     if existing is not None:
         return existing
-    cached = _read_zcode_inventory(path, stamp)
+    cached = read_zcode_inventory(path, stamp)
     if cached and try_source_stamp(path) == stamp:
         _remember_inventory(key, cached)
         return cached
@@ -285,7 +186,7 @@ def _remember_inventory(key: tuple, items: dict[str, _Inventory]) -> None:
 
 def store_zcode_inventory(path: str, stamp: tuple, items: dict[str, _Inventory]) -> None:
     _remember_inventory((path, stamp, True, None), items)
-    _save_zcode_inventory(path, stamp, items)
+    save_zcode_inventory(path, stamp, items)
 
 
 def annotate_inventory(

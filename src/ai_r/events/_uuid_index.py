@@ -80,6 +80,8 @@ def matching_events(
                     return ()
                 if cached.needle == needle:
                     return cached.hits
+        if index is not None and index.excludes(session, stamp):
+            return ()
     events, interrupted = read_checked(load)
     if interrupted or stamp is None:
         if index is not None:
@@ -118,18 +120,31 @@ class SearchIndex:
         self.complete = True
         self.partial_inventory = False
 
-    def add(self, session: Session, stamp: tuple, ids: frozenset[str]) -> None:
+    def _record_key(self, session: Session, stamp: tuple) -> str | None:
         if self.agent == "OPENCODE":
             source = self.db_keys.get((session.path, session.uuid))
-            if source is None or source[0] != stamp:
-                self.complete = False
-                return
-            key = source[1]
-        elif self.agent == "CODEX":
-            key = digest((session.path, stamp[0]))
+            return source[1] if source and source[0] == stamp else None
+        if self.agent == "CODEX":
+            return digest((session.path, stamp[0]))
+        return digest((session.path, stamp, session.uuid))
+
+    def excludes(self, session: Session, stamp: tuple) -> bool:
+        """Carry forward a verified non-match after resolving the canonical session."""
+        key = self._record_key(session, stamp)
+        if key is None:
+            return False
+        record = self.store.records.get(key)
+        if record is None or record[0] != session.uuid or self.needle in record[1]:
+            return False
+        self.records[key] = record
+        return True
+
+    def add(self, session: Session, stamp: tuple, ids: frozenset[str]) -> None:
+        key = self._record_key(session, stamp)
+        if key is None:
+            self.complete = False
         else:
-            key = digest((session.path, stamp, session.uuid))
-        self.records[key] = (session.uuid, ids)
+            self.records[key] = (session.uuid, ids)
 
     def sessions(self) -> list[Session]:
         store = self.store

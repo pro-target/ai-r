@@ -526,6 +526,7 @@ Normalized plan atoms of a session; agent differences hidden. Task grouping is b
 
 Thin preset: builds per-session inventory rows → `aggregate(rank_by=stats, kind_split=true)` →
 projected to the legacy totals shape.
+For a daily report, `since="2026-06-14", until="2026-06-14"` includes sessions and edits throughout that UTC day. Use an explicit timestamp for a cutoff within the day.
 
 <details>
 <summary>Show 5 scenarios (STAT-1…STAT-5)</summary>

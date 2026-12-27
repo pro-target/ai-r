@@ -60,6 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- History listings keep ZCode model order and skip counts consistent with
+  individual reads, including recovered databases with duplicate message IDs.
+- UUID searches refresh Antigravity results when conversation metadata changes
+  and reuse verified non-matches from unchanged transcripts.
+- Session statistics separate identical IDs across agents, include edits through
+  the last UTC day of a date range and reuse stable Claude counts when regrouping.
 - OpenCode and ZCode retain readable SQLite messages and parts around
   damaged records and report skip counts without transcript content.
 - Incremental Claude reads retry incomplete records on the next call.

@@ -83,9 +83,10 @@ from ._opencode_db import _RowLoss, _json_or_none, _sqlite_text
 from ..redact import truncate_title
 from ._history import (
     JsonlDiagnostics, annotate_history, annotate_inventory, cached_zcode_counts,
-    mark_interrupted, try_source_stamp, zcode_counts_and_models, store_zcode_inventory,
+    mark_interrupted, try_source_stamp, store_zcode_inventory,
 )
 from . import _zcode_inventory
+from ._zcode_inventory import message_model as _message_model, zcode_counts_and_models
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -346,16 +347,6 @@ def _row_to_session(
         launch_surface=None,
         extra=extra,
     )
-
-
-def _message_model(message_data: Optional[dict]) -> Optional[str]:
-    """The assistant row's ``modelId``, or ``None`` without signal."""
-    if not isinstance(message_data, dict):
-        return None
-    model = message_data.get("modelId")
-    if isinstance(model, str) and model.strip():
-        return model.strip()
-    return None
 
 
 def _session_models(cursor: sqlite3.Cursor, sid: str) -> Tuple[str, ...]:

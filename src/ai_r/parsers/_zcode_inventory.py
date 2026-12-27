@@ -1,4 +1,4 @@
-"""Parallel, read-only full scans for large ZCode databases."""
+"""Read-only ZCode inventory with a common model order for serial and parallel scans."""
 from __future__ import annotations
 
 import multiprocessing
@@ -9,7 +9,8 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 
-from ._history import _Inventory, _apply_diagnostics, try_source_stamp
+from .._local_index import Inventory as _Inventory
+from ._history import _apply_diagnostics, try_source_stamp
 from ._opencode_db import _json_or_none, _sqlite_text
 from .models import Session
 
@@ -17,10 +18,71 @@ MIN_BYTES = 256 * 1024 * 1024
 WORKERS = min(14, os.cpu_count() or 1)
 
 
+def message_model(message_data: dict | None) -> str | None:
+    """The assistant row's ``modelId``, or ``None`` without signal."""
+    if not isinstance(message_data, dict):
+        return None
+    model = message_data.get("modelId")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return None
+
+
+_Positions = dict[tuple[str, str], tuple[int, str]]
+
+
+def _record_model(models: _Positions, sid: str, mid: str, created: int, obj: dict) -> None:
+    if obj.get("role") == "assistant" and (model := message_model(obj)):
+        key = sid, model
+        position = created, mid
+        if key not in models or position < models[key]:
+            models[key] = position
+
+
+def _ordered_models(ranges: list[_Positions]) -> dict[str, tuple[str, ...]]:
+    positions = [(pos, sid, model) for group in ranges for (sid, model), pos in group.items()]
+    models: dict[str, dict[str, None]] = defaultdict(dict)
+    for _, sid, model in sorted(positions):
+        models[sid][model] = None
+    return {sid: tuple(names) for sid, names in models.items()}
+
+
+def _has_message_key(cursor: sqlite3.Cursor) -> bool:
+    return [row[1] for row in cursor.execute("PRAGMA table_info(message)") if row[5]] == ["id"]
+
+
+def zcode_counts_and_models(
+    cursor: sqlite3.Cursor,
+) -> tuple[dict[str, int] | None, dict[str, tuple[str, ...]] | None, set[str]]:
+    """Scan messages once with the reader's JSON semantics, including duplicate keys."""
+    counts: Counter[str] = Counter()
+    models: _Positions = {}
+    unordered = set()
+    try:
+        if not _has_message_key(cursor):
+            # Equal (time_created, id) positions in recovered tables must
+            # follow the same SQLite ordering as an individual session read.
+            return dict(cursor.execute("SELECT session_id, COUNT(*) FROM message GROUP BY session_id")), None, set()
+        for mid, sid, created, blob in cursor.execute(_MESSAGES):
+            if not isinstance(sid, str):
+                continue
+            counts[sid] += 1
+            if not isinstance(mid, str) or not isinstance(created, int):
+                unordered.add(sid)  # Use SQLite ordering for nonstandard keys.
+            elif (obj := _json_or_none(blob)) is not None:
+                _record_model(models, sid, mid, created, obj)
+    except sqlite3.Error:
+        return None, None, set()
+    return counts, _ordered_models([models]), unordered
+
+
+_MESSAGES = "SELECT id,session_id,time_created,data FROM message"
+
+
 @dataclass
 class _Batch:
     owners: dict[str, str] = field(default_factory=dict)
-    models: list[tuple[int, str, str, str]] = field(default_factory=list)
+    models: _Positions = field(default_factory=dict)
     parts: Counter[str] = field(default_factory=Counter)
     compacted: Counter[str] = field(default_factory=Counter)
     bad_parts: Counter[str] = field(default_factory=Counter)
@@ -36,16 +98,18 @@ def _scan(job: tuple[str, str, int, int]) -> _Batch:
         bounds = (start, end)
         if table == "message":
             for mid, sid, created, blob in db.execute(
-                "SELECT id,session_id,time_created,data FROM message WHERE rowid BETWEEN ? AND ?", bounds
+                _MESSAGES + " WHERE rowid BETWEEN ? AND ?", bounds
             ):
+                # A TEXT primary key can contain multiple NULLs. A dict would
+                # collapse them and could attach unrelated parts to a session.
+                if not isinstance(mid, str) or not isinstance(created, int):
+                    raise ValueError("unusable message ID")
                 result.owners[mid] = sid
                 obj = _json_or_none(blob)
                 if obj is None:
                     result.bad_messages[sid] += 1
-                elif obj.get("role") == "assistant":
-                    model = obj.get("modelId")
-                    if isinstance(model, str) and model.strip():
-                        result.models.append((created, mid, sid, model.strip()))
+                else:
+                    _record_model(result.models, sid, mid, created, obj)
         else:
             for mid, blob in db.execute(
                 "SELECT message_id,data FROM part WHERE rowid BETWEEN ? AND ?", bounds
@@ -85,20 +149,17 @@ def _combine(batches: list[_Batch], sessions: list[Session]) -> dict[str, _Inven
     data = _Batch()
     for batch in batches:
         data.owners.update(batch.owners)
-        data.models.extend(batch.models)
         data.parts.update(batch.parts)
         data.compacted.update(batch.compacted)
         data.bad_parts.update(batch.bad_parts)
         data.bad_messages.update(batch.bad_messages)
     counts = Counter(data.owners.values())
-    models: dict[str, dict[str, None]] = defaultdict(dict)
-    for _, _, sid, model in sorted(data.models):
-        models[sid][model] = None
+    models = _ordered_models([batch.models for batch in batches])
     issues: dict[str, dict[str, int]] = defaultdict(dict)
     for name, errors in (("messages", data.bad_messages), ("parts", _by_owner(data.bad_parts, data.owners))):
         for sid, count in errors.items():
             issues[sid][name] = count
-    items = [replace(s, message_count=counts[s.uuid], models=tuple(models[s.uuid]), completeness={})
+    items = [replace(s, message_count=counts[s.uuid], models=models.get(s.uuid, ()), completeness={})
              for s in sessions]
     _apply_diagnostics(items, issues, _by_owner(data.parts, data.owners),
                        _by_owner(data.compacted, data.owners), set(), True)
@@ -110,6 +171,10 @@ def scan(db: sqlite3.Connection, path: str, stamp: tuple | None, sessions: list[
         return {}
     try:
         if "sequence" not in {r[1] for r in db.execute("PRAGMA table_info(part)")}:
+            return {}
+        # Recovered tables may have lost their unique message key. The
+        # serial SQL join can account for every owner of a duplicated ID.
+        if not _has_message_key(db.cursor()):
             return {}
         jobs = _jobs(db, path)
         # Let the OS read ahead during worker startup. SQLite remains the

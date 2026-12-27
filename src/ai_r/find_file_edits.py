@@ -19,18 +19,24 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, List, Optional, Sequence, Tuple
 
+from ai_r._edit_scan import (
+    canonical_claude_sessions, edit_query_bounds, parse_iso_bound, read_edit_messages,
+    to_utc_aware,
+)
 from ai_r.parsers import (
     PARSERS,
     AgentName,
     cached_list_sessions,
+    claude,
     coerce_agent,
     iso,
     target_agents,
     zcode as _zcode_parser,
 )
+from ai_r.parsers._history import mark_interrupted
 from ai_r.redact import merge_redaction_counts, redact_value
 from ai_r.shell_edits import _SHELL_EXEC_TOOLS, _extract_shell_command, _shell_redirect_targets
 
@@ -168,45 +174,6 @@ def cap_field(value: Any, cap: int) -> tuple[Any, bool]:
     if len(serialized) > cap:
         return serialized[:cap] + "…[truncated]", True
     return value, False
-
-
-def parse_iso_bound(value: Optional[str], name: str) -> Optional[datetime]:
-    """Parse an ISO 8601 bound string for the ``find_file_edits`` filter.
-
-    Returns ``None`` for empty/``None`` input (meaning "unbounded"). Raises
-    :class:`ValueError` with a clear message on unparseable input.  The
-    returned datetime is UTC-aware: ``Z`` and explicit offsets are honoured;
-    naive strings (no offset) are interpreted as UTC.
-    """
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except (ValueError, TypeError) as exc:
-        raise ValueError(
-            f"{name} must be an ISO 8601 string, got {value!r}: {exc}"
-        ) from exc
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
-def to_utc_aware(dt: Optional[datetime]) -> Optional[datetime]:
-    """Coerce a datetime to UTC-aware for safe comparison with aware bounds.
-
-    ``None`` passes through.  Naive datetimes are assumed to be UTC (which
-    matches what every parser produces — they're either tz-aware UTC
-    epochs or naive ISO strings; treating both as UTC is the only
-    consistent rule).  Aware datetimes are converted to UTC.
-    """
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def edit_path_from_input(payload: object) -> Optional[str]:
@@ -366,6 +333,7 @@ def find_file_edits(
     include_input: bool = True,
     redact: bool = True,
     size_caps: bool = True,
+    _scanned_sessions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Find every file edit across sessions, cross-agent by default.
 
@@ -427,8 +395,7 @@ def find_file_edits(
     (:func:`_shell_redirect_targets`). One such tool call can yield several
     records when it writes multiple files (``a > f1 && b > f2``).
     """
-    if not isinstance(path, str) or not path:
-        raise ValueError("path must be a non-empty string")
+    since_dt, until_dt = edit_query_bounds(path, since, until)
     if not isinstance(limit, int) or limit < 0:
         raise ValueError(
             f"limit must be a non-negative integer, got {limit!r}"
@@ -438,14 +405,12 @@ def find_file_edits(
     if not isinstance(size_caps, bool):
         raise ValueError(f"size_caps must be a bool, got {size_caps!r}")
 
-    since_dt = parse_iso_bound(since, "since")
-    until_dt = parse_iso_bound(until, "until")
     targets = target_agents(agent)
 
     records: List[dict[str, Any]] = []
     # Per-agent list_sessions() results, reused by the empty-result
     # diagnostics below so an empty result never pays for a second scan.
-    scanned_sessions: dict[str, Any] = {}
+    scanned_sessions: dict[str, Any] = {} if _scanned_sessions is None else _scanned_sessions
 
     for agent_name in targets:
         parser = PARSERS[agent_name]
@@ -468,13 +433,17 @@ def find_file_edits(
         else:
             agent_sessions = cached_list_sessions(agent_name, parser)
             scanned_sessions[agent_name.value.lower()] = agent_sessions
-            session_entries = [(s, None) for s in agent_sessions]
+            selected_sessions = (
+                canonical_claude_sessions(agent_sessions) if parser is claude else agent_sessions
+            )
+            session_entries = [(s, None) for s in selected_sessions]
 
         for session, preloaded_messages in session_entries:
             if preloaded_messages is None:
                 try:
-                    messages = parser.read_messages(session.uuid)
+                    messages = read_edit_messages(parser, session)
                 except (FileNotFoundError, ValueError, OSError):
+                    mark_interrupted()
                     continue
             else:
                 messages = preloaded_messages
