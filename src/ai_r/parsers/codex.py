@@ -463,7 +463,7 @@ def _result_failed(payload: dict, output: str, *, spawn_result: bool = False) ->
     return bool(match and match[1].lstrip("-0"))
 
 
-def _extract_messages_from_rollout(path: Path) -> List[Message]:
+def _extract_messages_from_rollout(path: Path, expected_id: str = "") -> List[Message]:
     """Read a Codex rollout JSONL into structured :class:`Message` objects.
 
     Codex rollouts store ``response_item`` records.  ``message`` payloads
@@ -498,6 +498,10 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
             continue
 
         subtype = payload.get("type")
+        if rec_type == "session_meta" and expected_id:
+            if payload.get("id") != expected_id:
+                raise FileNotFoundError("Codex session changed during inventory read")
+            expected_id = ""
         if rec_type == "event_msg" and subtype in ("task_started", "task_complete"):
             mirror = None
             error = payload.get("error")
@@ -693,6 +697,8 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
             env_ts = _parse_iso_timestamp(record.get("timestamp", ""))
             messages.append(Message(role="user", text=msg, timestamp=env_ts,
                                     extra=_selection_metadata(msg)))
+    if expected_id:
+        raise FileNotFoundError("Missing Codex session header")
     return messages
 
 
@@ -710,7 +716,12 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir)
-    return fold_orphan_thinking(_extract_messages_from_rollout(Path(session.path)))
+    return read_resolved_messages(session)
+
+
+def read_resolved_messages(session: Session) -> List[Message]:
+    """Read an already resolved inventory entry without searching for its ID again."""
+    return fold_orphan_thinking(_extract_messages_from_rollout(Path(session.path), session.uuid))
 
 
 def _usage_counts(raw: object) -> dict[str, int]:

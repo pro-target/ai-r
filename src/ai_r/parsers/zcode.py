@@ -955,7 +955,8 @@ def _rollout_sessions(known_uuids: set) -> List[Session]:
         if scanned is None:
             continue
         sid, session = scanned
-        if sid in known_uuids:
+        # Copies must not shadow the file used by read_session and get_body.
+        if path.name != f"model-io-{sid}.jsonl" or sid in known_uuids:
             continue
         known_uuids.add(sid)
         sessions.append(session)
@@ -1072,7 +1073,7 @@ def _rollout_input_message_to_message(msg: dict) -> Optional[Message]:
     return None
 
 
-def _extract_messages_from_rollout(path: Path) -> List[Message]:
+def _extract_messages_from_rollout(path: Path, expected_id: str) -> List[Message]:
     """Replay a rollout model-io JSONL into :class:`Message` objects.
 
     Full snapshots reset the conversation. Both deltas and sliding tails
@@ -1083,6 +1084,8 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
     conversation: List[Tuple[int, Any]] = []
     last_record: Optional[dict] = None
     for record in iter_jsonl_records(path):
+        if record.get("sessionId") and record["sessionId"] != expected_id:
+            raise FileNotFoundError("ZCode session changed during inventory read")
         req = record.get("request")
         if not isinstance(req, dict):
             continue
@@ -1398,11 +1401,11 @@ def read_session(
     return _read_session_by_uuid(uuid, base_dir, override)
 
 
-def _extract_messages_for_session(session: Session) -> List[Message]:
+def read_resolved_messages(session: Session) -> List[Message]:
     """Read messages for an already-loaded ZCode :class:`Session`."""
     if session.extra.get("source") == "rollout":
         return fold_orphan_thinking(
-            _extract_messages_from_rollout(Path(session.path))
+            _extract_messages_from_rollout(Path(session.path), session.uuid)
         )
     conn = _open_db(session.path)
     if conn is None:
@@ -1413,6 +1416,9 @@ def _extract_messages_for_session(session: Session) -> List[Message]:
         )
     finally:
         conn.close()
+
+
+_extract_messages_for_session = read_resolved_messages
 
 
 def read_messages(
@@ -1430,7 +1436,7 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir, override)
-    return _extract_messages_for_session(session)
+    return read_resolved_messages(session)
 
 
 def _turn_usage_stats(conn: sqlite3.Connection, sid: str) -> Optional[dict]:

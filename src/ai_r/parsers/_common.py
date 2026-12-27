@@ -726,6 +726,7 @@ def cached_read_messages(
     uuid: str,
     *,
     session_path: Optional[str] = None,
+    resolved: Optional[Session] = None,
 ) -> List[Message]:
     """Return ``parser.read_messages(uuid)``, reusing a fresh cached parse.
 
@@ -741,6 +742,10 @@ def cached_read_messages(
     cached); an unread failure simply propagates, mirroring the uncached
     behaviour.
     """
+    if resolved is not None:
+        if resolved.uuid != uuid or not _is_valid_uuid(uuid):
+            raise ValueError("Resolved session ID does not match the requested ID")
+        session_path = resolved.path
     if session_path is None:
         path = ""
         for sess in _cached_agent_sessions(agent_key, parser):
@@ -758,13 +763,14 @@ def cached_read_messages(
     except OSError:
         # Unstattable source: fail open to a direct read (never pin stale).
         return parser.read_messages(uuid)
-    key = (agent_key, uuid, path, st.st_mtime_ns, st.st_size)
+    key = (agent_key, uuid, path, st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
     with _msg_cache_lock:
         cached = _msg_cache.get(key)
         if cached is not None:
             _msg_cache.move_to_end(key)
             return cached[0]
-    messages = parser.read_messages(uuid)
+    reader = getattr(parser, "read_resolved_messages", None)
+    messages = reader(resolved) if resolved is not None and reader else parser.read_messages(uuid)
     global _msg_cache_bytes
     with _msg_cache_lock:
         racing = _msg_cache.get(key)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
@@ -1153,7 +1154,15 @@ def iter_events(
         parent_subtree = (
             _descendant_uuids(sessions, parent) if parent is not None else None
         )
+        multiplicity = Counter(s.uuid for s in sessions)
         for sess in sessions:
+            if multiplicity[sess.uuid] > 1:
+                try:
+                    canonical = parser.read_session(sess.uuid)
+                except (FileNotFoundError, ValueError, OSError):
+                    continue
+                if canonical.path != sess.path:
+                    continue
             if wanted_sessions is not None and sess.uuid not in wanted_sessions:
                 continue
             if parent_subtree is not None and sess.uuid not in parent_subtree:
@@ -1166,7 +1175,8 @@ def iter_events(
                 continue
             try:
                 messages = cached_read_messages(
-                    agent_name.value, parser, sess.uuid
+                    agent_name.value, parser, sess.uuid,
+                    resolved=sess if wanted_sessions is None else None,
                 )
             except (FileNotFoundError, ValueError, OSError):
                 continue

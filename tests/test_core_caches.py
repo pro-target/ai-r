@@ -107,6 +107,51 @@ def _make_parser(root: Path, calls: dict) -> SimpleNamespace:
 # --- (a) inventory cache: iter_events must not rescan a warm corpus ----------
 
 
+def test_inventory_session_is_reused_for_body_search(fake_codex_session, monkeypatch):
+    from ai_r.parsers import codex
+    from ai_r.events import query
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a resolved inventory entry should not be looked up again")
+
+    monkeypatch.setattr(codex, "read_session", forbidden)
+    result = query(agent="codex", type="user_turn", limit=0)
+    assert [event["session_id"] for event in result] == ["test-codex-1"]
+
+
+def test_stale_inventory_cannot_attribute_new_transcript_to_old_id(fake_codex_session, monkeypatch):
+    from ai_r.parsers import codex
+
+    original = codex.list_sessions()
+    monkeypatch.setattr(codex, "list_sessions", lambda: original)
+    fake_codex_session.write_text(fake_codex_session.read_text().replace("test-codex-1", "new-id"))
+    assert list(iter_events(agent="codex")) == []
+
+
+def test_duplicate_claude_id_does_not_mix_sources(fake_claude_session):
+    from ai_r.events import get_body
+
+    other = fake_claude_session.parent.parent / "other" / fake_claude_session.name
+    other.parent.mkdir()
+    other.write_text(fake_claude_session.read_text().replace("Hello", "Other"))
+    events = [event for event in iter_events(agent="claude") if event.type == "user_turn"]
+    assert len(events) == 1
+    assert get_body(events[0].id, agent="claude")["text"] == events[0].text
+
+
+def test_zcode_rollout_copy_cannot_shadow_original(fake_zcode_rollout):
+    from ai_r.events import get_body
+
+    copy = fake_zcode_rollout.with_name("model-io-sess_copy.jsonl")
+    copy.write_text(fake_zcode_rollout.read_text().replace("Scan the fixture", "Copy the fixture"))
+    events = [event for event in iter_events(agent="zcode") if event.type == "user_turn"]
+    assert events
+    for event in events:
+        assert get_body(event.id, agent="zcode")["text"] == event.text
+    fake_zcode_rollout.unlink()
+    assert list(iter_events(agent="zcode")) == []
+
+
 def test_iter_events_warm_repeat_skips_rescan_and_reparse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1843,6 +1843,11 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir, desktop_dir)
+    return read_resolved_messages(session)
+
+
+def read_resolved_messages(session: Session) -> List[Message]:
+    """Read an already resolved inventory entry without searching for its ID again."""
     return _extract_messages_from_jsonl(Path(session.path))
 
 

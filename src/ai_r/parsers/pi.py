@@ -432,7 +432,7 @@ def _pi_extract_message(
     return None
 
 
-def _extract_messages_from_jsonl(path: Path) -> List[Message]:
+def _extract_messages_from_jsonl(path: Path, expected_id: str) -> List[Message]:
     """Read a Pi JSONL session into structured :class:`Message` objects.
 
     Only ``message`` records with role ``user``, ``assistant`` or
@@ -443,6 +443,10 @@ def _extract_messages_from_jsonl(path: Path) -> List[Message]:
     """
     messages: List[Message] = []
     for record in iter_jsonl_records(path):
+        if record.get("type") == "session" and expected_id:
+            if record.get("id") != expected_id:
+                raise FileNotFoundError("Pi session changed during inventory read")
+            expected_id = ""
         if record.get("type") != "message":
             continue
         message = record.get("message") or {}
@@ -452,6 +456,8 @@ def _extract_messages_from_jsonl(path: Path) -> List[Message]:
         parsed = _pi_extract_message(message, timestamp=ts)
         if parsed is not None:
             messages.append(parsed)
+    if expected_id:
+        raise FileNotFoundError("Missing Pi session header")
     return messages
 
 
@@ -469,7 +475,12 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir)
-    return fold_orphan_thinking(_extract_messages_from_jsonl(Path(session.path)))
+    return read_resolved_messages(session)
+
+
+def read_resolved_messages(session: Session) -> List[Message]:
+    """Read an already resolved inventory entry without searching for its ID again."""
+    return fold_orphan_thinking(_extract_messages_from_jsonl(Path(session.path), session.uuid))
 
 
 def read_token_usage(
