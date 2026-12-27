@@ -2143,7 +2143,7 @@ _REAL_CLAUDE_DESKTOP_DIR = Path(
     "~/.config/Claude/claude-code-sessions"
 ).expanduser()
 _REAL_CODEX_DIR = Path("~/.codex/sessions").expanduser()
-_REAL_OPENCODE_DB = Path("~/.local/share/opencode/opencode.db")
+_REAL_OPENCODE_DB = Path("~/.local/share/opencode/opencode.db").expanduser()
 _REAL_ZCODE_DB = Path("~/.zcode/cli/db/db.sqlite").expanduser()
 _REAL_PI_DIR = Path("~/.pi/agent/sessions").expanduser()
 _REAL_ANTIGRAVITY_DIRS: List[Path] = [
