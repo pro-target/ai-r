@@ -206,6 +206,15 @@ Model reasoning ("thinking") is captured but **kept out of the default search an
 
 Coverage: Claude / Codex / OpenCode / Pi / Antigravity capture reasoning (Antigravity from `MODEL/PLANNER_RESPONSE.thinking`; legacy `overview.txt` brains without `thinking` report `has_thinking=False`). Some agents stream reasoning as a *separate*, text-less record (common in Claude, the norm in Codex); the parser folds such an orphan reasoning record's text onto the adjacent answer message (`fold_orphan_thinking` in `ai_r.parsers._common`, preserving `message_index`), so `has_thinking` / `read_session` / `get_body` surface reasoning uniformly across those agents. The one residual gap is a reasoning record with no following answer text before the next user turn (a rare tail) — it stays capture- and search-only. `component_tokens.thinking` measures the volume regardless. SSOT `Message.thinking` + `fold_orphan_thinking` + the `include_thinking` plumbing in `ai_r.events` / `ai_r.mcp_server`.
 
+## Source completeness
+
+Python `Session.completeness`, CLI `list --json` and `read --json`, and MCP `list_sessions` and `read_session` expose per-session source diagnostics. `status` is `complete` when the adapter detected no loss in available conversation records, `partial` for detected loss, `empty` for an empty source, `metadata_only` for metadata without conversation, `overview_only` for an Antigravity overview, `compaction_only` for compaction markers alone, `unavailable` for a failed read, or `unknown` when inspection failed. `issues` counts observed defects by class and `compactions` counts markers. These fields contain no paths or message text. The status covers the inspected source. Missing sessions with no discoverable identity require separate inventory reconciliation.
+
+ZCode reuses verified counts and diagnostics across processes while the database
+and WAL are unchanged. A new or changed database requires a full scan.
+Large ZCode databases can be checked in parallel. See
+[session source diagnostics](architecture.md#session-source-diagnostics).
+
 ## Session outcome (`read_session.outcome`)
 
 `read_session` carries an `outcome` block (F2.3) — `{status, signals, user_verdict, markers, tool_results, tool_errors, error_rate, error_rate_reliable}` with `status ∈ success|failure|mixed|unknown`. Two honest signals, never a guess: (1) **tool-call error rate** — the share of tool results the agent itself flagged as failed; a real source flag exists for Claude (`tool_result.is_error`), Pi (`isError`), OpenCode/ZCode (`state.status == "error"`) and Antigravity (correlated `MODEL/GENERIC` result `status in ("ERROR", "INVALID")` or non-empty `error`), so for Codex `tool_errors`/`error_rate` are `null` (`error_rate_reliable: false`; legacy `overview.txt` Antigravity brains with zero tool results keep `tool_results: 0` and `error_rate: null`) — mirrors `find_tool_calls.is_error_reliable`; (2) **user-verdict dictionary** — bilingual (ru+en) success/failure markers matched against the last 3 *human* user turns only (assistant self-reports are never trusted; XML wrappers / `[...]` placeholders / `Caveat:` preambles skipped, harness wrapper markers — `<local-command-…>` / `<task-notification>` / `<command-name>` — anywhere in the text too, and >10k-char pastes; a skipped turn never consumes a tail slot). Decision table: negative verdict → `failure`; positive → `success` (`mixed` when errors dominate); neutral + dominant errors → `failure`; otherwise `unknown` (empty `signals` ⇔ `unknown`). Thresholds and the dictionary are calibrated on real history ("dominant" = `rate ≥ 0.5` across `≥ 4` results) — conservative by design. The block contains only ai-r-authored strings and dictionary labels (never raw session text), so it needs no redaction pass. SSOT `src/ai_r/outcome.py`.
@@ -328,6 +337,11 @@ Run `ai-r scan ./release --terms-file ../private-terms.txt --json` on a selected
 Alongside the secret patterns above, `HOME_PATH` flags common home paths, `TRANSCRIPT_ROLE` flags lines starting with `user:`, `assistant:` or `system:`, and `PRIVATE_TERM` counts case-insensitive literal matches. A configuration key can resemble dialogue. Review matches before publishing. Keep the optional UTF-8 dictionary outside the release tree (one term per line, up to 256 distinct terms and 64 KiB). The scanner excludes that file and `.git`.
 
 Exit **0** means no matches in a completed scan, **1** means findings, and **2** means invalid input or an incomplete scan, even if some matches were found. Use regular UTF-8 text files up to 1 MiB each. Links, special files, unreadable or oversized inputs, non-text data, unsupported platforms and zero inspected files prevent a clean result.
+
+For an unscoped full UUID in `query(text=...)`, the first search builds a local
+index of identifiers and source fingerprints. Later processes can skip verified
+non-matches. After an OpenCode database change, the search checks each session's
+rows and decodes only changed sessions and possible matches. See [UUID text searches](architecture.md#uuid-text-searches).
 
 ## Empty results & session lookup
 

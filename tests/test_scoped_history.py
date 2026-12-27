@@ -52,9 +52,9 @@ def test_codex_refresh_only_changed_rollouts(fake_codex_session, fake_codex_suba
     original = codex.iter_jsonl_records
     reads = []
 
-    def counted(path):
+    def counted(path, **kwargs):
         reads.append(path)
-        return original(path)
+        return original(path, **kwargs)
 
     monkeypatch.setattr(codex, "iter_jsonl_records", counted)
     before = {s.uuid: s for s in codex.list_sessions()}
@@ -75,9 +75,9 @@ def test_codex_header_lookup_revalidates_files(fake_codex_session, fake_codex_su
     original = codex.iter_jsonl_records
     reads = []
 
-    def counted(path):
+    def counted(path, **kwargs):
         reads.append(path)
-        return original(path)
+        return original(path, **kwargs)
 
     monkeypatch.setattr(codex, "iter_jsonl_records", counted)
     assert not codex.session_exists("new-codex-id")

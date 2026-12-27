@@ -37,6 +37,7 @@ from ._common import (
     fold_orphan_thinking,
     iter_jsonl_records,
 )
+from ._history import JsonlDiagnostics
 from .models import AgentName, Message, Session
 
 
@@ -142,11 +143,13 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
     first_user_text: Optional[str] = None
     session_name: Optional[str] = None
     message_count = 0
+    tool_results = 0
     # Unique assistant ``message.model`` values, in order of first
     # appearance → ``Session.models``.
     models: List[str] = []
 
-    for entry in iter_jsonl_records(jsonl_path):
+    diagnostics = JsonlDiagnostics()
+    for entry in iter_jsonl_records(jsonl_path, diagnostics=diagnostics):
         rec_type = entry.get("type")
         if rec_type == "session":
             if uuid is None and isinstance(entry.get("id"), str):
@@ -177,6 +180,8 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
+        if role == "toolResult":
+            tool_results += 1
         if role not in ("user", "assistant"):
             continue
         message_count += 1
@@ -225,6 +230,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         date=timestamp,
         path=str(jsonl_path),
         message_count=message_count,
+        completeness=diagnostics.completeness(message_count + tool_results),
         parent_uuid=parent_session,
         kind="subagent" if parent_session else "agent",
         # The session-header ``cwd`` is the project directory.  Pi has no
@@ -432,7 +438,7 @@ def _pi_extract_message(
     return None
 
 
-def _extract_messages_from_jsonl(path: Path) -> List[Message]:
+def _extract_messages_from_jsonl(path: Path, expected_id: str) -> List[Message]:
     """Read a Pi JSONL session into structured :class:`Message` objects.
 
     Only ``message`` records with role ``user``, ``assistant`` or
@@ -443,6 +449,10 @@ def _extract_messages_from_jsonl(path: Path) -> List[Message]:
     """
     messages: List[Message] = []
     for record in iter_jsonl_records(path):
+        if record.get("type") == "session" and expected_id:
+            if record.get("id") != expected_id:
+                raise FileNotFoundError("Pi session changed during inventory read")
+            expected_id = ""
         if record.get("type") != "message":
             continue
         message = record.get("message") or {}
@@ -452,6 +462,8 @@ def _extract_messages_from_jsonl(path: Path) -> List[Message]:
         parsed = _pi_extract_message(message, timestamp=ts)
         if parsed is not None:
             messages.append(parsed)
+    if expected_id:
+        raise FileNotFoundError("Missing Pi session header")
     return messages
 
 
@@ -469,7 +481,12 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir)
-    return fold_orphan_thinking(_extract_messages_from_jsonl(Path(session.path)))
+    return read_resolved_messages(session)
+
+
+def read_resolved_messages(session: Session) -> List[Message]:
+    """Read an already resolved inventory entry without searching for its ID again."""
+    return fold_orphan_thinking(_extract_messages_from_jsonl(Path(session.path), session.uuid))
 
 
 def read_token_usage(

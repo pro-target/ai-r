@@ -117,6 +117,67 @@ def _run_inproc(
 # ---------------------------------------------------------------------------
 
 
+def test_completeness_in_cli_and_mcp(fake_codex_session, tmp_sessions_dir):
+    from ai_r import mcp_server
+
+    with fake_codex_session.open("ab") as fh:
+        fh.write(b'{"broken":')
+    env = {"AI_R_HOME": str(tmp_sessions_dir)}
+    rc, out, err = _run_inproc(["list", "--agent", "codex", "--json"], env)
+    assert rc == 0, err
+    listed = json.loads(out)[0]
+    status = listed["completeness"]
+    assert status["status"] == "partial"
+    rc, out, err = _run_inproc(["read", listed["uuid"], "--agent", "codex", "--json"], env)
+    assert rc == 0, err
+    assert json.loads(out)["completeness"] == status
+    assert mcp_server.read_session(listed["uuid"], agent="codex")["completeness"] == status
+
+
+def test_failed_message_read_preserves_source_status(fake_codex_session, tmp_sessions_dir, monkeypatch):
+    from ai_r import mcp_server
+    from ai_r.parsers import codex
+
+    def unavailable(uuid):
+        raise PermissionError("private")
+
+    monkeypatch.setattr(codex, "read_messages", unavailable)
+    sid = "test-codex-1"
+    env = {"AI_R_HOME": str(tmp_sessions_dir)}
+    rc, out, err = _run_inproc(["read", sid, "--agent", "codex", "--messages", "--json"], env)
+    assert rc == 0, err
+    status = json.loads(out)["completeness"]
+    assert status["status"] == "unavailable"
+    assert "private" not in str(status)
+    assert mcp_server.read_session(sid, agent="codex")["completeness"] == status
+
+
+def test_interrupted_read_reports_partial(fake_codex_session, monkeypatch):
+    from ai_r import mcp_server
+    from ai_r.parsers import codex
+
+    sid = "test-codex-1"
+    assert codex.read_session(sid).completeness["status"] == "complete"
+    original = Path.open
+    prefix = "".join(fake_codex_session.read_text().splitlines(keepends=True)[:2])
+
+    class Interrupted(io.StringIO):
+        def read(self, size=-1):
+            if self.tell():
+                raise OSError("interrupted")
+            return super().read(size)
+
+    def open_file(path, *args, **kwargs):
+        if path == fake_codex_session:
+            return Interrupted(prefix)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    result = mcp_server.read_session(sid, agent="codex")
+    assert result["messages"]
+    assert result["completeness"]["status"] == "partial"
+
+
 def test_cli_version() -> None:
     p = _run_cli("--version")
     assert p.returncode == 0, p.stderr

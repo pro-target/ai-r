@@ -75,6 +75,13 @@ Each scenario resolves to one of:
 
 ---
 
+For ZCode, compare `list --agent zcode --json` in two processes on the same
+database. Check session order, model IDs, counts and completeness. Change a
+part in a WAL transaction and confirm the new process reports the damage
+while an unaffected session keeps its status. On a large database also compare
+the initial parallel scan with the serial scan, including a part whose stored
+session ID differs from the owning message.
+
 ## `query`
 
 The workhorse verb: filters the unified, agent-neutral event stream
@@ -82,6 +89,12 @@ The workhorse verb: filters the unified, agent-neutral event stream
 parameters. Events carry **references** (`refs`), never inlined bodies: the emitted `text` is a
 ~160-char preview (a real cut ends with `…` and sets `text_truncated: true`); the full body is
 fetched on demand via `get_body(id)`.
+
+For a full UUID, compare an unscoped `query(text=uuid, limit=0)` with the next
+process on the same sources. Check event IDs and order, including UUIDs inside
+long tool arguments. Add and remove a mention in one OpenCode message part
+without changing the session timestamp. Repeat the query in a new process
+after each write and compare with a fresh scan of the same database.
 
 <details>
 <summary>Show 16 scenarios (QRY-1…QRY-16)</summary>
@@ -821,6 +834,7 @@ Cross-agent session inventory: newest-first, paginated, each summary self-descri
 <summary>Show 6 scenarios (LIST-1…LIST-6)</summary>
 
 ### LIST-1 — paginated, date-sorted, agent-filterable inventory
+- **Source check:** In an isolated copy, append an incomplete JSONL record or corrupt a SQLite part. Compare `completeness` for the affected ID in `list --json` and `read --json`. Expect `partial` with a loss counter, intact earlier messages, and no change to a neighboring session. A zero-length source and a metadata-only source have distinct statuses.
 - **Function:** `list_sessions`
 - **Goal:** Enumerate discoverable sessions without dumping the whole vault; each summary carries enough identity to drill in.
 - **Preconditions:** A vault with sessions from at least one agent. `[needs-real-vault]`.

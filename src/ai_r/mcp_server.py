@@ -100,8 +100,10 @@ from ai_r.parsers import AgentName, ParserModule, Session  # noqa: E402
 from ai_r.parsers._common import (  # noqa: E402
     _cached_agent_sessions,
     project_dir_matches,
+    source_stamp,
 )
 from ai_r.parsers._noise import NOISE_MODES, noise_allows  # noqa: E402
+from ai_r.parsers._history import mark_interrupted, read_checked  # noqa: E402
 from ai_r.ranking import bm25_scores as _bm25_scores, tokenize as _tokenize  # noqa: E402
 from ai_r.semantic import semantic_order as _semantic_order  # noqa: E402
 from ai_r.outcome import session_outcome as _session_outcome  # noqa: E402
@@ -144,17 +146,9 @@ _LIST_LIMIT_DEFAULT = 100
 # --- Body-search haystack cache -------------------------------------------
 # Repeated ``scope="body"`` searches used to re-read + re-concatenate every
 # session's messages on every call.  This LRU cache stores the built haystack
-# (and its ``body_truncated`` flag) keyed by ``(agent, uuid, mtime)``.
+# (and its ``body_truncated`` flag) keyed by agent, uuid, source stamp and mode.
 #
-# Invalidation strategy: MTIME-BASED (preferred).
-# ``Session.path`` carries the source-of-truth path for every agent — the
-# JSONL file for Claude/Codex/Pi/Antigravity and the SQLite DB path for
-# OpenCode (see parsers/models.py:68).  We stat that path with
-# ``os.path.getmtime``; if the mtime changed (or the stat fails / path is
-# gone) the entry is treated as a miss and rebuilt.  For OpenCode the DB is
-# shared across all sessions, so a DB mtime bump invalidates every OpenCode
-# session's entry at once — which is the correct, safe behavior since any
-# session may have grown.
+# A SQLite change invalidates all sessions sharing that database.
 # Cache size cap. The shared long-lived http server
 # (``AI_R_MCP_TRANSPORT=http``) holds ONE warm cache for every agent, so it
 # must be able to hold a whole corpus: a cap below the session count makes a
@@ -209,7 +203,7 @@ _HAYSTACK_CACHE_CHARS_MAX = _resolve_haystack_cache_chars_max()
 # transiently-unreadable file does not pin stale content forever.
 _HAYSTACK_CACHE_TTL_SEC = 300
 
-_haystack_cache: "OrderedDict[tuple[str, str, float, bool], tuple[str, bool]]" = OrderedDict()
+_haystack_cache: "OrderedDict[tuple[str, str, object, bool], tuple[str, bool]]" = OrderedDict()
 # Running sum of ``len(haystack)`` across cached entries, kept in lockstep with
 # ``_haystack_cache`` so the size-cap eviction never has to re-scan every value.
 _haystack_cache_chars = 0
@@ -411,6 +405,7 @@ def _session_summary(
         "title": session.title,
         "date": date_iso,
         "message_count": session.message_count,
+        "completeness": session.completeness,
         "kind": session.kind,
         "parent_uuid": session.parent_uuid,
         "project_dir": session.project_dir,
@@ -824,13 +819,14 @@ def _body_search_messages(session: Session) -> tuple[Sequence[Any], bool]:
     try:
         messages = parser.read_messages(session.uuid)
     except (FileNotFoundError, ValueError, OSError):
+        mark_interrupted()
         return (), False
     truncated = len(messages) > _BODY_SEARCH_MESSAGE_CAP
     return messages[:_BODY_SEARCH_MESSAGE_CAP], truncated
 
 
-def _session_source_mtime(session: Session) -> Optional[float]:
-    """Return the mtime of ``session.path``, or ``None`` if unstattable.
+def _session_source_mtime(session: Session) -> Optional[tuple]:
+    """Return the source identity including any SQLite WAL, or None if unstattable.
 
     ``None`` (OSError / missing / empty path) makes the caller fall back to
     the soft-TTL branch of the cache so a transiently-unreadable source does
@@ -840,7 +836,7 @@ def _session_source_mtime(session: Session) -> Optional[float]:
     if not path:
         return None
     try:
-        return os.path.getmtime(path)
+        return source_stamp(path)
     except OSError:
         return None
 
@@ -853,9 +849,9 @@ def _get_cached_haystack(
 ) -> tuple[str, bool]:
     """Return ``(haystack, body_truncated)`` for ``session``, cached by mtime.
 
-    Cache key: ``(agent_name, session.uuid, mtime, include_thinking)`` where
-    ``mtime`` is the mtime of ``session.path`` (JSONL file or, for OpenCode,
-    the shared SQLite DB).  When the source mtime changes the entry is
+    Cache key: ``(agent_name, session.uuid, stamp, include_thinking)`` where
+    the stamp includes the file identity and SQLite WAL when present.
+    When the source stamp changes the entry is
     rebuilt, so a HIT produces byte-identical matching behavior to a MISS.
 
     ``include_thinking`` is part of the key so the two build modes never
@@ -879,6 +875,7 @@ def _get_cached_haystack(
     # Build the lookup key.  A known mtime is the cache validator; an unknown
     # mtime (None) folds a wall-clock TTL into the key via a coarse bucket so
     # the entry self-expires without a separate reaper.
+    key: tuple[str, str, object, bool]
     if mtime is not None:
         key = (agent_name, session.uuid, mtime, include_thinking)
     else:
@@ -894,9 +891,11 @@ def _get_cached_haystack(
 
     # Cache MISS — build outside the lock so concurrent reads of other
     # sessions are not blocked by this (potentially slow) read+concat.
-    messages, body_truncated = _body_search_messages(session)
+    (messages, body_truncated), interrupted = read_checked(_body_search_messages, session)
     haystack = _build_haystack(messages, include_thinking=include_thinking)
     value = (haystack, body_truncated)
+    if interrupted:
+        return value
 
     with _haystack_cache_lock:
         _haystack_store(key, value)
@@ -904,7 +903,7 @@ def _get_cached_haystack(
 
 
 def _haystack_store(
-    key: "tuple[str, str, float, bool]", value: "tuple[str, bool]"
+    key: "tuple[str, str, object, bool]", value: "tuple[str, bool]"
 ) -> None:
     """Insert ``value`` under ``key``, purging stale siblings and over-cap tail.
 
@@ -1383,11 +1382,13 @@ def read_session(
     # second parse of the transcript.
     session_parser: Optional[ParserModule] = _PARSERS.get(session.agent)
     raw_messages: List[Any] = []
+    message_read_failed = False
     if session_parser is not None:
         try:
-            raw_messages = session_parser.read_messages(session.uuid)
+            raw_messages, message_read_failed = read_checked(session_parser.read_messages, session.uuid)
         except (FileNotFoundError, ValueError, OSError):
             raw_messages = []
+            message_read_failed = True
     projected = _project_messages(
         raw_messages, hard_cap=_MESSAGES_HARD_CAP + 1,
         include_thinking=include_thinking,
@@ -1419,6 +1420,7 @@ def read_session(
         projected = projected[:limit]
 
     summary = _session_summary(session)
+    summary["completeness"] = session.after_read(raw_messages, message_read_failed)
     summary["messages"] = projected
     summary["total"] = total
     summary["offset"] = offset
@@ -2794,6 +2796,7 @@ def query(
             parent=parent,
             group=group,
             scanned_sessions_out=None if direct else scanned_sessions,
+            _allow_partial_inventory=True,
             redact=redact,
             redactions_out=redactions,
             semantic_out=semantic_info,
@@ -2819,8 +2822,10 @@ def query(
     if semantic_info:
         result["semantic"] = semantic_info
     if not events:
-        if direct:
+        if direct or len(scanned_sessions) < len(_target_agents(agent)):
             for target in _target_agents(agent):
+                if target.value.lower() in scanned_sessions:
+                    continue
                 try:
                     scanned_sessions[target.value.lower()] = _cached_agent_sessions(
                         target.value, _PARSERS[target]

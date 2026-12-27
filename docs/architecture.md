@@ -157,6 +157,29 @@ Explicit database paths retain priority. ZCode user messages preserve the
 source in `extra.semantics` and normalize `real_user` to `human`, and
 `system` or `agent_runtime` to `harness`. Unknown event origins stay unset.
 
+### Session source diagnostics
+
+`parsers/_history.py` records JSONL losses during the existing scan and checks
+SQLite message and part rows with the history decoder. SQLite inventory reads
+payloads to validate them, including recovered OpenCode tails. Single-session
+checks restrict the query to the requested IDs. The CLI and MCP expose the
+same `Session.completeness` before pagination. The first full SQLite scan
+reads every payload. A bounded process-local cache reuses completed inventory
+checks for the same file and WAL. File replacement and uncheckpointed writes
+invalidate the cached checks.
+
+ZCode also reuses a completed inventory across processes. The private
+`zcode-inventory` directory under `~/.cache/ai-r` (or `AI_R_HOME`) stores
+session IDs, counts, model identifiers, diagnostic codes and a fingerprint
+of the database and WAL. Titles, paths and conversation text stay in the
+source. The first scan and any changed database require full validation.
+`parsers/_zcode_inventory.py` splits large databases into disjoint row ranges
+read by up to twelve processes. It folds model IDs in message order and
+attributes parts through their owning message. If the source changes during
+the scan or a worker fails, the serial reader takes over.
+`_local_index.py` shares the size limit, ownership checks, checksum and
+atomic replacement with the UUID index.
+
 ### Search deadlines
 
 The CLI and MCP transport route session searches through
@@ -389,7 +412,9 @@ records adding an optional shared transport as the fix.
   `stateless_http` / `transport_security` kwargs +
   `TransportSecuritySettings`).
 - **Haystack cache correctness.** The warm-scan cache keys on
-  `(agent, uuid, mtime)`; on an mtime change the stale key is now **purged**
+  `(agent, uuid, source identity, mode)`. The identity includes device, inode,
+  size, modification and change times of the file and its SQLite WAL when present.
+  A changed identity evicts the stale key
   (one live version per session, no dead-key pileup / LRU thrash), and
   eviction is bounded by **both** entry count (`AI_R_HAYSTACK_CACHE_MAX`) and
   total characters (`AI_R_HAYSTACK_CACHE_CHARS_MAX`) so a long-lived shared
@@ -469,10 +494,34 @@ This ADR records the fix: repeat reads are now cached per process.
   cheap dict touch; the scan/parse runs outside it; a concurrent
   double-parse of the same content is harmless (last writer wins, both
   fresh), and one object identity per key is served afterwards.
-- **Boundaries.** Caches are per-process — the CLI gets the same win
-  within one run (5 walks → 1) but no cross-process persistence; the cold
-  first touch remains one honest scan + parse by design (no background
-  warmer: it would violate the nothing-runs-in-the-background contract).
+- **Boundaries.** Inventory and message caches are per-process. The UUID
+  membership index below is prepared on demand by a foreground query.
+
+### UUID text searches
+
+`events/_uuid_index.py` reuses per-session candidates for a full UUID in
+`query(text=...)` without a session filter. The initial query still parses
+the sources. It indexes case-insensitive substrings, including overlaps in
+the full event text and tool arguments. A later search skips unchanged
+sessions with no match. It can reuse the last matching events for each
+session. Ordering, filters, limits, redaction and previews remain in `query`.
+
+The event LRU is process-local with a 96 MiB estimated weight budget.
+`events/_uuid_store.py` persists only session IDs, UUID memberships, source
+fingerprints and a checksum. Files are private, replaced atomically and
+limited to 32 MiB each. The index lives under `~/.cache/ai-r/uuid-index`
+(relative to `AI_R_HOME` when set), or in `AI_R_UUID_INDEX_DIR`.
+The first plain UUID query prepares it. The next process reads matching
+events from their original sources. A damaged index is rebuilt.
+
+Codex skips unchanged non-matches by file fingerprint before reading the
+header. It validates changed files independently when the active rollout grows. OpenCode
+checks each database and WAL separately. After a change, it fingerprints the
+session, message and part rows for each session, including legacy tails.
+Legacy parts follow their owning message. Unchanged sessions with no match
+skip message decoding. A changed root or brain tree can require a full
+scan. Interrupted inventory or message reads cannot certify absence.
+An explicit inventory request uses the complete listing.
 
 ### ADR: `query` Phase-2/3 facets — `parent`/`group` landed, `kind` removed
 

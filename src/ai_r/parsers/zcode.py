@@ -66,7 +66,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ._common import (
     _is_valid_uuid,
@@ -81,6 +81,11 @@ from ._common import (
 from ..user_refs import make_user_ref
 from ._opencode_db import _RowLoss, _json_or_none, _sqlite_text
 from ..redact import truncate_title
+from ._history import (
+    JsonlDiagnostics, annotate_history, annotate_inventory, cached_zcode_counts,
+    mark_interrupted, try_source_stamp, zcode_counts_and_models, store_zcode_inventory,
+)
+from . import _zcode_inventory
 from .models import AgentName, Message, Session
 
 __all__ = [
@@ -228,6 +233,7 @@ def _open_db(db_path: str) -> Optional[sqlite3.Connection]:
             if backoff:
                 time.sleep(backoff)
             continue
+    mark_interrupted()
     return None
 
 
@@ -714,6 +720,7 @@ def _extract_messages_from_db(
     try:
         rows = cursor.execute(_SELECT_MESSAGES_WITH_PARTS, (sid,)).fetchall()
     except sqlite3.Error:
+        mark_interrupted()
         return []
     tool_usage_by_call = _tool_usage_by_call_id(conn, sid)
 
@@ -866,7 +873,8 @@ def _scan_rollout_file(
     max_message_count = 0
     query_source: Optional[str] = None
 
-    for record in iter_jsonl_records(path):
+    diagnostics = JsonlDiagnostics()
+    for record in iter_jsonl_records(path, diagnostics=diagnostics):
         records.append(record)
         sid = record.get("sessionId")
         if isinstance(sid, str) and sid and session_id is None:
@@ -920,6 +928,7 @@ def _scan_rollout_file(
         if isinstance(val, str) and val:
             extra[key] = val
 
+    messages = _replay_rollout(records, diagnostics)
     return session_id, Session(
         uuid=session_id,
         agent=AgentName.ZCODE,
@@ -936,6 +945,7 @@ def _scan_rollout_file(
         # the Codex-originator precedent, no invented taxonomy.  DB
         # sessions carry no equivalent signal → ``None`` there.
         launch_surface=query_source,
+        completeness=diagnostics.completeness(len(messages)),
         models=tuple(models),
         extra=extra,
     )
@@ -955,7 +965,8 @@ def _rollout_sessions(known_uuids: set) -> List[Session]:
         if scanned is None:
             continue
         sid, session = scanned
-        if sid in known_uuids:
+        # Copies must not shadow the file used by read_session and get_body.
+        if path.name != f"model-io-{sid}.jsonl" or sid in known_uuids:
             continue
         known_uuids.add(sid)
         sessions.append(session)
@@ -1072,7 +1083,7 @@ def _rollout_input_message_to_message(msg: dict) -> Optional[Message]:
     return None
 
 
-def _extract_messages_from_rollout(path: Path) -> List[Message]:
+def _extract_messages_from_rollout(path: Path, expected_id: str) -> List[Message]:
     """Replay a rollout model-io JSONL into :class:`Message` objects.
 
     Full snapshots reset the conversation. Both deltas and sliding tails
@@ -1080,9 +1091,17 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
     mid-session or skip positions, so store only observed messages.
     The final response has not appeared in a subsequent request yet.
     """
+    return _replay_rollout(iter_jsonl_records(path), expected_id=expected_id)
+
+
+def _replay_rollout(
+    records: Iterable[dict], diagnostics: Optional[JsonlDiagnostics] = None, *, expected_id: str = ""
+) -> List[Message]:
     conversation: List[Tuple[int, Any]] = []
     last_record: Optional[dict] = None
-    for record in iter_jsonl_records(path):
+    for record in records:
+        if expected_id and record.get("sessionId") and record["sessionId"] != expected_id:
+            raise FileNotFoundError("ZCode session changed during inventory read")
         req = record.get("request")
         if not isinstance(req, dict):
             continue
@@ -1102,6 +1121,9 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
             offset = conversation[-1][0] + 1 if conversation else 0
         while conversation and conversation[-1][0] >= offset:
             conversation.pop()
+        if diagnostics is not None:
+            expected = conversation[-1][0] + 1 if conversation else 0
+            diagnostics.missing_messages += max(0, offset - expected)
         conversation.extend(enumerate(msgs, start=offset))
 
     messages: List[Message] = []
@@ -1166,59 +1188,6 @@ def _rollout_token_usage(path: Path) -> Optional[dict]:
 # ---------------------------------------------------------------------------
 
 
-def _batch_counts_and_models(
-    cursor: sqlite3.Cursor,
-) -> Tuple[Optional[dict[str, int]], Optional[dict[str, Tuple[str, ...]]], set[str]]:
-    """Fetch per-session message counts and ordered unique models in batch.
-
-    Falls back cleanly on ``sqlite3.Error`` (e.g. missing ``json_valid`` /
-    ``json_extract`` or edge schemas) so callers degrade to per-session
-    queries without failing.
-    """
-    counts_by_sid: Optional[dict[str, int]] = None
-    try:
-        counts_by_sid = {
-            sid: int(cnt or 0)
-            for sid, cnt in cursor.execute(
-                "SELECT session_id, COUNT(*) FROM message GROUP BY session_id"
-            ).fetchall()
-            if isinstance(sid, str)
-        }
-    except sqlite3.Error:
-        counts_by_sid = None
-
-    models_by_sid: Optional[dict[str, Tuple[str, ...]]] = None
-    corrupt_sids: set[str] = set()
-    try:
-        model_rows = cursor.execute(
-            "SELECT session_id, json_extract(data, '$.modelId') "
-            "FROM message "
-            "WHERE json_valid(data) AND json_extract(data, '$.role') = 'assistant' "
-            "ORDER BY time_created, id"
-        ).fetchall()
-        corrupt_rows = cursor.execute(
-            "SELECT DISTINCT session_id FROM message "
-            "WHERE data IS NOT NULL AND NOT json_valid(data)"
-        ).fetchall()
-        corrupt_sids = {r[0] for r in corrupt_rows if isinstance(r[0], str)}
-        grouped: dict[str, List[str]] = {}
-        for sid, raw_model in model_rows:
-            if not isinstance(sid, str) or sid in corrupt_sids:
-                continue
-            if isinstance(raw_model, str):
-                model = raw_model.strip()
-                if model:
-                    bucket = grouped.setdefault(sid, [])
-                    if model not in bucket:
-                        bucket.append(model)
-        models_by_sid = {sid: tuple(mods) for sid, mods in grouped.items()}
-    except sqlite3.Error:
-        models_by_sid = None
-        corrupt_sids = set()
-
-    return counts_by_sid, models_by_sid, corrupt_sids
-
-
 def list_sessions(
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
@@ -1227,6 +1196,7 @@ def list_sessions(
     sessions: List[Session] = []
     seen: set = set()
     for db_path in _resolve_db_paths(base_dir, override):
+        stamp = try_source_stamp(db_path)
         conn = _open_db(db_path)
         if conn is None:
             continue
@@ -1236,9 +1206,22 @@ def list_sessions(
             count_cursor = conn.cursor()
             rows = list_cursor.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
             subagent_meta = _subagent_meta_map()
-            counts_by_sid, models_by_sid, corrupt_sids = (
-                _batch_counts_and_models(count_cursor)
-            )
+            cached = cached_zcode_counts(db_path, stamp)
+            if stamp is not None and not cached:
+                summaries = [_row_to_session(row, db_path, subagent_meta) for row in rows]
+                cached = _zcode_inventory.scan(conn, db_path, stamp, summaries)
+                if cached:
+                    store_zcode_inventory(db_path, stamp, cached)
+            counts_by_sid: Optional[dict[str, int]]
+            models_by_sid: Optional[dict[str, Tuple[str, ...]]]
+            corrupt_sids: set[str]
+            if all(row["id"] in cached for row in rows):
+                counts_by_sid = {sid: s.message_count for sid, s in cached.items()}
+                models_by_sid = {sid: s.models for sid, s in cached.items()}
+                corrupt_sids = set()
+            else:
+                counts_by_sid, models_by_sid, corrupt_sids = zcode_counts_and_models(count_cursor)
+            start = len(sessions)
             for row in rows:
                 sid = row["id"]
                 if not isinstance(sid, str) or sid in seen:
@@ -1262,7 +1245,9 @@ def list_sessions(
                         models=models,
                     )
                 )
+            annotate_inventory(conn, sessions[start:], stamp, zcode=True)
         except sqlite3.Error:
+            mark_interrupted()
             continue
         finally:
             conn.close()
@@ -1365,11 +1350,12 @@ def _read_session_by_uuid(
                     session,
                     extra={**session.extra, **input_extras},
                 )
-            return dataclasses.replace(
+            item = dataclasses.replace(
                 session,
                 message_count=int(count or 0),
                 models=_session_models(cursor, uuid),
             )
+            return annotate_history(conn, [item], single=True, zcode=True)[0]
         except sqlite3.Error:
             continue
         finally:
@@ -1398,11 +1384,11 @@ def read_session(
     return _read_session_by_uuid(uuid, base_dir, override)
 
 
-def _extract_messages_for_session(session: Session) -> List[Message]:
+def read_resolved_messages(session: Session) -> List[Message]:
     """Read messages for an already-loaded ZCode :class:`Session`."""
     if session.extra.get("source") == "rollout":
         return fold_orphan_thinking(
-            _extract_messages_from_rollout(Path(session.path))
+            _extract_messages_from_rollout(Path(session.path), session.uuid)
         )
     conn = _open_db(session.path)
     if conn is None:
@@ -1413,6 +1399,9 @@ def _extract_messages_for_session(session: Session) -> List[Message]:
         )
     finally:
         conn.close()
+
+
+_extract_messages_for_session = read_resolved_messages
 
 
 def read_messages(
@@ -1430,7 +1419,7 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir, override)
-    return _extract_messages_for_session(session)
+    return read_resolved_messages(session)
 
 
 def _turn_usage_stats(conn: sqlite3.Connection, sid: str) -> Optional[dict]:

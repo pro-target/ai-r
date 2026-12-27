@@ -13,11 +13,7 @@ The fake parser is mounted on the Codex slot over a per-test temp root and
 ``AI_R_HOME`` is redirected there, so every case is hermetic (no real-home
 read) and the counting seam observes ONLY this test's scans.
 
-Known limitation (OpenCode SQLite WAL): the core cache's stat signature
-covers the main DB file only (``opencode.db``), not its ``-wal``/``-shm``
-companions -- so in WAL mode a long-lived process may serve a stale
-OpenCode list until a checkpoint moves data into ``opencode.db``.  Pre-
-existing in the MCP-layer mirror cache; file-back agents are unaffected.
+SQLite inventories include the write-ahead log before checkpoint.
 """
 
 from __future__ import annotations

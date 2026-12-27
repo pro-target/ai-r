@@ -60,6 +60,7 @@ from ._common import (
     _parse_iso_timestamp,
     iter_jsonl_records,
 )
+from ._history import JsonlDiagnostics, mark_interrupted
 from .models import AgentName, Message, Session
 
 
@@ -1094,7 +1095,9 @@ def _extract_title_from_markdown(brain: Path) -> str:
     return ""
 
 
-def _select_primary_transcript(brain: Path) -> Tuple[Optional[Path], List[dict]]:
+def _select_primary_transcript(
+    brain: Path, diagnostics: Optional[JsonlDiagnostics] = None,
+) -> Tuple[Optional[Path], List[dict]]:
     """Return ``(path, records)`` for the highest-priority non-empty transcript."""
     first_existing: Optional[Path] = None
     for rel in _TRANSCRIPT_CANDIDATES:
@@ -1103,8 +1106,12 @@ def _select_primary_transcript(brain: Path) -> Tuple[Optional[Path], List[dict]]
             continue
         if first_existing is None:
             first_existing = tpath
-        records = list(iter_jsonl_records(tpath))
-        if records:
+        records = list(iter_jsonl_records(tpath, diagnostics=diagnostics))
+        if records and (diagnostics is None or any(
+            _antigravity_message_from_record(record, fallback_step_id=i) is not None
+            or (isinstance(record.get("type"), str) and record["type"] in _TOOL_RESULT_TYPES)
+            for i, record in enumerate(records)
+        )):
             return tpath, records
     return first_existing, []
 
@@ -1124,8 +1131,10 @@ def _scan_brain(
     if not brain.is_dir():
         return None
 
-    _, raw_records = _select_primary_transcript(brain)
+    diagnostics = JsonlDiagnostics()
+    transcript, raw_records = _select_primary_transcript(brain, diagnostics)
     records = _sort_records_by_step_index(raw_records)
+    overview = transcript == brain / _OVERVIEW
 
     title = ""
     count = len(records)
@@ -1139,6 +1148,10 @@ def _scan_brain(
     counts = {"messages": 0, "tool_results": 0, "system": 0, "other": 0}
 
     for record in records:
+        content = record.get("content")
+        parts = content if isinstance(content, list) else [content]
+        if any(isinstance(p, dict) and not isinstance(p.get("type", ""), str) for p in parts):
+            diagnostics.invalid_payload += 1
         ts = _parse_record_timestamp(record)
         if ts is not None and (latest_ts is None or ts > latest_ts):
             latest_ts = ts
@@ -1240,7 +1253,7 @@ def _scan_brain(
         title = meta.title
 
     if not title:
-        if count == 0:
+        if count == 0 and transcript is None:
             return None
         title = "Untitled"
 
@@ -1283,6 +1296,10 @@ def _scan_brain(
         date=timestamp,
         path=str(brain),
         message_count=count,
+        completeness=(
+            diagnostics.completeness(count, overview=overview)
+            if transcript else {"status": "metadata_only", "issues": {}, "compactions": 0}
+        ),
         parent_uuid=parent_uuid,
         kind=kind,
         project_dir=meta.project_dir,
@@ -1306,6 +1323,7 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
         try:
             brains = sorted(root.iterdir(), key=lambda p: p.name)
         except OSError:
+            mark_interrupted()
             continue
         for brain in brains:
             if not brain.is_dir():
@@ -1631,14 +1649,15 @@ def _antigravity_message_from_record(
             if not isinstance(part, dict):
                 continue
             ptype = part.get("type", "")
-            if ptype in _TOOL_PART_TYPES:
+            if isinstance(ptype, str) and ptype in _TOOL_PART_TYPES:
                 _record_tool(part)
                 continue
             t = part.get("text", "")
             if isinstance(t, str) and t:
                 text_chunks.append(t)
     elif isinstance(content, dict):
-        if content.get("type", "") in _TOOL_PART_TYPES:
+        ptype = content.get("type", "")
+        if isinstance(ptype, str) and ptype in _TOOL_PART_TYPES:
             _record_tool(content)
     elif isinstance(content, str):
         if content:
@@ -1811,6 +1830,11 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir)
+    return read_resolved_messages(session)
+
+
+def read_resolved_messages(session: Session) -> List[Message]:
+    """Read an already resolved inventory entry without searching for its ID again."""
     return _extract_messages_from_brain(Path(session.path))
 
 

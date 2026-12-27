@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from ai_r.parsers._history import read_checked
 import json
 import sys
 from typing import Any, List, Optional
@@ -89,6 +90,7 @@ def _run_read(args: argparse.Namespace) -> int:
     want_subagents = bool(getattr(args, "include_subagents", False))
     message_dicts: Optional[List[dict[str, Any]]] = None
     raw_messages: Optional[List[Any]] = None
+    message_read_failed = False
     start_index = 1
     # ``--with-tokens`` needs the raw messages too, so read them whenever
     # either flag is set (a single parse feeds both surfaces).
@@ -101,16 +103,18 @@ def _run_read(args: argparse.Namespace) -> int:
             )
         else:
             try:
-                raw_messages = read_messages(session.uuid)
+                messages, message_read_failed = read_checked(read_messages, session.uuid)
+                raw_messages = messages
                 if want_messages:
-                    total_msgs = len(raw_messages)
+                    total_msgs = len(messages)
                     if tail is not None and total_msgs > tail:
                         start_index = total_msgs - tail + 1
-                        sliced = raw_messages[-tail:]
+                        sliced = messages[-tail:]
                     else:
-                        sliced = raw_messages
+                        sliced = messages
                     message_dicts = _messages_to_dicts(sliced)
             except Exception as exc:  # noqa: BLE001
+                message_read_failed = True
                 print(
                     f"ai-r: failed to read messages: {exc}",
                     file=sys.stderr,
@@ -132,6 +136,7 @@ def _run_read(args: argparse.Namespace) -> int:
 
     if args.json:
         payload = _session_to_dict(session)
+        payload["completeness"] = session.after_read(raw_messages, message_read_failed)
         if want_messages and message_dicts is not None:
             payload["messages"] = message_dicts
         # Emission-time redaction (F2.1): mask secrets in the title + message

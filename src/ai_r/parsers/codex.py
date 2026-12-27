@@ -39,7 +39,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
+from typing import Callable, Iterator, List, Optional, Tuple
 
 from ._codex_selection import _selection_metadata
 from ._common import (
@@ -52,6 +52,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ..redact import truncate_title
+from ._history import JsonlDiagnostics, file_stamp, mark_interrupted
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -140,14 +141,14 @@ def _parent_id(payload: dict) -> Optional[str]:
     return parent_val if isinstance(parent_val, str) and parent_val else None
 
 
-def _session_records(path: Path) -> Iterator[dict]:
+def _session_records(path: Path, diagnostics: Optional[JsonlDiagnostics] = None) -> Iterator[dict]:
     """Share the same session view across metadata, messages and usage."""
     # Full-history forks prepend a child header directly to the copied
     # parent rollout. Do not infer a fork from parent_id alone (fresh
     # children also carry it). Truncated copies have no proven child work.
     child = parent = None
     inherited = False
-    for index, record in enumerate(iter_jsonl_records(path)):
+    for index, record in enumerate(iter_jsonl_records(path, diagnostics=diagnostics)):
         payload = record.get("payload")
         if not isinstance(payload, dict):
             continue
@@ -176,11 +177,13 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
     parent_uuid: Optional[str] = None
     is_subagent = False
     message_count = 0
+    has_events = False
     # Unique ``turn_context`` model values, in order of first appearance
     # (Codex records the model per turn, not per message) → ``Session.models``.
     models: List[str] = []
 
-    for record in _session_records(jsonl_path):
+    diagnostics = JsonlDiagnostics()
+    for record in _session_records(jsonl_path, diagnostics):
         rec_type = record.get("type")
         payload = record.get("payload") or {}
         if not isinstance(payload, dict):
@@ -230,12 +233,18 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
                 is_subagent = True
             continue
 
+        if rec_type == "compacted":
+            diagnostics.compactions += 1
+        if rec_type == "event_msg" and payload.get("type") == "user_message":
+            msg = payload.get("message")
+            if isinstance(msg, str) and msg.strip() and not _is_system_noise(msg):
+                has_events = True
         if (
             rec_type == "response_item"
             and payload.get("type") == "message"
         ):
             role = payload.get("role", "")
-            text = _extract_text_from_parts(payload.get("content", []))
+            text = _codex_message_text(payload)
             if not text or _is_system_noise(text):
                 continue
             message_count += 1
@@ -278,6 +287,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         launch_surface=originator,
         models=tuple(models),
         extra={"cwd": cwd} if cwd else {},
+        completeness=diagnostics.completeness(message_count or int(has_events)),
     )
 
 
@@ -298,11 +308,6 @@ def _discover_files(roots: List[Path]) -> List[Path]:
 
 
 _FileSignature = Tuple[int, int, int, int, int]
-
-
-def _file_signature(path: Path) -> _FileSignature:
-    st = path.stat()
-    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
 
 
 @lru_cache(maxsize=4096)
@@ -327,16 +332,36 @@ def _inventory_summary(
 
 def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     """Return every Codex session visible under ``base_dir``."""
+    return candidate_sessions(None, base_dir)
+
+
+def candidate_sessions(
+    skip: Callable[[str, _FileSignature, str | None], str | None] | None, base_dir: Optional[str] = None,
+) -> List[Session]:
+    """Resolve duplicate rollouts before excluding verified non-matches."""
     roots = _resolve_base_dir(base_dir)
     sessions: List[Session] = []
     seen_uuids: set[str] = set()
     for path in _discover_files(roots):
         try:
-            cached = _inventory_summary(path, _file_signature(path))
+            stamp = file_stamp(path)
+            if skip is not None:
+                verified = skip(str(path), stamp, None)
+                if verified is not None:
+                    seen_uuids.add(verified)
+                    continue
+                sid = _header_uuid(path, stamp)
+                if sid in seen_uuids:
+                    continue
+                if skip(str(path), stamp, sid) is not None:
+                    seen_uuids.add(sid)
+                    continue
+            cached = _inventory_summary(path, stamp)
         except OSError:
+            mark_interrupted()
             continue
         # Session is frozen, but callers may annotate the extra mapping.
-        session = replace(cached, extra=cached.extra.copy())
+        session = _copy_summary(cached)
         if session.uuid in seen_uuids:
             # Two files claiming the same session id — keep the first
             # (newest mtime) and ignore the rest.
@@ -345,6 +370,12 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
         sessions.append(session)
     sessions.sort(key=lambda s: s.date, reverse=True)
     return sessions
+
+
+def _copy_summary(session: Session) -> Session:
+    status = session.completeness
+    return replace(session, extra=session.extra.copy(),
+                   completeness={**status, "issues": status.get("issues", {}).copy()})
 
 
 def _peek_session_uuid(path: Path) -> Optional[str]:
@@ -370,13 +401,13 @@ def _find_session_file(
     roots = _resolve_base_dir(base_dir)
     for path in _discover_files(roots):
         try:
-            signature = _file_signature(path)
+            signature = file_stamp(path)
             if _header_uuid(path, signature) != uuid:
                 continue
             session = _inventory_summary(path, signature)
         except OSError:
             continue
-        return path, replace(session, extra=session.extra.copy())
+        return path, _copy_summary(session)
     raise FileNotFoundError(f"Codex session {uuid!r} not found under {roots}")
 
 
@@ -444,7 +475,7 @@ def _result_failed(payload: dict, output: str, *, spawn_result: bool = False) ->
     return bool(match and match[1].lstrip("-0"))
 
 
-def _extract_messages_from_rollout(path: Path) -> List[Message]:
+def _extract_messages_from_rollout(path: Path, expected_id: str = "") -> List[Message]:
     """Read a Codex rollout JSONL into structured :class:`Message` objects.
 
     Codex rollouts store ``response_item`` records.  ``message`` payloads
@@ -479,6 +510,10 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
             continue
 
         subtype = payload.get("type")
+        if rec_type == "session_meta" and expected_id:
+            if payload.get("id") != expected_id:
+                raise FileNotFoundError("Codex session changed during inventory read")
+            expected_id = ""
         if rec_type == "event_msg" and subtype in ("task_started", "task_complete"):
             mirror = None
             error = payload.get("error")
@@ -674,6 +709,8 @@ def _extract_messages_from_rollout(path: Path) -> List[Message]:
             env_ts = _parse_iso_timestamp(record.get("timestamp", ""))
             messages.append(Message(role="user", text=msg, timestamp=env_ts,
                                     extra=_selection_metadata(msg)))
+    if expected_id:
+        raise FileNotFoundError("Missing Codex session header")
     return messages
 
 
@@ -691,7 +728,12 @@ def read_messages(
         ValueError: ``uuid`` is malformed.
     """
     session = read_session(uuid, base_dir)
-    return fold_orphan_thinking(_extract_messages_from_rollout(Path(session.path)))
+    return read_resolved_messages(session)
+
+
+def read_resolved_messages(session: Session) -> List[Message]:
+    """Read an already resolved inventory entry without searching for its ID again."""
+    return fold_orphan_thinking(_extract_messages_from_rollout(Path(session.path), session.uuid))
 
 
 def _usage_counts(raw: object) -> dict[str, int]:

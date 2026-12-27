@@ -413,6 +413,18 @@ def mixed_v24_db(
     _parsers_common._msg_cache.clear()
 
 
+def test_uuid_search_follows_v2_part_changes(mixed_v24_db: Path) -> None:
+    needle = "7029cd79-b891-46b1-b0a9-8246e985af99"
+    assert not query(agent="opencode", text=needle)
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
+        db.execute("UPDATE session_part SET data=? WHERE message_id='m-asst' AND ordinal=0",
+                   (json.dumps({"type": "text", "text": needle}),))
+    assert [r["session_id"] for r in query(agent="opencode", text=needle)] == ["ses_v2_parent"]
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
+        db.execute("DELETE FROM session_part WHERE message_id='m-asst' AND ordinal=0")
+    assert not query(agent="opencode", text=needle)
+
+
 def test_list_sessions_dedups_with_v2_priority(mixed_v24_db: Path) -> None:
     sessions = opencode.list_sessions(override=str(mixed_v24_db))
     by_id = {s.uuid: s for s in sessions}
@@ -548,6 +560,11 @@ def test_partial_migration_recovers_only_proven_tail(mixed_v24_db: Path) -> None
     assert next(s for s in opencode.list_sessions(override=path) if s.uuid == sid) == item
     usage = opencode.read_token_usage(sid, override=path)
     assert usage and (usage["input"], usage["output"], usage["total"]) == (10, 27, 37)
+    with closing(sqlite3.connect(mixed_v24_db)) as db, db:
+        db.execute("UPDATE part SET data='{' WHERE id='tail-part'")
+    assert opencode.read_session(sid, override=path).completeness["issues"] == {"parts": 1}
+    listed = next(s for s in opencode.list_sessions(override=path) if s.uuid == sid)
+    assert listed.completeness["status"] == "partial"
 
 @pytest.mark.parametrize("legacy_id", ["ov-v1-m0", "ov-v2-m0"])
 def test_incompatible_legacy_history_keeps_v2(mixed_v24_db: Path, legacy_id: str) -> None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
@@ -31,6 +32,7 @@ from ai_r.parsers._common import (
     project_dir_matches,
 )
 from ai_r.parsers._noise import noise_allows, validate_noise
+from ai_r.parsers._history import mark_interrupted
 from ai_r.user_refs import dedup_user_refs, extract_user_refs_from_text
 
 from ai_r.events._common import (
@@ -41,6 +43,7 @@ from ai_r.events._common import (
     classify_tool,
     resolve_tool,
 )
+from ai_r.events._uuid_index import SearchIndex, matching_events
 
 
 # --- plan signals (INTERNAL, agent-specific normalization) ----------------
@@ -331,10 +334,7 @@ def _codex_plan_status(steps: Sequence[dict]) -> Optional[str]:
 def _antigravity_plan_signal(session_path: str) -> Optional[_PlanSignal]:
     """Detect Antigravity's ``implementation_plan.md`` plan in a brain dir.
 
-    Reuses the antigravity parser's knowledge that the plan lives as a
-    markdown file inside the session's brain directory (``session.path``).
-    Emitted once per session (file-based, not message-based).  Returns
-    ``None`` when the file is absent/unreadable.
+    Emit at most one file-based plan and preserve messages on read failure.
     """
     from pathlib import Path
 
@@ -345,7 +345,8 @@ def _antigravity_plan_signal(session_path: str) -> Optional[_PlanSignal]:
         return None
     try:
         body = plan_file.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
+        mark_interrupted()
         return None
     title = _title_from_markdown_body(body) or "implementation_plan.md"
     return _PlanSignal(
@@ -1078,6 +1079,7 @@ def iter_events(
     project_dir: Optional[str] = None,
     parent: Optional[str] = None,
     scanned_sessions_out: Optional[dict[str, Any]] = None,
+    _uuid_text: Optional[str] = None,
 ) -> Iterable[Event]:
     """Yield the normalized Event stream across sessions, cross-agent.
 
@@ -1142,18 +1144,26 @@ def iter_events(
             )
             continue
         agent_lc = agent_name.value.lower()
-        # Stat-signature inventory cache: an unchanged corpus is not
-        # re-scanned on every call (the dominant repeat cost — see
-        # ``parsers/_common.py``).
-        sessions = _cached_agent_sessions(agent_name.value, parser)
-        if scanned_sessions_out is not None:
+        index = None
+        if _uuid_text and wanted_sessions is None and not parent and not project_dir and noise == "include":
+            index = SearchIndex(agent_name.value, parser, _uuid_text)
+        sessions = index.sessions() if index else _cached_agent_sessions(agent_name.value, parser)
+        if scanned_sessions_out is not None and not (index and index.partial_inventory):
             scanned_sessions_out[agent_lc] = sessions
         # ``parent`` subtree closure is per-agent (parent_uuid never crosses
         # agents), computed once from this agent's session list.
         parent_subtree = (
             _descendant_uuids(sessions, parent) if parent is not None else None
         )
+        multiplicity = Counter(s.uuid for s in sessions)
         for sess in sessions:
+            if multiplicity[sess.uuid] > 1:
+                try:
+                    canonical = parser.read_session(sess.uuid)
+                except (FileNotFoundError, ValueError, OSError):
+                    continue
+                if canonical.path != sess.path:
+                    continue
             if wanted_sessions is not None and sess.uuid not in wanted_sessions:
                 continue
             if parent_subtree is not None and sess.uuid not in parent_subtree:
@@ -1164,20 +1174,28 @@ def iter_events(
                 getattr(sess, "project_dir", None), project_dir
             ):
                 continue
-            try:
+
+            def load_events() -> list[Event]:
                 messages = cached_read_messages(
-                    agent_name.value, parser, sess.uuid
+                    agent_name.value, parser, sess.uuid,
+                    resolved=sess if wanted_sessions is None else None,
                 )
+                return _messages_to_events(
+                    messages, session_id=sess.uuid, agent=agent_lc,
+                    session_ts=to_utc_aware(sess.date), session_path=sess.path,
+                )
+
+            try:
+                if _uuid_text and wanted_sessions is None:
+                    yield from matching_events(sess, _uuid_text, load_events, index)
+                else:
+                    yield from load_events()
             except (FileNotFoundError, ValueError, OSError):
+                if index:
+                    index.complete = False
                 continue
-            session_ts = to_utc_aware(sess.date)
-            yield from _messages_to_events(
-                messages,
-                session_id=sess.uuid,
-                agent=agent_lc,
-                session_ts=session_ts,
-                session_path=getattr(sess, "path", "") or "",
-            )
+        if index:
+            index.finish()
 
 
 # ``Message`` is re-exported so downstream modules that build the enrichment

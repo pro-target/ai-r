@@ -17,6 +17,7 @@ from ai_r.origin import ORIGIN_VALUES
 from ai_r.find_file_edits import parse_iso_bound, previous_user_intent
 from ai_r.parsers import PARSERS, Message, target_agents
 from ai_r.parsers._common import _cached_agent_sessions, cached_read_messages
+from ai_r.events._uuid_index import uuid_needle
 from ai_r.ranking import bm25_scores as _bm25_scores, tokenize as _tokenize
 from ai_r.redact import merge_redaction_counts, redact_text
 from ai_r.semantic import semantic_order as _semantic_order
@@ -208,13 +209,7 @@ def _redact_events(
     event_dicts: List[dict[str, Any]],
     redactions_out: Optional[dict[str, int]],
 ) -> None:
-    """Mask secrets in the emitted ``text``/``intent`` fields, in place (F2.1).
-
-    Runs at the END of ``query`` — after filtering, sorting and the limit
-    slice — so only emitted events pay for it and every filter above
-    matched the RAW stored text.  Per-type replacement counts are folded
-    into ``redactions_out`` when the caller provided one.
-    """
+    """Mask emitted copies after filtering, sorting and limiting raw events."""
     for ev in event_dicts:
         for field in ("text", "intent", "tool_resolved"):
             val = ev.get(field)
@@ -239,6 +234,11 @@ def _redact_events(
         for ref in ev.get("refs") or ():
             if not isinstance(ref, dict):
                 continue
+            for field in ("title", "path", "task_key"):
+                if isinstance(ref.get(field), str):
+                    ref[field], counts = redact_text(ref[field])
+                    if counts and redactions_out is not None:
+                        merge_redaction_counts(redactions_out, counts)
             if isinstance(ref.get("file"), str):
                 safe, counts = redact_text(ref["file"])
                 ref["file"] = safe
@@ -339,6 +339,7 @@ def query(
     semantic_out: Optional[dict[str, Any]] = None,
     _tool_kinds: Optional[frozenset[str]] = None,
     _include_tool_index: bool = False,
+    _allow_partial_inventory: bool = False,
 ) -> List[dict[str, Any]]:
     """Filter/search the normalized Event stream — the Phase-1 workhorse.
 
@@ -648,6 +649,7 @@ def query(
         project_dir=project_dir,
         parent=parent,
         scanned_sessions_out=scanned_sessions_out,
+        _uuid_text=uuid_needle(text_needle) if _allow_partial_inventory or scanned_sessions_out is None else None,
     ):
         if origin is not None and _ref_value(ev.refs, "origin") != origin:
             continue
@@ -707,10 +709,7 @@ def query(
             if ev.model is None or ev.model.lower() != model_needle:
                 continue
         if text_needle is not None:
-            # Match the turn text AND — for a tool_call — the FULL input
-            # body, so a pattern buried in a multi-line command (e.g. an
-            # ``rm`` inside a ``for … do rm …; done`` loop) is found even
-            # though ``ev.text`` holds only the raw tool name.
+            # Match the complete input as well as the event text.
             hay = ev.text.lower() if ev.text else ""
             body_hay = ev.body.lower() if ev.body else ""
             if text_needle not in hay and text_needle not in body_hay:
