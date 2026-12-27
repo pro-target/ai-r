@@ -3,7 +3,7 @@
 Hermetic by default: the autouse ``_isolate_ai_r_home`` fixture (see
 ``conftest.py``) points every parser at a per-test temp ``$HOME`` so no
 real session data leaks in.  The one host-dependent test requests the
-``real_claude_dir`` fixture and is therefore auto-tagged ``@pytest.mark.host``
+``real_claude_home`` fixture and is therefore auto-tagged ``@pytest.mark.host``
 — it *skips* (never fails) when the host carries no Claude data.
 """
 from __future__ import annotations
@@ -726,20 +726,25 @@ def test_relevance_reuses_search_sessions_bm25() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_relevance_order_on_real_data(real_claude_dir: Path) -> None:
+def _real_relevance_scores() -> list[float]:
+    """Keep the source text local and return only scores to the assertion."""
     from ai_r.ranking import bm25_scores, tokenize
 
     term = "the"
+    # query ranks before pagination and redaction. Both would change the
+    # document lengths or frequencies used when recomputing BM25.
     events = query(
         text=term, agent="claude", sort="relevance", type="user_turn",
-        limit=25,
+        limit=0, redact=False,
     )
-    if len(events) < 2:
+    docs = [tokenize((e["text"] or "").lower()) for e in events]
+    return bm25_scores(tokenize(term), docs)
+
+
+def test_relevance_order_on_real_data(real_claude_home: Path) -> None:
+    scores = _real_relevance_scores()
+    if len(scores) < 2:
         pytest.skip("not enough matching real user turns for a parity check")
-    # Recompute BM25 over the returned texts; the returned order must be
-    # non-increasing in score (identical scorer, identical inputs).
-    docs = [(e["text"] or "").lower() for e in events]
-    scores = bm25_scores(tokenize(term), [tokenize(d) for d in docs])
     assert scores == sorted(scores, reverse=True)
 
 
