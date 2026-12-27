@@ -28,10 +28,12 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     gb_p.add_argument(
         "id",
+        nargs="+",
         help=(
             "Event id ``<session-uuid>:<N>`` (e.g. the 8-hex head + index) "
             "or plan-feedback ref ``<session-uuid>:pf<N>`` — the same ids "
-            "``query``/``find_file_edits``/``plan`` emit."
+            "``query``/``find_file_edits``/``plan`` emit. Multiple IDs "
+            "return results in input order, as a JSON array with --json."
         ),
     )
     gb_p.add_argument(
@@ -118,25 +120,28 @@ def _run_get_body(args: argparse.Namespace) -> int:
     from ai_r.events import get_body as _core
 
     try:
-        event_id = _validate_event_id(args.id)
+        ids = [_validate_event_id(value) for value in args.id]
     except ValueError as exc:
         return _exit_with_error(str(exc), code=2)
 
-    body = _core(
-        event_id,
-        shallow=args.shallow,
-        max_chars=args.max_chars,
-        redact=args.redact,
-        agent=args.agent,
-    )
-    if isinstance(body, dict) and body.get("error"):
+    bodies = [
+        _core(event_id, shallow=args.shallow, max_chars=args.max_chars,
+              redact=args.redact, agent=args.agent)
+        for event_id in ids
+    ]
+    if len(bodies) == 1 and bodies[0].get("error"):
+        body = bodies[0]
         return _exit_with_error(
-            f"{body.get('error')}: {body.get('message', event_id)}",
+            f"{body.get('error')}: {body.get('message', ids[0])}",
             code=3,
         )
     if args.json:
-        json.dump(body, sys.stdout, ensure_ascii=False, indent=2)
+        json.dump(bodies[0] if len(bodies) == 1 else bodies, sys.stdout,
+                  ensure_ascii=False, indent=2)
         sys.stdout.write("\n")
-        return 0
-    print(_render(body))
-    return 0
+    else:
+        for event_id, body in zip(ids, bodies):
+            if len(bodies) > 1:
+                print(f"[{event_id}]")
+            print(body["error"] if body.get("error") else _render(body))
+    return 3 if any(body.get("error") for body in bodies) else 0

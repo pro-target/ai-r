@@ -576,14 +576,18 @@ def test_legacy_metadata_fallback(mixed_v24_db: Path) -> None:
     assert [m.text for m in opencode.read_messages(session.uuid, override=path)] == ["stale v1 body"]
 
 
-def test_recovered_unmetered_tail_keeps_session_token_fallback(mixed_v24_db: Path) -> None:
+@pytest.mark.parametrize("tail_output", [0, 7])
+def test_recovered_tail_keeps_session_token_fallback(
+    mixed_v24_db: Path, tail_output: int
+) -> None:
     sid = "ses_overlap"
     with closing(sqlite3.connect(mixed_v24_db)) as db, db:
         db.execute("UPDATE session_message SET id='ov-v1-m0' WHERE session_id=?", (sid,))
         db.execute("UPDATE session_v2 SET tokens_input=40, tokens_output=0 WHERE id=?", (sid,))
-        db.execute("INSERT INTO message VALUES (?,?,?,?,?)", ("tail", sid, 5000, 5000, '{"role":"user"}'))
+        tail = {"role": "assistant", "tokens": {"output": tail_output}} if tail_output else {"role": "user"}
+        db.execute("INSERT INTO message VALUES (?,?,?,?,?)", ("tail", sid, 5000, 5000, json.dumps(tail)))
     usage = opencode.read_token_usage(sid, override=str(mixed_v24_db))
-    assert usage and usage["total"] == usage["input"] == 40
+    assert usage and (usage["input"], usage["output"], usage["total"]) == (40, tail_output, 40 + tail_output)
 
 
 def test_recovered_tail_with_mixed_case_shared_role(mixed_v24_db: Path) -> None:

@@ -316,14 +316,14 @@ def find_tool_calls(
     Raises:
         ValueError: on invalid arguments — ``tool_name`` AND
             ``tool_name_pattern`` set together; both name filters omitted
-            AND no content filter (none of ``input_contains``/
+            AND no session or content filter (none of ``input_contains``/
             ``output_contains``/``output_excludes``/``is_error``) given;
             ``limit`` negative; unparseable ``since``/``until``; unknown
             ``agent``; malformed ``session`` (empty list or non-string
             item); empty ``*_contains``/``output_excludes``; non-bool
             ``is_error``; unknown ``output_mode``.  A name filter is
             OPTIONAL: omitting both ``tool_name`` and
-            ``tool_name_pattern`` is valid as long as at least one content
+            ``tool_name_pattern`` is valid with a session or at least one content
             filter is present (the "any tool with this signal"
             composition), but a fully unfiltered call stays a loud error.
     """
@@ -334,14 +334,14 @@ def find_tool_calls(
             "tool_name and tool_name_pattern are mutually exclusive; "
             "set at most one"
         )
-    if name_exact is None and name_substr is None and not (
+    if session is None and name_exact is None and name_substr is None and not (
         input_contains is not None
         or output_contains is not None
         or output_excludes is not None
         or is_error is not None
     ):
         raise ValueError(
-            "provide tool_name, tool_name_pattern, or at least one content "
+            "provide session, tool_name, tool_name_pattern, or at least one content "
             "filter (input_contains / output_contains / output_excludes / "
             "is_error)"
         )
@@ -392,17 +392,16 @@ def find_tool_calls(
     substr_lc = name_substr.strip().lower() if name_substr is not None else None
 
     records: List[dict[str, Any]] = []
-    # Per-agent list_sessions() results, reused by the empty-result
-    # diagnostics below so an empty result never pays for a second scan.
+    # Share inventories with empty-result diagnostics.
     scanned_sessions: dict[str, Any] = {}
 
     for agent_name in targets:
         parser = PARSERS[agent_name]
-        if len(targets) == 1 and wanted_sessions and len(wanted_sessions) == 1:
-            # Match query's direct lookup. Leave the corpus unscanned so that
-            # a zero-match diagnostic can still report its true size.
+        if wanted_sessions and len(wanted_sessions) == 1:
+            # Match query's direct lookup, even without an agent hint.
             try:
-                agent_sessions = [parser.read_session(next(iter(wanted_sessions)))]
+                uid = next(iter(wanted_sessions))
+                agent_sessions = [parser.read_session(uid)] if parser.session_exists(uid) else []
             except (FileNotFoundError, ValueError, OSError):
                 agent_sessions = []
         else:
@@ -663,14 +662,14 @@ def find_tool_calls(
 
         # A direct lookup did not enumerate the corpus. Use the shared
         # inventory for both the corpus size and the missing-UUID check.
-        if not scanned_sessions and len(targets) == 1:
-            target = targets[0]
-            try:
-                scanned_sessions[target.value.lower()] = cached_list_sessions(
-                    target, PARSERS[target]
-                )
-            except (ValueError, OSError):
-                pass  # Let diagnostics report the source failure as usual.
+        if not scanned_sessions:
+            for target in targets:
+                try:
+                    scanned_sessions[target.value.lower()] = cached_list_sessions(
+                        target, PARSERS[target]
+                    )
+                except (ValueError, OSError):
+                    pass  # Let diagnostics report the source failure as usual.
         response["diagnostics"] = empty_result_diagnostics(
             agent=agent,
             since=since,

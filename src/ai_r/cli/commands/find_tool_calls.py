@@ -36,7 +36,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         default=None,
         metavar="TOOL_NAME_PATTERN",
         help=(
-            "Substring to match against tool names (case-insensitive). "
+            "Case-insensitive substring. With --session, .* matches all tools. "
             "Mutually exclusive with the positional tool_name argument."
         ),
     )
@@ -97,6 +97,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     ftc_err_mutex = ftc_p.add_mutually_exclusive_group()
     ftc_err_mutex.add_argument(
         "--errors-only",
+        "--is-error",
         dest="errors_only",
         action="store_true",
         help="Keep only failed calls (is_error=True).",
@@ -153,10 +154,14 @@ def _run_find_tool_calls(args: argparse.Namespace) -> int:
     else:
         is_error = None
 
+    pattern = args.tool_name_pattern
+    if args.session and pattern == ".*":
+        pattern = None
+
     try:
         result = _ftc_core(
             tool_name=args.tool_name,
-            tool_name_pattern=args.tool_name_pattern,
+            tool_name_pattern=pattern,
             agent=args.agent,
             session=args.session,
             since=args.since,

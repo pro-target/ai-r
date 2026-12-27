@@ -164,9 +164,13 @@ def get_body(
         return err
 
     if feedback_match:
+        try:
+            ordinal = int(feedback_match.group("ord"))
+        except ValueError:
+            return {"error": "not_found", "id": id}
         return _feedback_body_routed(
             session_id,
-            int(feedback_match.group("ord")),
+            ordinal,
             ordered,
             max_chars=max_chars,
             redact=redact,

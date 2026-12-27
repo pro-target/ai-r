@@ -117,7 +117,10 @@ def _md(brief: dict[str, Any]) -> str:
             f"at {err.get('ts')} ({err.get('id')})"
         )
     if tools.get("errors_dropped"):
-        lines.append("- (error details dropped for budget)")
+        if tools.get("errors") is None:
+            lines.append("- (error details dropped for budget)")
+        else:
+            lines.append("- (error details omitted by record limit)")
 
     files = brief.get("files") or {}
     lines += ["", f"## Files touched ({files.get('count')})"]

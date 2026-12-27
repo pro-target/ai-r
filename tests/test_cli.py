@@ -703,6 +703,35 @@ def test_cli_get_body_tool_call_input_json(
     assert payload["body"]["file_path"] == "/tmp/x/db.py"
 
 
+def test_cli_get_body_batch_preserves_order_and_missing_items(
+    fake_zcode_db: Path, tmp_sessions_dir: Path
+) -> None:
+    rc, out, err = _run_inproc(
+        ["get-body", "sess_test-zc-1:2", "sess_test-zc-1:99", "sess_test-zc-1:0", "--json"],
+        env={"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc == 3, err
+    first, missing, last = json.loads(out)
+    assert first["tool"] == "Read"
+    assert missing == {"id": "sess_test-zc-1:99", "error": "not_found"}
+    assert last["text"] == "Add zcode support"
+
+
+def test_cli_get_body_batch_out_of_range_feedback(
+    fake_zcode_db: Path, tmp_sessions_dir: Path
+) -> None:
+    missing_id = "sess_test-zc-1:pf" + "9" * 4500
+    rc, out, err = _run_inproc(
+        ["get-body", "sess_test-zc-1:0", missing_id, "sess_test-zc-1:2", "--json"],
+        env={"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc == 3, err
+    first, missing, last = json.loads(out)
+    assert first["text"] == "Add zcode support"
+    assert missing == {"error": "not_found", "id": missing_id}
+    assert last["tool"] == "Read"
+
+
 def test_cli_get_body_not_found_exits_3(
     fake_zcode_db: Path, tmp_sessions_dir: Path
 ) -> None:

@@ -38,7 +38,14 @@ session content is a separate concern: see
 Three entry points:
 
 ### `ai-r` (CLI)
-Thin wrapper over the parsers. Exits with distinct codes:
+The CLI resolves each `get-body` ID through the event core. A single ID
+returns one object. A batch preserves input order and reports missing
+events alongside successful results. The CLI maps a session-scoped
+`find-tool-calls --pattern '.*'` to a search without a name filter.
+The shared search core resolves a single session directly per parser,
+even without an agent hint.
+
+Exit codes:
 - `0` — success
 - `1` — usage / argument error
 - `3` — `FileNotFoundError` (session missing)
