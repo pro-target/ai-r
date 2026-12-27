@@ -1679,6 +1679,32 @@ def test_cli_find_tool_calls_pattern(
     assert payload["records"][0]["tool"] == "mcp__ai-r__search_sessions"
 
 
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [([], ["exec"]), (["--is-error"], ["exec"])],
+)
+def test_cli_session_wildcard_and_error_alias(
+    tmp_sessions_dir: Path, monkeypatch: pytest.MonkeyPatch,
+    flags: list[str], expected: list[str],
+) -> None:
+    _write_claude_single_call(
+        tmp_sessions_dir, "other", tool_name="Bash", tool_input={},
+        output="error", is_error=True,
+    )
+    _write_claude_single_call(
+        tmp_sessions_dir, "target", tool_name="exec", tool_input={},
+        output="error", is_error=True,
+    )
+    _patch_claude(tmp_sessions_dir, monkeypatch)
+    rc, out, err = _run_inproc(
+        ["find-tool-calls", "--agent", "claude", "--session", "target",
+         "--pattern", ".*", "--json", *flags],
+        env={"AI_R_HOME": str(tmp_sessions_dir)},
+    )
+    assert rc == 0, err
+    assert [r["tool"] for r in json.loads(out)["records"]] == expected
+
+
 def test_cli_find_tool_calls_neither_exits_2(
     tmp_sessions_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1852,6 +1878,18 @@ def test_find_tool_calls_session_empty_list_fails_loud(
         find_tool_calls(tool_name="Bash", session=[])
 
 
+def test_empty_cross_agent_lookup_enumerates_each_source_once(monkeypatch):
+    from ai_r.parsers import PARSERS
+
+    calls = []
+    for agent, parser in PARSERS.items():
+        monkeypatch.setattr(parser, "session_exists", lambda uid: False)
+        monkeypatch.setattr(parser, "list_sessions", lambda key=agent: calls.append(key) or [])
+    result = find_tool_calls(session="missing", is_error=True)
+    assert result["count"] == 0
+    assert calls == list(PARSERS)
+
+
 def test_find_tool_calls_unknown_session_diagnostic(
     tmp_sessions_dir: Path,
 ) -> None:
@@ -1869,12 +1907,13 @@ def test_find_tool_calls_unknown_session_diagnostic(
     assert "ftc-missing" in joined
 
 
-def test_single_session_skips_inventory(tmp_sessions_dir, monkeypatch):
+@pytest.mark.parametrize("agent", ["claude", None])
+def test_single_session_skips_inventory(tmp_sessions_dir, monkeypatch, agent):
     from ai_r.parsers import claude
 
     _write_claude_tool_session(
         tmp_sessions_dir, "direct", user_text="go", tool_name="Read", tool_input={}
     )
     monkeypatch.setattr(claude, "list_sessions", lambda: pytest.fail("full inventory"))
-    result = find_tool_calls(agent="claude", session="direct", tool_name="Read")
+    result = find_tool_calls(agent=agent, session="direct", tool_name="Read")
     assert result["count"] == 1

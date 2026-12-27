@@ -1649,8 +1649,8 @@ def find_tool_calls(
     surfaces calls from unrelated sessions, so pin it when auditing one
     conversation.
 
-    Exactly one of ``tool_name`` (exact, case-insensitive) or
-    ``tool_name_pattern`` (substring, case-insensitive) must be set.
+    Use either ``tool_name`` (exact) or ``tool_name_pattern`` (substring),
+    both case-insensitive. A session or content filter alone also suffices.
 
     Optional filters combine with AND: ``input_contains`` /
     ``output_contains`` (case-insensitive substring on the full,

@@ -275,7 +275,7 @@ def audit_brief(
               "user_turns_count": N,
               "plans":      {count, tasks: [...], feedback: [...],
                              feedback_count},
-              "tools":      {total, by_kind: {kind: n}, errors_count,
+              "tools":      {total, by_kind: {kind: n}, errors_count, errors_dropped,
                              errors: [{id, ts, tool, tool_kind}, ...]},
               "files":      {count, edited: [{file, edits}, ...],
                              read_count, read: [{file, reads}, ...]},
@@ -384,7 +384,6 @@ def audit_brief(
         )
     ]
 
-    # (c) tool footprint — aggregate fold by tool_kind + notable errors.
     by_kind_rollup = _aggregate(
         tool_rows, group_by="tool_kind", metrics=("count",)
     )
@@ -463,6 +462,7 @@ def audit_brief(
             "total": len(tool_rows),
             "by_kind": by_kind,
             "errors_count": len(error_rows),
+            "errors_dropped": len(errors) < len(error_rows),
             "errors": errors,
         },
         "files": {

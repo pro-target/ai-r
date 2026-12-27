@@ -931,7 +931,7 @@ Semantics SSOT: `src/ai_r/outcome.py`.
 
 ## `find_tool_calls`
 
-Cross-agent tool-call search by exact name or substring pattern; the name filter is optional (content filters can carry the selection), but a call with no filter at all fails loud.
+Cross-agent tool-call search by exact name or substring pattern. A session or content filter can replace the name. A call with no filter fails.
 
 <details>
 <summary>Show 5 scenarios (FTC-1…FTC-5)</summary>
@@ -940,11 +940,12 @@ Cross-agent tool-call search by exact name or substring pattern; the name filter
 - **Function:** `find_tool_calls`
 - **Goal:** Locate tool invocations across every agent by exact name or substring, and reject a fully unfiltered call instead of returning a misleading empty list.
 - **Preconditions:** A vault where at least one agent recorded tool calls (e.g. `Read`, an edit tool). `[needs-real-vault]`.
-- **Steps:** `mcp__ai-r__find_tool_calls(tool_name="Read", limit=20)`; then `mcp__ai-r__find_tool_calls(tool_name_pattern="edit", limit=20)`; then the invalid `mcp__ai-r__find_tool_calls()` (NO name, NO pattern, and NONE of `input_contains`/`output_contains`/`output_excludes`/`is_error`).
+- **Steps:** `mcp__ai-r__find_tool_calls(tool_name="Read", limit=20)`; then `mcp__ai-r__find_tool_calls(tool_name_pattern="edit", limit=20)`; then the invalid `mcp__ai-r__find_tool_calls()` (NO name, NO pattern, and NO session, and NONE of `input_contains`/`output_contains`/`output_excludes`/`is_error`).
 - **Expected:** The exact call returns only `Read` calls (case-insensitive), spanning whichever agents recorded them; the pattern call returns calls whose tool name contains `edit` (case-insensitive); the fully-unfiltered call returns `{"error": "invalid_argument", "message": …}`. Setting BOTH `tool_name` and `tool_name_pattern` is likewise rejected; omitting the name while passing at least one content filter is valid (see FTC-3).
 - **Pass criteria:** GO when exact and pattern searches both return correct cross-agent matches AND the no-filter-at-all call returns the `invalid_argument` error shape — never a silent empty result.
 
 ### FTC-2 — each record surfaces the correlated `is_error` outcome + `output`
+- **CLI check:** Compare `ai-r find-tool-calls --session "$SID" --pattern '.*' --limit 0 --json` with the tool calls in that session. Add `--is-error` to keep only its failed calls. Compare `tools.errors_count` in `audit-brief` with the number of details returned. If details were omitted, `tools.errors_dropped` is true. Retrieve several event bodies in order with `ai-r get-body "$ID1" "$ID2" --json`. A missing event leaves an error in its array slot and sets exit code 3.
 - **Function:** `find_tool_calls`
 - **Goal:** A tool-call record carries whether the call succeeded or failed and the correlated tool-result content, without changing the exact/pattern match set.
 - **Preconditions:** A claude (or opencode) session with BOTH a known-succeeded and a known-failed call of the same tool — e.g. a `Bash` that exited zero and another that exited non-zero. For Claude the failed one may carry the error only in format (`<tool_use_error>` content prefix or `toolUseResult: "Error: …"`) with no explicit `is_error` flag — the parser derives it. `[needs-real-vault]`.

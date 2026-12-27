@@ -121,6 +121,7 @@ def test_shape_and_footprints(rich_claude_session: str) -> None:
     assert brief["tools"]["total"] == 1
     assert brief["tools"]["by_kind"] == {"edit": 1}
     assert brief["tools"]["errors_count"] == 1
+    assert brief["tools"]["errors_dropped"] is False
     (err,) = brief["tools"]["errors"]
     assert err["tool"] == "Edit"
     assert err["tool_kind"] == "edit"
@@ -142,6 +143,20 @@ def test_shape_and_footprints(rich_claude_session: str) -> None:
     assert brief["budget"]["dropped"] == []
     assert brief["budget"]["over_budget"] is False
     assert brief["budget"]["used_chars"] <= brief["budget"]["budget_chars"]
+
+
+def test_error_count_cap_is_reported(
+    rich_claude_session: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ai_r.audit_brief._ERROR_RECORDS_CAP", 0)
+    from ai_r.cli.commands.audit_brief_cmd import _md
+
+    brief = audit_brief(rich_claude_session)
+    tools = brief["tools"]
+    assert tools["errors_count"] == 1
+    assert tools["errors"] == []
+    assert tools["errors_dropped"] is True
+    assert "error details omitted by record limit" in _md(brief)
 
 
 def test_budget_ladder_order_and_user_turns_never_truncated(
