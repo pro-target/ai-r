@@ -10,7 +10,8 @@ from ai_r.parsers._uuid_probe import brain_signature, claude_signature
 # SQLite v2 retries damaged rows that previously looked like verified misses.
 # Codex v2 discovers compressed rollouts. Antigravity v3 recovers metadata
 # from checkpointed databases in read-only directories.
-_VERSIONS = {"ANTIGRAVITY": 5, "CODEX": 3, "ZCODE": 3, "OPENCODE": 3, "CLAUDE": 2}
+# Codex v4 retries misses that may have skipped a damaged archived copy.
+_VERSIONS = {"ANTIGRAVITY": 5, "CODEX": 4, "ZCODE": 3, "OPENCODE": 3, "CLAUDE": 2}
 
 
 class Store:

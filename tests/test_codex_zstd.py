@@ -133,6 +133,133 @@ def test_missing_decoder_does_not_cache_an_empty_index(tmp_path, monkeypatch, ca
 
 
 @requires_decoder
+def test_damaged_compressed_probe_keeps_readable_prefix(tmp_path, monkeypatch):
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    packed = archive(tmp_path)
+    needle = "11111111-1111-4111-8111-111111111111"
+    packed.write_bytes(frame(rollout("x" * 8192)) + frame(b"truncated\n")[:-5])
+    expected = read_checked(query, agent="codex", text=needle, scanned_sessions_out={})
+    assert expected == ([], True)
+    assert read_checked(query, agent="codex", text=needle) == expected
+
+
+@requires_decoder
+def test_older_damaged_archive_reports_interruption_without_winning(tmp_path, monkeypatch):
+    from ai_r._local_index import digest, save_index, uuid_index_dir
+    from ai_r.parsers._history import read_checked, sessions_scan_signature
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    packed = archive(tmp_path)
+    needle = "11111111-1111-4111-8111-111111111111"
+    packed.write_bytes(frame(rollout(needle)) + frame(b"broken")[:-3])
+    os.utime(packed, (100, 100))
+    original = packed.with_suffix("")
+    original.write_bytes(rollout("newer"))
+    os.utime(original, (101, 101))
+    expected = read_checked(query, agent="codex", text=needle, scanned_sessions_out={})
+    assert expected == ([], True)
+    roots = codex.source_roots()
+    signature = sessions_scan_signature(roots)
+    old = uuid_index_dir() / (digest(("CODEX", roots, 3)) + ".json")
+    save_index(old, [digest((signature, needle)), []])
+    for _ in range(2):
+        assert read_checked(query, agent="codex", text=needle) == expected
+
+
+@requires_decoder
+def test_damaged_newer_archive_keeps_canonical_selection(tmp_path, monkeypatch):
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    packed = archive(tmp_path)
+    old = packed.with_suffix("")
+    needle = "11111111-1111-4111-8111-111111111111"
+    old.write_bytes(rollout(needle) + b"{")
+    os.utime(old, (100, 100))
+    newer = rollout("x" * 8200) + rollout("newer").splitlines(keepends=True)[1]
+    packed.write_bytes(frame(newer) + frame(b"broken")[:-3])
+    os.utime(packed, (101, 101))
+    expected = read_checked(query, agent="codex", text=needle, scanned_sessions_out={})
+    assert expected == ([], True)
+    assert read_checked(query, agent="codex", text=needle) == expected
+
+
+@pytest.mark.parametrize("payload", ["garbage", None, False, 0, [], "", {"id": ""}])
+def test_uuid_search_obeys_canonical_header_rules(tmp_path, monkeypatch, payload):
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    path = tmp_path / ".codex/sessions/rollout-test.jsonl"
+    path.parent.mkdir(parents=True)
+    needle = "11111111-1111-4111-8111-111111111111"
+    header = json.dumps({"type": "session_meta", "payload": payload}).encode()
+    text = "x" * 8192 + ("" if isinstance(payload, dict) else needle)
+    path.write_bytes(header + b"\n" + rollout(text))
+    expected = read_checked(query, agent="codex", text=needle, scanned_sessions_out={})
+    assert read_checked(query, agent="codex", text=needle) == expected
+
+
+@requires_decoder
+def test_transient_probe_error_keeps_session_for_canonical_read(tmp_path, monkeypatch):
+    from ai_r.parsers import _uuid_probe
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    needle = "11111111-1111-4111-8111-111111111111"
+    packed = archive(tmp_path)
+    packed.write_bytes(frame(rollout("x" * 8192 + needle)))
+    expected = query(agent="codex", text=needle, scanned_sessions_out={})
+    assert expected
+    finish = _uuid_probe.Probe.finish
+
+    def fail(self):
+        if not self.match:
+            raise OSError("temporary read failure")
+        return finish(self)
+
+    monkeypatch.setattr(_uuid_probe.Probe, "finish", fail)
+    assert read_checked(query, agent="codex", text=needle) == (expected, True)
+
+
+@requires_decoder
+def test_uuid_probe_opens_compressed_miss_once(tmp_path, monkeypatch):
+    from ai_r.parsers import _jsonl_stream, _uuid_probe
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    path = archive(tmp_path)
+    path.write_bytes(frame(rollout("x" * 8192)))
+    opens = []
+    reader = _jsonl_stream._zstd_reader
+
+    def trace(path):
+        opens.append(path)
+        return reader(path)
+
+    monkeypatch.setattr(_jsonl_stream, "_zstd_reader", trace)
+    monkeypatch.setattr(_uuid_probe, "_zstd_reader", trace)
+    needle = "11111111-1111-4111-8111-111111111111"
+    assert query(agent="codex", text=needle) == []
+    assert opens == [path]
+    assert query(agent="codex", text=needle) == []
+    assert opens == [path]
+
+
+@requires_decoder
+def test_uuid_probe_carries_bytes_across_header_boundary(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    path = archive(tmp_path)
+    needle = "11111111-1111-4111-8111-111111111111"
+    data = rollout(needle)
+    data = data.replace(needle.encode(), b"x" * (8192 - data.index(needle.encode()) - 7) + needle.encode())
+    path.write_bytes(frame(data[:8192]) + frame(data[8192:]))
+    expected = query(agent="codex", text=needle, scanned_sessions_out={})
+    assert len(expected) == 1
+    assert query(agent="codex", text=needle) == expected
+
+
+@requires_decoder
 def test_plaintext_only_index_cannot_hide_an_archive(tmp_path, monkeypatch):
     from ai_r._local_index import digest, save_index, uuid_index_dir
     from ai_r.parsers._history import sessions_scan_signature

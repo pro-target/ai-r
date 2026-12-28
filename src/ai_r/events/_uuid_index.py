@@ -5,16 +5,16 @@ import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Iterable
 
 from ai_r.events._common import Event
 from ai_r.events._uuid_store import Store, digest
 from ai_r.parsers import Session
+from ai_r.parsers._codex_files import RolloutFilter
 from ai_r.parsers._common import _cached_agent_sessions
 from ai_r.parsers._history import mark_interrupted, read_checked, try_source_stamp
-from ai_r.parsers._uuid_probe import DatabaseFilter, possible_file
+from ai_r.parsers._uuid_probe import DatabaseFilter
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -195,7 +195,7 @@ class SearchIndex:
         if self.agent == "CODEX" and hasattr(self.parser, "candidate_sessions"):
             # The current rollout can grow during every audit. Reuse the
             # validated files independently, even when the root has changed.
-            def skip(path: str, stamp: tuple, sid: str | None = None) -> str | None:
+            def skip(path: str, stamp: tuple, sid: str | None, raw_miss: bool) -> str | None:
                 key = digest((path, stamp))
                 record = store.records.get(key)
                 miss = store.records.get(digest((key, self.needle)))
@@ -206,24 +206,18 @@ class SearchIndex:
                     # Migrate entries from the previous path/stamp/ID format.
                     record = store.records.get(digest((path, (stamp, None), sid)))
                 if record is None:
-                    if sid is None:
+                    if sid is None or not raw_miss:
                         return None
-                    try:
-                        if possible_file(Path(path), self.needle.encode(), minimum=4096):
-                            return None
-                    except OSError:
-                        mark_interrupted()
-                        return None
-                    else:
-                        self._miss(key, sid)
-                        return sid
+                    self._miss(key, sid)
+                    return sid
                 if self.needle in record[1]:
                     return None
                 self.records[key] = record
                 return record[0]
 
             self.partial_inventory = True
-            sessions, interrupted = read_checked(self.parser.candidate_sessions, skip)
+            rollout_filter = RolloutFilter(self.needle.encode(), skip)
+            sessions, interrupted = read_checked(self.parser.candidate_sessions, rollout_filter)
             self.complete = not interrupted
             return sessions
         if self.agent in ("CLAUDE", "ANTIGRAVITY") and hasattr(self.parser, "candidate_sessions"):

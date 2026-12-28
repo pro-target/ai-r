@@ -97,13 +97,13 @@ def test_codex_parallel_probe_keeps_newest_copy_and_reports_failure(fake_codex_s
     barrier = Barrier(2, timeout=3)
     header = codex._header_uuid
 
-    def parallel(path, stamp):
+    def parallel(path, stamp, source):
         barrier.wait()
-        return header(path, stamp)
+        return header(path, stamp, source)
 
     monkeypatch.setattr(codex, "_header_uuid", parallel)
     assert read_checked(query, agent="codex", text=_NEEDLE) == ([], False)
-    monkeypatch.setattr(codex, "_header_uuid", lambda path, stamp: header(path, stamp)
+    monkeypatch.setattr(codex, "_header_uuid", lambda path, stamp, source: header(path, stamp, source)
                         if path == older else (_ for _ in ()).throw(OSError()))
     fake_codex_session.write_text(original + "\n")
     rows, interrupted = read_checked(query, agent="codex", text=_NEEDLE)
@@ -121,8 +121,8 @@ def test_codex_replaced_nonmatch_cannot_hide_older_copy(fake_codex_session, monk
     fake_codex_session.write_text(nonmatch)
     header = codex._header_uuid
 
-    def replace_after_header(path, stamp):
-        sid = header(path, stamp)
+    def replace_after_header(path, stamp, source):
+        sid = header(path, stamp, source)
         if path == fake_codex_session and sid == "test-codex-1":
             path.write_text(nonmatch.replace(sid, "replacement"))
         return sid
@@ -144,8 +144,8 @@ def test_codex_growing_rollout_keeps_match(fake_codex_session, monkeypatch):
     fake_codex_session.write_text(original)
     header = codex._header_uuid
 
-    def append_after_header(path, stamp):
-        sid = header(path, stamp)
+    def append_after_header(path, stamp, source):
+        sid = header(path, stamp, source)
         with path.open("a") as stream:
             stream.write("\n")
         return sid

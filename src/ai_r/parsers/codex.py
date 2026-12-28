@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
 from ._codex_content import _codex_message_text, _codex_user_refs, _extract_text_from_parts, agent_message
-from ._codex_files import discover_files, probe_rollouts
+from ._codex_files import RolloutFilter, discover_files, probe_rollouts
 from ._codex_forms import link_async_forms
 from ._codex_selection import _selection_metadata
 from ._common import (
@@ -281,8 +281,12 @@ _FileSignature = Tuple[int, int, int, int, int]
 
 
 @lru_cache(maxsize=4096)
-def _header_uuid(path: Path, signature: _FileSignature) -> str:
-    uid = _peek_session_uuid(path)
+def _cached_header(path: Path, signature: _FileSignature) -> str:
+    return _header_uuid(path, signature)
+
+
+def _header_uuid(path: Path, signature: _FileSignature, source: Callable[[int], bytes] | None = None) -> str:
+    uid = _peek_session_uuid(path, source)
     if uid is None:
         raise FileNotFoundError("no readable session header")
     return uid
@@ -319,9 +323,7 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     return candidate_sessions(None, base_dir)
 
 
-def candidate_sessions(
-    skip: Callable[[str, _FileSignature, str | None], str | None] | None, base_dir: Optional[str] = None,
-) -> List[Session]:
+def candidate_sessions(skip: RolloutFilter | None, base_dir: Optional[str] = None) -> List[Session]:
     """Resolve duplicate rollouts before excluding verified non-matches."""
     roots = _resolve_base_dir(base_dir)
     chosen: dict[str, Session] = {}
@@ -330,7 +332,8 @@ def candidate_sessions(
         try:
             if sid is not None:
                 previous = chosen.get(sid)
-                if sid in excluded or (previous is not None and not _interrupted(previous)):
+                resolved = sid in excluded or (previous is not None and not _interrupted(previous))
+                if resolved and (verified or path.suffix != ".zst"):
                     continue
                 if previous is None and verified:
                     excluded.add(sid)
@@ -366,18 +369,15 @@ def _copy_summary(session: Session) -> Session:
                    completeness={**status, "issues": status.get("issues", {}).copy()})
 
 
-def _peek_session_uuid(path: Path) -> Optional[str]:
-    """Read only up to the ``session_meta`` header to identify a file's
-    session, without parsing the whole rollout.  Returns the session id or
-    ``None`` when no valid header is present.  Keeps a by-uuid lookup from
-    reading every candidate file end-to-end (audit: O(N^2) corpus rescan)."""
-    for record in iter_jsonl_records(path):
+def _peek_session_uuid(path: Path, source: Callable[[int], bytes] | None = None) -> Optional[str]:
+    """Identify the session without parsing the whole rollout."""
+    for record in iter_jsonl_records(path, source=source):
         if record.get("type") != "session_meta":
             continue
         payload = record.get("payload")
-        if isinstance(payload, dict) and isinstance(payload.get("id"), str):
-            return payload["id"]
-        return None
+        if isinstance(payload, dict):
+            uid = payload.get("id")
+            return uid if isinstance(uid, str) and uid else None
     return None
 
 
@@ -391,7 +391,7 @@ def _find_session_file(
     for path in discover_files(roots):
         try:
             signature = file_stamp(path)
-            if _header_uuid(path, signature) != uuid:
+            if _cached_header(path, signature) != uuid:
                 continue
             session = _inventory_summary(path, signature)
         except OSError:

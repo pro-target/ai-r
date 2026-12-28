@@ -327,9 +327,9 @@ def test_codex_restart_skips_unchanged_headers_when_another_file_changes(
     other.write_text(fake_codex_session.read_text().replace("test-codex-1", "new-session").replace("Done.", needle))
     read = codex._header_uuid
 
-    def check(path, stamp):
+    def check(path, stamp, source):
         assert path != fake_codex_session
-        return read(path, stamp)
+        return read(path, stamp, source)
 
     monkeypatch.setattr(codex, "_header_uuid", check)
     assert [row["session_id"] for row in query(agent="codex", text=needle)] == ["new-session"]

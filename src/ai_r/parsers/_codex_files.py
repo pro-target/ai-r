@@ -4,12 +4,19 @@ from __future__ import annotations
 import stat
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 from ._history import file_stamp, mark_interrupted, read_checked
+from ._uuid_probe import Probe, _reader
 
 FileSignature = tuple[int, int, int, int, int]
-Skip = Callable[[str, FileSignature, str | None], str | None]
+
+
+@dataclass(frozen=True)
+class RolloutFilter:
+    needle: bytes
+    exclude: Callable[[str, FileSignature, str | None, bool], str | None]
 
 
 def discover_files(
@@ -40,18 +47,34 @@ def discover_files(
 
 
 def probe_rollouts(
-    paths: list[Path], skip: Skip | None, header: Callable[[Path, FileSignature], str],
+    paths: list[Path], skip: RolloutFilter | None,
+    header: Callable[[Path, FileSignature, Callable[[int], bytes] | None], str],
 ) -> Iterator[tuple[Path, FileSignature, str | None, bool]]:
     """Overlap file reads, but resolve competing copies in discovery order."""
     def probe(path: Path) -> tuple[Path, FileSignature, str | None, bool]:
         stamp = file_stamp(path)
         if skip is None:
             return path, stamp, None, False
-        cached = skip(str(path), stamp, None)
+        cached = skip.exclude(str(path), stamp, None, False)
         if cached is not None:
             return path, stamp, cached, True
-        sid = header(path, stamp)
-        return path, stamp, sid, skip(str(path), stamp, sid) is not None
+        if stamp[2] < 4096:
+            short_sid = header(path, stamp, None)
+            return path, stamp, short_sid, skip.exclude(str(path), stamp, short_sid, False) is not None
+        compressed = path.name.endswith(".jsonl.zst")
+        sid = None
+        try:
+            with _reader(path, compressed) as read:
+                probe = Probe(read, skip.needle)
+                sid = header(path, stamp, probe.read)
+                miss = not probe.finish() and (compressed or probe.size == stamp[2])
+        except OSError:
+            if sid is None:
+                raise
+            # The decoder can report truncation when its context exits.
+            mark_interrupted()
+            return path, stamp, sid, False
+        return path, stamp, sid, skip.exclude(str(path), stamp, sid, miss) is not None
 
     def checked(path: Path) -> tuple[tuple[Path, FileSignature, str | None, bool] | None, bool]:
         try:
@@ -62,7 +85,11 @@ def probe_rollouts(
             if current != result[1]:
                 return (path, current, None, False), True
             return result, interrupted
-        except OSError:
+        except OSError as exc:
+            if path.name.endswith(".jsonl.zst"):
+                from ._jsonl_stream import report_archive_error
+
+                report_archive_error(exc)
             return None, True
 
     if skip is None:

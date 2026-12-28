@@ -43,27 +43,45 @@ def _reader(path: Path, compressed: bool) -> Iterator[Callable[[int], bytes]]:
             yield stream.read
 
 
-def possible_file(path: Path, needle: bytes, *, minimum: int = 0) -> bool:
+class Probe:
+    """Check every byte once, including the prefix consumed by the header parser."""
+
+    def __init__(self, read: Callable[[int], bytes], needle: bytes) -> None:
+        from ._common import MAX_JSONL_TOTAL_BYTES
+
+        self._read = read
+        self._needle = needle
+        self._limit = MAX_JSONL_TOTAL_BYTES
+        self._tail = b""
+        self.size = 0
+        self.match = False
+
+    def read(self, size: int) -> bytes:
+        chunk = self._read(size)
+        self.size += len(chunk)
+        if chunk and not self.match:
+            data = self._tail + chunk
+            self.match = self.size >= self._limit or possible(data, self._needle)
+            self._tail = data[-35:]
+        return chunk
+
+    def finish(self) -> bool:
+        while not self.match and self.read(_CHUNK):
+            pass
+        return self.match
+
+
+def possible_file(path: Path, needle: bytes) -> bool:
     """Read a bounded window, including matches across chunk boundaries."""
-    from ._common import MAX_JSONL_TOTAL_BYTES
     from ._history import file_stamp
 
     before = file_stamp(path)
-    if before[2] < minimum:
-        return True
     compressed = path.name.endswith(".jsonl.zst")
     with _reader(path, compressed) as read:
-        tail = b""
-        size = 0
-        while chunk := read(_CHUNK):
-            size += len(chunk)
-            if size >= MAX_JSONL_TOTAL_BYTES:
-                return True
-            data = tail + chunk
-            if possible(data, needle):
-                return True
-            tail = data[-35:]
-    return (not compressed and size != before[2]) or file_stamp(path) != before
+        probe = Probe(read, needle)
+        if probe.finish():
+            return True
+    return (not compressed and probe.size != before[2]) or file_stamp(path) != before
 
 
 def _filter_sources(paths: list[Path], check: Callable[[Path], bool]) -> list[Path]:

@@ -591,9 +591,12 @@ Codex skips unchanged non-matches by file fingerprint before reading the
 header. Up to six threads probe files concurrently, with duplicate selection
 in discovery order. A replacement between the header and the probe marks the
 read interrupted and triggers a fresh read without excluding other copies.
-Codex starts header reads
-at 8 KiB and probes rollouts of at least 4 KiB
-before building summaries. It validates changed files independently when the
+Codex starts header reads at 8 KiB. For rollouts of at least 4 KiB, the UUID
+probe checks the same bytes as the header reader and continues on the open
+stream. It retains 35 bytes across reads and opens each compressed miss once.
+An interrupted probe keeps the candidate for canonical reading. Older
+compressed copies with an unverified tail still contribute read diagnostics. Codex
+validates changed files independently when the
 active rollout grows. Claude excludes the same auxiliary directories from
 UUID signatures as from discovery. Large Claude project trees and Antigravity
 session directories use bounded parallel stat calls in deterministic order.

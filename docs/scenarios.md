@@ -103,6 +103,9 @@ Expect an interruption and the match from the surviving copy. A retry on
 stable files must agree with direct reading.
 Append to a matching live rollout at the same point. Expect the match and
 an interruption, even when the file has no other copies.
+For Codex, split a UUID across the first 8 KiB boundary of a compressed
+rollout. Verify the match and check that a miss opens the decoder only once.
+Interrupt the probe after the header and verify recovery of readable events.
 For a large SQLite source, place the match and a damaged row in different
 ranges. Verify that a part with a conflicting session ID follows the owner
 of its message. Compare the result with the serial check.
