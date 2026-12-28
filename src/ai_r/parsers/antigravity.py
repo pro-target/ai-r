@@ -74,6 +74,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ._history import JsonlDiagnostics, mark_interrupted
+from ._sqlite_metadata import read_sqlite_metadata
 from .models import AgentName, Message, Session
 
 
@@ -425,30 +426,15 @@ def _decode_trajectory_meta_blob(blob: bytes) -> Optional[_BrainMeta]:
 # ---------------------------------------------------------------------------
 
 
-def _connect_sqlite_ro(db_path: Path) -> Optional[sqlite3.Connection]:
-    """Open ``db_path`` strictly read-only, failing soft on any error."""
-    if not db_path.is_file():
-        return None
-    try:
-        uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro"
-        return sqlite3.connect(uri, uri=True, timeout=0.5)
-    except (sqlite3.Error, OSError):
-        return None
-
-
 def _read_conv_db_meta(db_path: Path) -> Optional[_BrainMeta]:
     """Read ``trajectory_metadata_blob`` (``id='main'``) from ``<uuid>.db``."""
-    conn = _connect_sqlite_ro(db_path)
-    if conn is None:
-        return None
-    try:
-        row = conn.execute(
-            "SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1"
-        ).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
+    return read_sqlite_metadata(db_path, _query_trajectory_meta)
+
+
+def _query_trajectory_meta(conn: sqlite3.Connection) -> Optional[_BrainMeta]:
+    row = conn.execute(
+        "SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1"
+    ).fetchone()
     if not row or not isinstance(row[0], (bytes, bytearray)):
         return None
     return _decode_trajectory_meta_blob(bytes(row[0]))
@@ -470,48 +456,45 @@ def _read_conv_pb_meta(pb_path: Path) -> Optional[_BrainMeta]:
 
 def _read_summaries_db_meta(sdb_path: Path, uuid: str) -> Optional[_BrainMeta]:
     """Read fallback metadata from ``<root>/conversation_summaries.db``."""
-    conn = _connect_sqlite_ro(sdb_path)
-    if conn is None:
-        return None
-    try:
-        col_rows = conn.execute(
-            "PRAGMA table_info(conversation_summaries)"
-        ).fetchall()
-        available = {r[1] for r in col_rows if len(r) > 1 and isinstance(r[1], str)}
-        wanted = (
-            "title",
-            "last_modified_time",
-            "workspace_uris",
-            "agent_name",
-            "parent_conversation_id",
-            "nesting_depth",
-        )
-        selected = [c for c in wanted if c in available]
-        row_map: Dict[str, Any] = {}
-        if selected and "conversation_id" in available:
-            sql = (
-                f"SELECT {', '.join(selected)} FROM conversation_summaries "
-                "WHERE conversation_id = ? LIMIT 1"
-            )
-            row = conn.execute(sql, (uuid,)).fetchone()
-            if row is not None:
-                row_map = dict(zip(selected, row))
+    return read_sqlite_metadata(sdb_path, lambda conn: _query_summaries_meta(conn, uuid))
 
-        parent_from_table: Optional[str] = None
-        try:
-            prow = conn.execute(
-                "SELECT parent_id FROM conversation_parents "
-                "WHERE conversation_id = ? LIMIT 1",
-                (uuid,),
-            ).fetchone()
-            if prow and isinstance(prow[0], str) and prow[0].strip():
-                parent_from_table = prow[0].strip()
-        except sqlite3.Error:
-            pass
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
+
+def _query_summaries_meta(conn: sqlite3.Connection, uuid: str) -> Optional[_BrainMeta]:
+    col_rows = conn.execute(
+        "PRAGMA table_info(conversation_summaries)"
+    ).fetchall()
+    available = {r[1] for r in col_rows if len(r) > 1 and isinstance(r[1], str)}
+    wanted = (
+        "title",
+        "last_modified_time",
+        "workspace_uris",
+        "agent_name",
+        "parent_conversation_id",
+        "nesting_depth",
+    )
+    selected = [c for c in wanted if c in available]
+    row_map: Dict[str, Any] = {}
+    if selected and "conversation_id" in available:
+        sql = (
+            f"SELECT {', '.join(selected)} FROM conversation_summaries "
+            "WHERE conversation_id = ? LIMIT 1"
+        )
+        row = conn.execute(sql, (uuid,)).fetchone()
+        if row is not None:
+            row_map = dict(zip(selected, row))
+
+    parent_from_table: Optional[str] = None
+    try:
+        prow = conn.execute(
+            "SELECT parent_id FROM conversation_parents "
+            "WHERE conversation_id = ? LIMIT 1",
+            (uuid,),
+        ).fetchone()
+        if prow and isinstance(prow[0], str) and prow[0].strip():
+            parent_from_table = prow[0].strip()
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", 0) != sqlite3.SQLITE_ERROR:
+            raise
 
     if not row_map and not parent_from_table:
         return None

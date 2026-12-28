@@ -101,7 +101,7 @@ Path resolution per agent:
 | Agent | Source of truth |
 |---|---|
 | Claude | `~/.claude/projects/<slug>/<uuid>.jsonl` |
-| Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-<uuid>.jsonl` |
+| Codex | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl` and `rollout-*.jsonl.zst` |
 | OpenCode | `~/.local/share/opencode/opencode.db` (or snap variants) |
 | Antigravity | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-backup}/brain/<uuid>/` + `conversations/<uuid>.db` (`.pb` / `conversation_summaries.db` / `subagents/<uuid>.json` fallbacks, dedup by `uuid`) |
 | Pi | `~/.pi/agent/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl` |
@@ -120,6 +120,16 @@ messages and parts. A warning gives the parser name and both counts.
 Valid parts survive. Corrupt parts alone cannot create an empty turn.
 Claude incremental reads checkpoint each consumed line and retry an
 incomplete final record from its first byte.
+
+Codex inventory and fast ID lookup share discovery and modification-time
+ordering in `parsers/_codex_files.py` across both roots. For a tie,
+plain JSONL precedes Zstandard. If decoding stops partway through the
+newest copy, a complete copy of the same session ID can take its place.
+Message streams from different copies are never concatenated.
+`parsers/_jsonl_stream.py` streams compressed data through Python's `compression.zstd`
+when available, or the local `zstd` command otherwise. Discovery does
+not unpack archives to disk. A missing decoder or a broken stream
+interrupts the scan and prevents caching a verified negative search.
 
 The shared JSONL reader keeps complete records within its decoded character
 budget. A partial final record at the limit is discarded. A warning reports
@@ -953,6 +963,12 @@ keeping the zero-external-dependency core and read-only invariants intact.
   `search_web`, `read_url_content`), and authoritative tool outcomes
   (`ERROR_FLAG_RELIABLE_AGENTS`). `resume_command` stays honestly `null`
   (Antigravity has no CLI resume-by-UUID flag).
+- SQLite metadata queries in `parsers/_sqlite_metadata.py` read committed
+  changes from the live write-ahead log. If SQLite cannot open a checkpointed
+  database in a read-only directory, the parser can retry the query using
+  a short-lived immutable connection. It checks the file identity, size,
+  timestamps and absence of journal and shared-memory files before and after
+  the query. A detected change invalidates the result.
 - **Why stdlib `sqlite3` (`mode=ro`) + a ~60-line protobuf wire decoder (no
   `protobuf` dependency).** Both `trajectory_metadata_blob.data` in `.db` and raw
   `.pb` files encode a small set of stable protobuf wire tags (varints and

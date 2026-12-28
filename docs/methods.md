@@ -217,6 +217,17 @@ Coverage: Claude / Codex / OpenCode / Pi / Antigravity capture reasoning (Antigr
 
 ## Source completeness
 
+Codex reads plain and Zstandard-compressed rollouts in both `sessions` and
+`archived_sessions`. For `.jsonl.zst` files, use a Python build with
+`compression.zstd` (3.14+) or put `zstd` on PATH. An unreadable archive
+may have no identifiable session. Check warnings before treating an empty
+result as evidence that a conversation is absent.
+
+In older Codex archives, a pathless workspace instruction block can share a
+turn with its environment. Without explicit provenance, the full block
+remains `ambiguous` at its original position. A following request in the
+same message is still eligible for human attribution.
+
 Python `Session.completeness`, CLI `list --json` and `read --json`, and MCP `list_sessions` and `read_session` expose per-session source diagnostics. `status` is `complete` when the adapter detected no loss in available conversation records, `partial` for detected loss, `empty` for an empty source, `metadata_only` for metadata without conversation, `overview_only` for an Antigravity overview, `compaction_only` for compaction markers alone, `unavailable` for a failed read, or `unknown` when inspection failed. `issues` counts observed defects by class and `compactions` counts markers. These fields contain no paths or message text. The status covers the inspected source. Missing sessions with no discoverable identity require separate inventory reconciliation.
 
 ZCode reuses verified counts and diagnostics across processes while the database

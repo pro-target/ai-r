@@ -846,6 +846,7 @@ Cross-agent session inventory: newest-first, paginated, each summary self-descri
 <summary>Show 6 scenarios (LIST-1…LIST-6)</summary>
 
 ### LIST-1 — paginated, date-sorted, agent-filterable inventory
+- **Archive check:** In an isolated Codex store, compare the same rollout as plain JSONL in `sessions` and as `.jsonl.zst` in `archived_sessions`. With a [decoder](methods.md#source-completeness), expect the same ID, project, parent, message count and event text. Keep both copies and verify that listing and ID lookup agree on one session.
 - **Source check:** In an isolated copy, append an incomplete JSONL record or corrupt a SQLite part. Compare `completeness` for the affected ID in `list --json` and `read --json`. Expect `partial` with a loss counter, intact earlier messages, and no change to a neighboring session. A zero-length source and a metadata-only source have distinct statuses.
 - **Function:** `list_sessions`
 - **Goal:** Enumerate discoverable sessions without dumping the whole vault; each summary carries enough identity to drill in.

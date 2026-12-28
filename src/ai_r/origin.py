@@ -49,6 +49,20 @@ def unwrap_user_request(text: str) -> str:
     return text
 
 
+def _legacy_workspace_context(text: str) -> bool:
+    """Older Codex rollouts joined pathless rules and environment into one turn."""
+    if not text.startswith("# AGENTS.md instructions\n\n<INSTRUCTIONS>"):
+        return False
+    _, end, tail = text.partition("</INSTRUCTIONS>")
+    tail = tail.strip()
+    return bool(end) and (
+        not tail or (
+            tail.startswith("<environment_context>")
+            and tail.endswith("</environment_context>")
+        )
+    )
+
+
 def is_verdict_text(text: str) -> bool:
     """Whether a stripped user-turn text reads as the user's own words.
 
@@ -63,7 +77,8 @@ def is_verdict_text(text: str) -> bool:
       closing human verdict.
     """
     candidate = unwrap_user_request(text)
-    if not candidate or candidate.startswith(_NON_HUMAN_PREFIXES) or is_workspace_rules(candidate):
+    if (not candidate or candidate.startswith(_NON_HUMAN_PREFIXES)
+            or is_workspace_rules(candidate) or _legacy_workspace_context(candidate)):
         return False
     if len(candidate) > _MAX_HUMAN_TEXT_CHARS:
         return False

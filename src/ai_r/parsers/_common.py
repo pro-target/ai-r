@@ -29,6 +29,7 @@ from typing import Any, Iterator, List, Mapping, Optional, Tuple
 from ..redact import truncate_title
 from ._history import JsonlDiagnostics, mark_interrupted, read_checked, source_stamp
 from ._history import sessions_scan_signature as _sessions_scan_signature
+from ._jsonl_stream import decoded_sizes, jsonl_reader, report_archive_error
 from .models import Message, Session
 
 
@@ -63,7 +64,6 @@ MAX_JSONL_LINE_BYTES = 16 * 1024 * 1024
 # stopping iteration.  Generous (1 GiB) — real session files are orders
 # of magnitude smaller; this only trips on corruption/abuse.
 MAX_JSONL_TOTAL_BYTES = 1024 * 1024 * 1024
-
 
 def iter_jsonl_records(
     path: Path,
@@ -103,12 +103,15 @@ def iter_jsonl_records(
     try:
         # Distinguish invalid bytes from a literal replacement character.
         decoder = "surrogateescape" if errors == "replace" and diagnostics is not None else errors
-        with path.open("r", encoding="utf-8", errors=decoder) as fh:
+        with jsonl_reader(path, decoder) as read:
             remaining = max(0, max_total_bytes)
             pending = ""
             over_long = False  # current physical line already exceeded cap
+            # A UUID lookup needs only the initial header in most rollouts.
+            read_size = 8192 if path.name.endswith(".jsonl.zst") else 1024 * 1024
             while True:
-                chunk = fh.read(min(1024 * 1024, remaining + 1))
+                chunk = read(min(read_size, remaining + 1))
+                read_size = 1024 * 1024
                 if not chunk:
                     break
                 if len(chunk) > remaining:
@@ -150,7 +153,9 @@ def iter_jsonl_records(
             # Flush any final line without a trailing newline.
             if pending and not over_long and not stats.total_limit:
                 yield from _parse_jsonl_line_str(pending, max_line_bytes, stats)
-    except OSError:
+    except OSError as exc:
+        if path.name.endswith(".jsonl.zst"):
+            report_archive_error(exc)
         stats.unavailable = True
         mark_interrupted()
         return
@@ -734,10 +739,11 @@ def cached_read_messages(
             _msg_cache.move_to_end(key)
             return cached[0]
     reader = getattr(parser, "read_resolved_messages", None)
-    if resolved is not None and reader:
-        messages, interrupted = read_checked(reader, resolved)
-    else:
-        messages, interrupted = read_checked(parser.read_messages, uuid)
+    with decoded_sizes(path) as sizes:
+        if resolved is not None and reader:
+            messages, interrupted = read_checked(reader, resolved)
+        else:
+            messages, interrupted = read_checked(parser.read_messages, uuid)
     if interrupted:
         return messages
     global _msg_cache_bytes
@@ -748,7 +754,7 @@ def cached_read_messages(
             # object identity per key — serve theirs, drop ours.
             _msg_cache.move_to_end(key)
             return racing[0]
-        size = stamp[0][2]
+        size = max(stamp[0][2], sizes.get(path, 0))
         _msg_cache[key] = (messages, size)
         _msg_cache_bytes += size
         _evict_msg_cache_locked()
