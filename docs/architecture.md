@@ -235,8 +235,9 @@ and masks addresses at the same boundary as other emitted strings. Ordinary
 assistant turns retain their existing shape. An encrypted part alone creates
 no additional turn. This preserves existing event IDs and hashes.
 
-Codex recognizes the exact thread-limit refusal for a pending `spawn_agent`
-call. A matching string in an unrelated tool output has no such meaning.
+Codex recognizes invalid names, thread limits and occupied agent paths
+as refusals for the matching pending `spawn_agent` call. A matching string
+in an unrelated tool output has no such meaning.
 Codex and Pi use the shared `_tool_link` helper for both sides of a tool
 exchange. The event layer and `find_tool_calls` join on `tool_use_id`.
 A single-agent, single-session lookup reads the session directly. Empty
@@ -588,7 +589,10 @@ Claude keeps duplicate stems for canonical selection. Antigravity checks all
 transcript copies and the external implementation plan before excluding a brain.
 Codex skips unchanged non-matches by file fingerprint before reading the
 header. Up to six threads probe files concurrently, with duplicate selection
-in discovery order. Codex starts header reads at 8 KiB and probes rollouts of at least 4 KiB
+in discovery order. A replacement between the header and the probe marks the
+read interrupted and triggers a fresh read without excluding other copies.
+Codex starts header reads
+at 8 KiB and probes rollouts of at least 4 KiB
 before building summaries. It validates changed files independently when the
 active rollout grows. Claude excludes the same auxiliary directories from
 UUID signatures as from discovery. Antigravity builds metadata indexes only

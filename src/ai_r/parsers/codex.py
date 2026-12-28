@@ -430,15 +430,15 @@ def _safe_json(blob: object) -> object:
 
 
 def _result_failed(payload: dict, output: str, *, spawn_result: bool = False) -> bool:
-    """Only interpret structured flags and runtime headers, never arbitrary stderr."""
     for key in ("is_error", "isError"):
         if isinstance(payload.get(key), bool):
             return bool(payload[key])
     if payload.get("status") in ("failed", "error") or payload.get("error"):
         return True
-    if spawn_result and output in (
-        "agent_name must use only lowercase letters, digits, and underscores",
-        "collab spawn failed: agent thread limit reached",
+    if spawn_result and re.fullmatch(
+        r"agent_name must use only lowercase letters, digits, and underscores"
+        r"|collab spawn failed: agent thread limit reached"
+        r"|agent path `/root(?:/[a-z0-9_]+)+` already exists", output,
     ):
         return True
     if output.startswith(("Script failed\n", "exec_command failed:", "apply_patch verification failed:")):

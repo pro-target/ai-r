@@ -98,6 +98,11 @@ and an external plan. Add and remove a mention in one OpenCode message part
 without changing the session timestamp. Repeat the query in a new process
 after each write and once without changes. Search for a second UUID in a file
 excluded by the first query. Check the interruption flag on a damaged row.
+Replace a Codex rollout after reading its header but before checking its text.
+Expect an interruption and the match from the surviving copy. A retry on
+stable files must agree with direct reading.
+Append to a matching live rollout at the same point. Expect the match and
+an interruption, even when the file has no other copies.
 For a large SQLite source, place the match and a damaged row in different
 ranges. Verify that a part with a conflicting session ID follows the owner
 of its message. Compare the result with the serial check.
@@ -109,9 +114,9 @@ compressed logs. Only the agent message should carry `agent_message`.
 Check address masking, unchanged event IDs and hashes, and exclusion of
 encrypted content. A record with only an encrypted part adds no turn.
 
-For Codex, check that a thread-limit refusal appears in
+For Codex, check that a thread-limit or duplicate agent path refusal appears in
 `find_tool_calls(is_error=True)` only for the matching pending `spawn_agent`
-call. Include an unrelated command and an orphan result with the same text.
+call. Include an unrelated command, an orphan result and a quoted refusal.
 
 <details>
 <summary>Show 16 scenarios (QRY-1…QRY-16)</summary>

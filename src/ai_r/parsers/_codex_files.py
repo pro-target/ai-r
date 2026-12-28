@@ -55,7 +55,13 @@ def probe_rollouts(
 
     def checked(path: Path) -> tuple[tuple[Path, FileSignature, str | None, bool] | None, bool]:
         try:
-            return read_checked(probe, path)
+            result, interrupted = read_checked(probe, path)
+            # Never let a replacement's negative probe suppress a copy of
+            # the session identified by the original header.
+            current = file_stamp(path)
+            if current != result[1]:
+                return (path, current, None, False), True
+            return result, interrupted
         except OSError:
             return None, True
 

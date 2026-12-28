@@ -110,6 +110,52 @@ def test_codex_parallel_probe_keeps_newest_copy_and_reports_failure(fake_codex_s
     assert interrupted and len(rows) == 1
 
 
+def test_codex_replaced_nonmatch_cannot_hide_older_copy(fake_codex_session, monkeypatch):
+    from ai_r.parsers import codex
+    from ai_r.parsers._history import read_checked
+
+    original = fake_codex_session.read_text()
+    older = fake_codex_session.with_name("rollout-older.jsonl")
+    older.write_text(original.replace("Done.", _NEEDLE))
+    nonmatch = original.replace("Done.", "x" * 8192)
+    fake_codex_session.write_text(nonmatch)
+    header = codex._header_uuid
+
+    def replace_after_header(path, stamp):
+        sid = header(path, stamp)
+        if path == fake_codex_session and sid == "test-codex-1":
+            path.write_text(nonmatch.replace(sid, "replacement"))
+        return sid
+
+    monkeypatch.setattr(codex, "_header_uuid", replace_after_header)
+    rows, interrupted = read_checked(query, agent="codex", text=_NEEDLE)
+    expected = query(agent="codex", text=_NEEDLE, scanned_sessions_out={})
+    assert [row["session_id"] for row in expected] == ["test-codex-1"]
+    assert rows == expected
+    assert interrupted
+    assert read_checked(query, agent="codex", text=_NEEDLE) == (expected, False)
+
+
+def test_codex_growing_rollout_keeps_match(fake_codex_session, monkeypatch):
+    from ai_r.parsers import codex
+    from ai_r.parsers._history import read_checked
+
+    original = fake_codex_session.read_text().replace("Done.", _NEEDLE + "x" * 8192)
+    fake_codex_session.write_text(original)
+    header = codex._header_uuid
+
+    def append_after_header(path, stamp):
+        sid = header(path, stamp)
+        with path.open("a") as stream:
+            stream.write("\n")
+        return sid
+
+    monkeypatch.setattr(codex, "_header_uuid", append_after_header)
+    rows, interrupted = read_checked(query, agent="codex", text=_NEEDLE)
+    assert rows == query(agent="codex", text=_NEEDLE, scanned_sessions_out={})
+    assert len(rows) == 1 and interrupted
+
+
 def test_codex_uuid_query_matches_direct_read_through_archive_changes(fake_codex_session):
     path = fake_codex_session
     original = path.read_text()
