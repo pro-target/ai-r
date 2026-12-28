@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import pytest
 
 from ai_r.events.query import query
+from ai_r.events._common import _sha256
 from ai_r.locate import locate
 from ai_r.parsers import codex
 from ai_r.parsers._common import iter_jsonl_records
@@ -63,6 +64,27 @@ def test_archived_rollout(root, tmp_path, monkeypatch):
     assert codex.read_token_usage(SID)["total"] == 10
     assert [r["text"] for r in query(agent="codex", session=SID, type="user_turn")] == [
         "from archive"]
+
+
+@requires_decoder
+def test_agent_notice_keeps_delivery_metadata_without_revealing_encrypted_content(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    path = archive(tmp_path)
+    text = "Message Type: MESSAGE\n"
+    notice = {"type": "response_item", "payload": {
+        "type": "agent_message", "author": "/root/worker", "recipient": "/root",
+        "content": [{"type": "text", "text": text}, {"type": "encrypted_content", "text": "opaque"}],
+    }}
+    ordinary = {"type": "response_item", "payload": {
+        "type": "message", "role": "assistant", "content": text,
+    }}
+    path.write_bytes(frame(rollout() + b"".join(json.dumps(r).encode() + b"\n" for r in (notice, ordinary))))
+    rows = query(agent="codex", session=SID, type="assistant_turn", limit=0)
+    assert [r["id"] for r in rows] == [f"{SID}:1", f"{SID}:2"]
+    assert rows[0]["agent_message"] == {"author": "/root/worker", "recipient": "/root", "encrypted": True}
+    assert "agent_message" not in rows[1]
+    assert all(r["sha256"] == _sha256("assistant_turn", text, r["refs"]) for r in rows)
+    assert "opaque" not in str(rows)
 
 
 @requires_decoder

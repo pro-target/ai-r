@@ -41,6 +41,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
+from ._codex_content import _codex_message_text, _codex_user_refs, _extract_text_from_parts, agent_message
 from ._codex_files import discover_files
 from ._codex_forms import link_async_forms
 from ._codex_selection import _selection_metadata
@@ -56,7 +57,6 @@ from ._common import (
 from ..redact import truncate_title
 from ._history import JsonlDiagnostics, file_stamp, mark_interrupted
 from .models import AgentName, Message, Session
-from ..user_refs import make_user_ref
 
 
 _TITLE_MAX_LEN = 100
@@ -81,22 +81,6 @@ def source_roots(base_dir: Optional[str] = None) -> List[str]:
     Used by :mod:`ai_r.diagnostics` to explain empty results.
     """
     return [str(p) for p in _resolve_base_dir(base_dir)]
-
-
-def _extract_text_from_parts(parts: object) -> str:
-    """Concatenate ``input_text``/``output_text``/``text`` parts."""
-    if not isinstance(parts, list):
-        return ""
-    chunks: List[str] = []
-    for part in parts:
-        if not isinstance(part, dict):
-            continue
-        part_type = part.get("type", "")
-        if part_type in ("input_text", "output_text", "text", ""):
-            text = part.get("text", "")
-            if isinstance(text, str) and text:
-                chunks.append(text)
-    return "\n".join(chunks)
 
 
 def _is_system_noise(text: str) -> bool:
@@ -439,31 +423,6 @@ def read_session(uuid: str, base_dir: Optional[str] = None) -> Session:
 
 
 
-def _codex_message_text(payload: dict) -> str:
-    """Concatenate the text parts of a Codex message payload."""
-    content = payload.get("content", [])
-    return content if isinstance(content, str) else _extract_text_from_parts(content)
-
-
-def _codex_user_refs(payload: dict) -> List[dict]:
-    """Collect structured user attachments from a Codex message payload.
-
-    Codex encodes a user-attached image as an ``input_image`` content part
-    carrying only an inline ``image_url`` data-URL (no filename/path), so
-    ``target`` is honestly ``None`` (never fabricated).  The ``input_file``
-    part is absent from the observed corpus, so no branch is written for it
-    (honest absence).  Returns ``[]`` when the content carries no such part.
-    """
-    content = payload.get("content")
-    if not isinstance(content, list):
-        return []
-    refs: List[dict] = []
-    for part in content:
-        if isinstance(part, dict) and part.get("type") == "input_image":
-            refs.append(make_user_ref("image", None, "structured"))
-    return refs
-
-
 def _safe_json(blob: object) -> object:
     """Best-effort ``json.loads`` returning ``None`` on any failure."""
     if not isinstance(blob, str) or not blob.strip():
@@ -483,7 +442,10 @@ def _result_failed(payload: dict, output: str, *, spawn_result: bool = False) ->
             return bool(payload[key])
     if payload.get("status") in ("failed", "error") or payload.get("error"):
         return True
-    if spawn_result and output == "agent_name must use only lowercase letters, digits, and underscores":
+    if spawn_result and output in (
+        "agent_name must use only lowercase letters, digits, and underscores",
+        "collab spawn failed: agent thread limit reached",
+    ):
         return True
     if output.startswith(("Script failed\n", "exec_command failed:", "apply_patch verification failed:")):
         return True
@@ -582,11 +544,7 @@ def _extract_messages_from_rollout(path: Path, expected_id: str = "") -> List[Me
                     ),
                 ))
             elif ptype == "agent_message":
-                messages.append(Message(
-                    role="assistant", text=_codex_message_text(payload), timestamp=env_ts,
-                    extra={"type": ptype, "author": payload.get("author"),
-                           "recipient": payload.get("recipient")},
-                ))
+                messages.append(agent_message(payload, env_ts))
             elif ptype in ("function_call", "local_shell_call", "custom_tool_call"):
                 name = payload.get("name") or ptype
                 call_id = payload.get("call_id")

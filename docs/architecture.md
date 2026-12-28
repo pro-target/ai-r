@@ -228,7 +228,15 @@ without corroboration fall back to a labeled estimate or unknown. Legacy
 logs without request records retain the cumulative counter. Guardian usage
 and other threads are excluded.
 Agent messages and task failures carry their native type in message metadata.
+`parsers/_codex_content.py` separates visible text from encrypted parts.
+For a Codex agent message with visible text, the event keeps delivery metadata
+outside the content hash. `events/_projection.py` copies it into the query row
+and masks addresses at the same boundary as other emitted strings. Ordinary
+assistant turns retain their existing shape. An encrypted part alone creates
+no additional turn. This preserves existing event IDs and hashes.
 
+Codex recognizes the exact thread-limit refusal for a pending `spawn_agent`
+call. A matching string in an unrelated tool output has no such meaning.
 Codex and Pi use the shared `_tool_link` helper for both sides of a tool
 exchange. The event layer and `find_tool_calls` join on `tool_use_id`.
 A single-agent, single-session lookup reads the session directly. Empty

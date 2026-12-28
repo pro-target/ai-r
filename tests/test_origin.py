@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from ai_r.events._common import _sha256
@@ -5,6 +7,35 @@ from ai_r.events.model import _messages_to_events
 from ai_r.origin import classify_origin
 from ai_r.parsers.claude import _message_from_record
 from ai_r.parsers.models import Message
+
+
+def test_whitespace_is_not_a_thinking_signal_for_assistant_turns():
+    messages = [Message(role="assistant", text="ok", thinking=" \t\n")]
+    events = _messages_to_events(messages, session_id="s", agent="claude", session_ts=None)
+    assert not events[0].has_thinking
+
+
+def test_codex_agent_message_preserves_provenance_and_masks_addresses(fake_codex_session):
+    from ai_r.events import query
+
+    secret = "gh" + "p_" + "a" * 36
+    messages = [
+        {"type": "agent_message", "content": [{"text": "notice"}], "author": secret,
+         "recipient": "/root/" + secret},
+        {"type": "agent_message", "content": [{"text": "old record"}]},
+        {"type": "agent_message", "content": [{"type": "encrypted_content", "text": "opaque"}]},
+    ]
+    with fake_codex_session.open("a") as stream:
+        for payload in messages:
+            stream.write(json.dumps({"type": "response_item", "payload": payload}) + "\n")
+    params = dict(agent="codex", session="test-codex-1", type="assistant_turn", limit=0)
+    raw = query(**params, redact=False)
+    safe = query(**params)
+    assert raw[-2]["agent_message"] == {"author": secret, "recipient": "/root/" + secret}
+    assert raw[-1]["agent_message"] == {}
+    assert secret not in str(safe) and "opaque" not in str(raw)
+    assert query(**params, redact=False) == raw
+    assert all(row["sha256"] == _sha256(row["type"], row["text"], row["refs"]) for row in raw[-2:])
 
 
 @pytest.mark.parametrize(("text", "extra", "origin"), [

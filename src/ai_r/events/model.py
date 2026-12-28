@@ -37,6 +37,7 @@ from ai_r.user_refs import dedup_user_refs, extract_user_refs_from_text
 
 from ai_r.events._common import (
     Event,
+    _assistant_turn,
     _coerce_tool_input,
     _mk_event,
     _path_from_payload,
@@ -872,16 +873,7 @@ def _messages_to_events(
 
         if role == "assistant":
             if isinstance(text, str) and text.strip():
-                # ``has_thinking`` is a discovery hint (Q2): the reasoning text
-                # stays out of the default output/search; a consumer opts in
-                # via ``include_thinking`` only when it actually needs it.
-                had_thinking = bool((getattr(msg, "thinking", "") or "").strip())
-                events.append(_mk_event(
-                    session_id=session_id, agent=agent, seq=seq, ts=ts_iso,
-                    event_type="assistant_turn", text=text, refs=(),
-                    message_index=idx, model=msg_model,
-                    has_thinking=had_thinking,
-                ))
+                events.append(_assistant_turn(msg, agent, session_id, seq, ts_iso, idx, msg_model))
                 seq += 1
             for tool_index, tool in enumerate(getattr(msg, "tool_use", ()) or ()):
                 if not isinstance(tool, dict):
