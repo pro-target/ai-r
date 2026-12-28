@@ -118,6 +118,7 @@ def test_replacement_during_event_projection_refreshes_summary(fake_codex_sessio
 @pytest.mark.parametrize("first_match", [True, False])
 def test_late_replacement_refreshes_date_before_caching(fake_codex_session, monkeypatch, first_match):
     from ai_r.events import model
+    from ai_r.parsers import _codex_files
     from ai_r.parsers._history import read_checked
 
     needle = "11111111-1111-4111-8111-111111111111"
@@ -128,7 +129,7 @@ def test_late_replacement_refreshes_date_before_caching(fake_codex_session, monk
     second.write_text(old.replace("test-codex-1", "second"))
     os.utime(second, (100, 100))
     first.write_text(old if first_match else old.replace(needle, "absent"))
-    new = old.replace("2026-06-14", "2026-06-15").replace("x" * 8192, "new")
+    new = old.replace("2026-06-14", "2026-06-15").replace("x" * 8192, "new" * 2048)
     convert = model._messages_to_events
 
     def replace(*args, **kwargs):
@@ -136,9 +137,19 @@ def test_late_replacement_refreshes_date_before_caching(fake_codex_session, monk
             first.write_text(new)
         return convert(*args, **kwargs)
 
+    opened = []
+    reader = _codex_files._reader
+
+    def count(path, compressed):
+        opened.append(path)
+        return reader(path, compressed)
+
     with monkeypatch.context() as patch:
+        patch.setattr(_codex_files, "_reader", count)
         patch.setattr(model, "_messages_to_events", replace)
         actual = read_checked(query, agent="codex", text=needle)
+    assert opened.count(second) == 1
+    assert opened.count(first) == 2
     expected = query(agent="codex", text=needle, scanned_sessions_out={})
     assert actual == (expected, True)
     assert read_checked(query, agent="codex", text=needle) == (expected, False)

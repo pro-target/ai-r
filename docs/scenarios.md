@@ -113,6 +113,8 @@ Search a large matching Codex rollout twice in one process. Count one
 decoded record stream across both searches. Replace the file during event
 projection and compare the returned session ID, dates and events with a
 direct read. The replacement must mark the search interrupted.
+Replace a previously checked file during projection of a second rollout.
+Count two probes of the changed file and one of the unchanged rollout.
 For a large SQLite source, place the match and a damaged row in different
 ranges. Verify that a part with a conflicting session ID follows the owner
 of its message. Compare the result with the serial check.

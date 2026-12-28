@@ -12,6 +12,7 @@ from ._uuid_probe import Probe, _reader
 from .models import Message, Session
 
 FileSignature = tuple[int, int, int, int, int]
+ProbeResult = tuple[Path, FileSignature, str | None, bool]
 Stage = Callable[[Session, FileSignature, list[Message]], None]
 
 
@@ -83,13 +84,14 @@ def select_rollouts(
     header: Callable[[Path, FileSignature, Callable[[int], bytes] | None], str],
     inventory: Callable[[Path, FileSignature], Session],
     project: Callable[[Path, FileSignature, str, Stage], tuple[Session, FileSignature]],
-    resolve: Callable[[str], Session], *, retry: bool = True,
+    resolve: Callable[[str], Session], *, probes: dict[Path, ProbeResult] | None = None,
 ) -> list[Session]:
     """Resolve duplicate rollouts before excluding verified non-matches."""
     chosen: dict[str, Session] = {}
     stamps: dict[Path, tuple[FileSignature, str | None]] = {}
     excluded: set[str] = set()
-    for path, stamp, sid, verified in probe_rollouts(discover_files(roots), skip, header):
+    checked = {} if probes is None else probes
+    for path, stamp, sid, verified in probe_rollouts(discover_files(roots), skip, header, checked):
         stamps[path] = stamp, sid
         try:
             if sid is not None:
@@ -119,8 +121,8 @@ def select_rollouts(
     unstable = changed(stamps) if skip else []
     if unstable:
         mark_interrupted()
-        if retry:
-            return select_rollouts(roots, skip, header, inventory, project, resolve, retry=False)
+        if probes is None:
+            return select_rollouts(roots, skip, header, inventory, project, resolve, probes=checked)
         refresh(unstable, stamps, chosen, inventory, resolve)
     sessions = [copy_summary(session) for session in chosen.values()]
     if unstable:
@@ -161,12 +163,16 @@ def discover_files(
 def probe_rollouts(
     paths: list[Path], skip: RolloutFilter | None,
     header: Callable[[Path, FileSignature, Callable[[int], bytes] | None], str],
-) -> Iterator[tuple[Path, FileSignature, str | None, bool]]:
+    checked_probes: dict[Path, ProbeResult],
+) -> Iterator[ProbeResult]:
     """Overlap file reads, but resolve competing copies in discovery order."""
-    def probe(path: Path) -> tuple[Path, FileSignature, str | None, bool]:
+    def probe(path: Path) -> ProbeResult:
         stamp = file_stamp(path)
         if skip is None:
             return path, stamp, None, False
+        previous = checked_probes.get(path)
+        if previous is not None and previous[1] == stamp:
+            return previous
         cached = skip.exclude(str(path), stamp, None, False)
         if cached is not None:
             return path, stamp, cached, True
@@ -188,7 +194,7 @@ def probe_rollouts(
             return path, stamp, sid, False
         return path, stamp, sid, skip.exclude(str(path), stamp, sid, miss) is not None
 
-    def checked(path: Path) -> tuple[tuple[Path, FileSignature, str | None, bool] | None, bool]:
+    def checked(path: Path) -> tuple[ProbeResult | None, bool]:
         try:
             result, interrupted = read_checked(probe, path)
             # Never let a replacement's negative probe suppress a copy of
@@ -216,4 +222,6 @@ def probe_rollouts(
             if interrupted:
                 mark_interrupted()
             if result is not None:
+                if not interrupted:
+                    checked_probes[result[0]] = result
                 yield result
