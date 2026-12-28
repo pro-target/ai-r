@@ -74,6 +74,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ._history import JsonlDiagnostics, mark_interrupted
+from ._uuid_probe import possible_brain
 from ._sqlite_metadata import read_sqlite_metadata
 from .models import AgentName, Message, Session
 
@@ -1231,6 +1232,10 @@ def _scan_brain(
 
 def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     """Return every Antigravity session across all search roots (deduped by uuid)."""
+    return candidate_sessions(None, base_dir)
+
+
+def candidate_sessions(needle: bytes | None, base_dir: Optional[str] = None) -> List[Session]:
     candidates_by_uuid: Dict[str, List[Tuple[Tuple[int, int, int, float], Path, int]]] = {}
     subagent_indices: Dict[int, Dict[str, _BrainMeta]] = {}
     workflow_indices: Dict[int, Dict[str, _BrainMeta]] = {}
@@ -1256,6 +1261,8 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     sessions: List[Session] = []
     for candidates in candidates_by_uuid.values():
         candidates.sort(key=lambda item: item[0], reverse=True)
+        if needle and not any(possible_brain(brain, needle, _TRANSCRIPT_CANDIDATES) for _, brain, _ in candidates):
+            continue
         for _, brain, root_idx in candidates:
             session = _scan_brain(
                 brain,

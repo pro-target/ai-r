@@ -90,11 +90,14 @@ parameters. Events carry **references** (`refs`), never inlined bodies: the emit
 ~160-char preview (a real cut ends with `…` and sets `text_truncated: true`); the full body is
 fetched on demand via `get_body(id)`.
 
-For a full UUID, compare an unscoped `query(text=uuid, limit=0)` with the next
-process on the same sources. Check event IDs and order, including UUIDs inside
-long tool arguments. Add and remove a mention in one OpenCode message part
+For a full UUID, start with an empty private index and run
+`query(text=uuid, limit=0)` in a fresh process. Compare the ordered results and
+content hashes with `query(text=uuid, limit=0, scanned_sessions_out={})` on the
+same sources. Include uppercase and JSON-escaped UUIDs, long tool arguments
+and an external plan. Add and remove a mention in one OpenCode message part
 without changing the session timestamp. Repeat the query in a new process
-after each write and compare with a fresh scan of the same database.
+after each write and once without changes. Search for a second UUID in a file
+excluded by the first query. Check the interruption flag on a damaged row.
 
 <details>
 <summary>Show 16 scenarios (QRY-1…QRY-16)</summary>

@@ -550,8 +550,8 @@ facts contain no transcript bodies or intent text.
 ### UUID text searches
 
 `events/_uuid_index.py` reuses per-session candidates for a full UUID in
-`query(text=...)` without a session filter. The initial query still parses
-the sources. It indexes case-insensitive substrings, including overlaps in
+`query(text=...)` without a session filter. It indexes case-insensitive
+substrings, including overlaps in
 the full event text and tool arguments. A later search skips unchanged
 sessions with no match. It can reuse the last matching events for each
 session. Ordering, filters, limits, redaction and previews remain in `query`.
@@ -566,20 +566,31 @@ events from their original sources. A damaged index is rebuilt. Each
 parser has its own extraction version, so a change in searchable fields
 can invalidate one agent's memberships independently.
 
-Unscoped UUID searches check Codex and OpenCode inventories concurrently.
+Unscoped UUID searches check inventories concurrently with up to four threads.
 The event reader still emits the agents in their original order.
+On a cold search, `parsers/_uuid_probe.py` checks UTF-8 bytes before decoding
+events. It keeps possible matches, including Unicode escapes for UUID
+characters, and checks overlapping windows in large files. Compressed
+rollouts are read through the Zstandard decoder. A negative check is valid
+only for this UUID and the verified source generation. A different UUID
+can still find events in the same file. The normal parser confirms every hit.
+Claude keeps duplicate stems for canonical selection. Antigravity checks all
+transcript copies and the external implementation plan before excluding a brain.
 Codex skips unchanged non-matches by file fingerprint before reading the
 header. It validates changed files independently when the active rollout grows.
-OpenCode and ZCode keep separate fingerprint maps per database in the
+For databases of at least 32 MiB, OpenCode and ZCode check message and part
+payloads by owner, including both OpenCode layouts. A change to the database
+or its WAL triggers a new check. Unreadable rows remain eligible for parsing.
+Smaller databases use separate fingerprint maps per database in the
 private index directory. A matching database and WAL generation permits
 reuse. After a write, the reader hashes the source rows for each session,
 including SQLite value types, before skipping unchanged non-matches.
 The hash follows message ownership for legacy parts and includes ZCode
 part order and tool usage. OpenCode also covers legacy tails.
-Large ZCode stores hash message and part rows in fixed ranges. Workers
-return only per-session digests. The reader combines them in range order,
-retries serially on worker failure and checks that the database and WAL
-remained stable before using the exclusions. Nonstandard
+The fingerprint reader can hash ZCode message and part rows in fixed ranges,
+combining per-session digests in range order and retrying serially on worker
+failure. The reader checks that the database and WAL remained stable before
+using the exclusions. Nonstandard
 ownership comparisons can require a full read. An unreadable JSON row
 keeps its session eligible for retry while other verified memberships
 remain reusable. After canonical source selection,

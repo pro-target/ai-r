@@ -20,6 +20,54 @@ def _restart(monkeypatch):
     monkeypatch.setattr(_common, "_msg_cache_bytes", 0)
 
 
+@pytest.mark.parametrize("agent", ["zcode", "opencode"])
+def test_large_db_candidates_follow_owner_and_retry_damage(
+    agent, fake_zcode_db, fake_opencode_db, monkeypatch
+):
+    from ai_r.parsers import _uuid_probe, opencode
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
+    monkeypatch.setenv("OPENCODE_DB", str(fake_opencode_db))
+    path = fake_zcode_db if agent == "zcode" else fake_opencode_db
+    parser = zcode if agent == "zcode" else opencode
+    mid = "zc-m-0" if agent == "zcode" else "m-0"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        data = json.dumps({"type": "text", "text": _NEEDLE.upper()}).replace("D736", r"\u0044736")
+        db.execute("UPDATE part SET data=?,session_id='other' WHERE message_id=?", (data, mid))
+        db.commit()
+        expected = query(agent=agent, text=_NEEDLE, limit=0, scanned_sessions_out={})
+        assert len(expected) == 1
+        read = parser.read_resolved_messages
+        reads = []
+
+        def trace(session):
+            reads.append(session.uuid)
+            return read(session)
+
+        monkeypatch.setattr(parser, "read_resolved_messages", trace)
+        _restart(monkeypatch)
+        assert query(agent=agent, text=_NEEDLE, limit=0) == expected
+        assert reads == [expected[0]["session_id"]]
+        for damaged in ("{", '{"v":1}\x00', '{"n":' + "1" * 4500 + "}", b'{"text":"\xff"}'):
+            db.execute("UPDATE part SET data=CAST(? AS TEXT) WHERE message_id=?", (damaged, mid))
+            db.commit()
+            for _ in range(2):
+                _restart(monkeypatch)
+                assert read_checked(query, agent=agent, text=_NEEDLE) == ([], True)
+
+
+def test_large_zcode_missing_part_column_reports_interruption(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _uuid_probe
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("ALTER TABLE part RENAME COLUMN sequence TO previous_sequence")
+    assert read_checked(query, agent="zcode", text=_NEEDLE) == ([], True)
+
+
 def test_zcode_changed_wal_reuses_other_sessions(fake_zcode_db, fake_zcode_rollout, monkeypatch):
     read = zcode.read_resolved_messages
     reads = []
@@ -176,7 +224,7 @@ def test_shadowed_rowid_keeps_zcode_events_visible(fake_zcode_db, monkeypatch):
 
 
 def test_zcode_hashes_read_view_and_recover_after_worker_failure(fake_zcode_db, monkeypatch):
-    from ai_r.parsers import _zcode_inventory as inventory
+    from ai_r.parsers import _uuid_probe, _zcode_inventory as inventory
 
     with closing(sqlite3.connect(fake_zcode_db)) as db:
         ids = {sid for (sid,) in db.execute("SELECT id FROM session")}
@@ -192,6 +240,7 @@ def test_zcode_hashes_read_view_and_recover_after_worker_failure(fake_zcode_db, 
         assert inventory.session_fingerprints(db, ids) == expected
 
         db.executescript("ALTER TABLE part RENAME TO restored; CREATE VIEW part AS SELECT * FROM restored;")
+        monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
         assert query(agent="zcode", text=_NEEDLE) == []
         db.execute("UPDATE restored SET data=? WHERE id='zc-p-0'", (json.dumps({"type": "text", "text": _NEEDLE}),))
         db.commit()

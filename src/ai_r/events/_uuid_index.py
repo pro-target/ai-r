@@ -5,6 +5,7 @@ import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Iterable, Mapping
 
@@ -12,7 +13,8 @@ from ai_r.events._common import Event
 from ai_r.events._uuid_store import Store, digest
 from ai_r.parsers import Session
 from ai_r.parsers._common import _cached_agent_sessions
-from ai_r.parsers._history import read_checked, try_source_stamp
+from ai_r.parsers._history import mark_interrupted, read_checked, try_source_stamp
+from ai_r.parsers._uuid_probe import DatabaseFilter, possible_file
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -119,6 +121,12 @@ class SearchIndex:
         self.db_keys: dict[tuple[str, str], tuple[tuple, str]] = {}
         self.complete = True
         self.partial_inventory = False
+        self.scoped = False
+
+    def _miss(self, key: str, sid: str) -> None:
+        # A raw miss says nothing about the other UUIDs in the same source.
+        self.scoped = True
+        self.records[digest((key, self.needle))] = (sid, frozenset())
 
     def _record_key(self, session: Session, stamp: tuple) -> str | None:
         if self.agent == "OPENCODE" or (self.agent == "ZCODE" and session.extra.get("source") != "rollout"):
@@ -148,10 +156,12 @@ class SearchIndex:
 
     def sessions(self) -> list[Session]:
         store = self.store
-        if store.signature is not None and store.version == digest(store.signature):
+        scoped = store.version == digest((store.signature, self.needle))
+        if store.signature is not None and (scoped or store.version == digest(store.signature)):
             candidates = [sid for sid, ids in store.records.values() if self.needle in ids]
             if not candidates or self.agent == "ANTIGRAVITY":
                 self.partial_inventory = True
+                self.scoped = scoped
                 self.records.update(store.records)
                 try:
                     sessions = [self.parser.read_session(sid) for sid in candidates]
@@ -162,7 +172,7 @@ class SearchIndex:
                 self.partial_inventory = False
                 self.records.clear()
         if self.agent in ("OPENCODE", "ZCODE") and hasattr(self.parser, "candidate_sessions"):
-            def skip_db(path: str, stamp: tuple, fingerprints: dict[str, str]) -> set[str]:
+            def skip_db(path: str, stamp: tuple, fingerprints: dict[str, str], misses: set[str]) -> set[str]:
                 excluded = set()
                 for sid, fingerprint in fingerprints.items():
                     key = digest((path, fingerprint, sid))
@@ -171,22 +181,43 @@ class SearchIndex:
                     if record and self.needle not in record[1]:
                         self.records[key] = record
                         excluded.add(sid)
+                    elif sid in misses or digest((key, self.needle)) in store.records:
+                        self._miss(key, sid)
+                        excluded.add(sid)
                 return excluded
 
             self.partial_inventory = True
-            sessions, interrupted = read_checked(self.parser.candidate_sessions, skip_db)
+            sessions, interrupted = read_checked(
+                self.parser.candidate_sessions, DatabaseFilter(self.needle.encode(), skip_db)
+            )
             self.complete = not interrupted
             return sessions
-        if self.agent == "CODEX" and store.records:
+        if self.agent == "CODEX" and hasattr(self.parser, "candidate_sessions"):
             # The current rollout can grow during every audit. Reuse the
             # validated files independently, even when the root has changed.
             def skip(path: str, stamp: tuple, sid: str | None = None) -> str | None:
                 key = digest((path, stamp))
                 record = store.records.get(key)
+                miss = store.records.get(digest((key, self.needle)))
+                if miss is not None:
+                    self._miss(key, miss[0])
+                    return miss[0]
                 if record is None and sid is not None:
                     # Migrate entries from the previous path/stamp/ID format.
                     record = store.records.get(digest((path, (stamp, None), sid)))
-                if record is None or self.needle in record[1]:
+                if record is None:
+                    if sid is None:
+                        return None
+                    try:
+                        if possible_file(Path(path), self.needle.encode()):
+                            return None
+                    except OSError:
+                        mark_interrupted()
+                        return None
+                    else:
+                        self._miss(key, sid)
+                        return sid
+                if self.needle in record[1]:
                     return None
                 self.records[key] = record
                 return record[0]
@@ -195,14 +226,20 @@ class SearchIndex:
             sessions, interrupted = read_checked(self.parser.candidate_sessions, skip)
             self.complete = not interrupted
             return sessions
-        sessions, interrupted = read_checked(_cached_agent_sessions, self.agent, self.parser)
+        if self.agent in ("CLAUDE", "ANTIGRAVITY") and hasattr(self.parser, "candidate_sessions"):
+            self.partial_inventory = True
+            self.scoped = True
+            sessions, interrupted = read_checked(self.parser.candidate_sessions, self.needle.encode())
+        else:
+            sessions, interrupted = read_checked(_cached_agent_sessions, self.agent, self.parser)
         self.complete = not interrupted
         return sessions
 
     def finish(self) -> None:
         incremental = self.agent in ("CODEX", "OPENCODE", "ZCODE")
         if self.complete or incremental:
-            self.store.save(self.records, incremental=incremental, complete=self.complete)
+            self.store.save(self.records, incremental=incremental, complete=self.complete,
+                            needle=self.needle if self.scoped else None)
 
 
 def prepare_inventories(needle: str, parsers: Mapping[str, Any]) -> dict[str, tuple[SearchIndex, list[Session]]]:
@@ -211,5 +248,9 @@ def prepare_inventories(needle: str, parsers: Mapping[str, Any]) -> dict[str, tu
         index = SearchIndex(agent, parsers[agent], needle)
         return index, index.sessions()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        return dict(zip(parsers, pool.map(read, parsers)))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        inventories = dict(zip(parsers, pool.map(read, parsers)))
+    # Context variables are local to the inventory threads.
+    if any(not index.complete for index, _ in inventories.values()):
+        mark_interrupted()
+    return inventories

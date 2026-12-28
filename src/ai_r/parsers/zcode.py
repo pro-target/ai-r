@@ -66,7 +66,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ._common import (
     _is_valid_uuid,
@@ -87,6 +87,7 @@ from ._history import (
 )
 from . import _zcode_inventory
 from ._zcode_inventory import SELECT_MESSAGE_DATA as _SELECT_MESSAGE_DATA, message_model as _message_model
+from ._uuid_probe import DatabaseFilter
 from ._zcode_inventory import session_models as _session_models, zcode_counts_and_models
 from .models import AgentName, Message, Session
 
@@ -1172,7 +1173,7 @@ def list_sessions(
 
 
 def candidate_sessions(
-    skip: Callable[[str, tuple, dict[str, str]], set[str]] | None,
+    skip: DatabaseFilter | None,
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
 ) -> List[Session]:

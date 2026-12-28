@@ -3,20 +3,22 @@ from __future__ import annotations
 
 from ai_r._local_index import digest, load_index, save_index, uuid_index_dir
 from ai_r.parsers._history import sessions_scan_signature
+from ai_r.parsers._uuid_probe import brain_signature
 
 # Bump an agent's version when its searchable event text or body changes.
 # Antigravity v2 includes HTTP 429 notices previously omitted from events.
 # SQLite v2 retries damaged rows that previously looked like verified misses.
 # Codex v2 discovers compressed rollouts. Antigravity v3 recovers metadata
 # from checkpointed databases in read-only directories.
-_VERSIONS = {"ANTIGRAVITY": 3, "CODEX": 2, "ZCODE": 2, "OPENCODE": 2}
+_VERSIONS = {"ANTIGRAVITY": 4, "CODEX": 3, "ZCODE": 3, "OPENCODE": 3, "CLAUDE": 2}
 
 
 class Store:
     def __init__(self, agent: str, roots: list[str]) -> None:
         self.roots = roots
         self.path = uuid_index_dir() / (digest((agent, roots, _VERSIONS.get(agent, 1))) + ".json")
-        self.signature = sessions_scan_signature(roots)
+        self._signature = brain_signature if agent == "ANTIGRAVITY" else sessions_scan_signature
+        self.signature = self._signature(roots)
         self.version = ""
         self.records: dict[str, tuple[str, frozenset[str]]] = {}
         if self.signature is not None:
@@ -40,15 +42,17 @@ class Store:
             return
 
     def save(
-        self, records: dict[str, tuple[str, frozenset[str]]], *, incremental: bool, complete: bool
+        self, records: dict[str, tuple[str, frozenset[str]]], *, incremental: bool, complete: bool,
+        needle: str | None = None,
     ) -> None:
         if self.signature is None:
             return
-        if self.version == digest(self.signature) and records == self.records:
+        generation = digest((self.signature, needle)) if needle else digest(self.signature)
+        if self.version == generation and records == self.records:
             return
-        stable = complete and sessions_scan_signature(self.roots) == self.signature
+        stable = complete and self._signature(self.roots) == self.signature
         if not stable and not incremental:
             return
-        version = digest(self.signature) if stable else ""
+        version = generation if stable else ""
         rows = [[key, sid, sorted(ids)] for key, (sid, ids) in records.items()]
         save_index(self.path, [version, rows])

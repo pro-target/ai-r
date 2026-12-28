@@ -1132,10 +1132,8 @@ def iter_events(
         _uuid_text if wanted_sessions is None and not parent and not project_dir and noise == "include" else None
     )
     if index_needle:
-        parallel: dict[str, ParserModule] = {
-            name.value: PARSERS[name] for name in agents if name.value in ("CODEX", "OPENCODE")
-        }
-        if len(parallel) == 2:
+        parallel: dict[str, ParserModule] = {name.value: PARSERS[name] for name in agents}
+        if len(parallel) > 1:
             inventories = prepare_inventories(index_needle, parallel)
     for agent_name in agents:
         parser = PARSERS[agent_name]

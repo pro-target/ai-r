@@ -364,9 +364,10 @@ Exit **0** means no matches in a completed scan, **1** means findings, and **2**
 
 For an unscoped full UUID in `query(text=...)`, the first search builds a local
 index of identifiers and source fingerprints. Later processes can skip verified
-non-matches. Codex and OpenCode checks can overlap. OpenCode reuses fingerprints
-for unchanged databases. For a changed database, the search checks each session's
-rows and decodes only changed sessions and possible matches. See [UUID text searches](architecture.md#uuid-text-searches).
+non-matches. The first search can exclude files and large SQLite sessions
+before event decoding. A negative check applies only to the requested UUID
+and the verified source version. Changes to the database or its WAL trigger
+rechecking. See [UUID text searches](architecture.md#uuid-text-searches).
 
 ## Empty results & session lookup
 

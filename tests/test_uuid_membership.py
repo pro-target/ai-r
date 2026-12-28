@@ -91,6 +91,20 @@ def test_codex_uuid_query_matches_direct_read_through_archive_changes(fake_codex
     compare([])
 
 
+def test_duplicate_brains_without_transcripts_follow_markdown_edits(tmp_sessions_dir):
+    first = tmp_sessions_dir / ".gemini/antigravity-cli/brain/same/walkthrough.md"
+    second = tmp_sessions_dir / ".gemini/antigravity/brain/same/implementation_plan.md"
+    for path in (first, second):
+        path.parent.mkdir(parents=True)
+    first.write_text("# First")
+    second.write_text("# " + _NEEDLE)
+    assert not query(agent="antigravity", text=_NEEDLE)
+    first.write_text("no heading")
+    expected = query(agent="antigravity", text=_NEEDLE, scanned_sessions_out={})
+    assert len(expected) == 1
+    assert query(agent="antigravity", text=_NEEDLE) == expected
+
+
 def test_companion_changes_canonical_duplicate_without_changing_transcripts(tmp_sessions_dir):
     import sqlite3
     from contextlib import closing
