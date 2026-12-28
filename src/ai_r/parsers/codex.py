@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
 from ._codex_files import discover_files
+from ._codex_forms import link_async_forms
 from ._codex_selection import _selection_metadata
 from ._common import (
     _is_valid_uuid,
@@ -512,6 +513,7 @@ def _extract_messages_from_rollout(path: Path, expected_id: str = "") -> List[Me
     # so we buffer the questions and pair them by call_id when the output
     # lands (the answer text is keyed by question id, not positional).
     pending_questions: dict[str, list] = {}
+    has_async_forms = False
     pending_spawns: set[str] = set()
     # The active model: Codex records it on ``turn_context`` records (one
     # per turn, BEFORE the turn's response items), not per message — every
@@ -605,7 +607,9 @@ def _extract_messages_from_rollout(path: Path, expected_id: str = "") -> List[Me
                 # request_user_input is Codex's interactive-question
                 # tool: buffer its questions so the later output can
                 # be paired into a question->answer ``qa``.
-                if name == "request_user_input":
+                if name == "request_user_input_async":
+                    has_async_forms = True
+                elif name == "request_user_input":
                     call_id = payload.get("call_id")
                     parsed_args = (
                         arguments
@@ -726,6 +730,8 @@ def _extract_messages_from_rollout(path: Path, expected_id: str = "") -> List[Me
                                     extra=_selection_metadata(msg)))
     if expected_id:
         raise FileNotFoundError("Missing Codex session header")
+    if has_async_forms:
+        link_async_forms(messages)
     return messages
 
 

@@ -151,6 +151,8 @@ def canonical_user_text(msg: Any) -> Tuple[str, dict[str, Any]]:
 
     if qa_items:
         part_kinds.append("qa")
+    # Asynchronous Codex replies already include the questions and answers.
+    if qa_items and not (isinstance(extra, dict) and extra.get("qa_tool_use_id")):
         for qa in qa_items:
             q_str = _norm(qa.get("question"))
             a_str = _norm(qa.get("answer"))

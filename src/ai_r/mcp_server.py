@@ -591,13 +591,11 @@ def _tool_result_summary(tr: dict) -> str:
 def _project_message_content(m: Any) -> str:
     """Return compact MCP content for text or user/assistant tool-only messages.
 
-    Interactive question→answer pairs (``m.qa``) are always rendered when
-    present so the user's reply to an ``AskUserQuestion`` /
+    Out-of-line question→answer pairs (``m.qa``) are rendered when present
+    so the user's reply to an ``AskUserQuestion`` /
     ``request_user_input`` / ``question`` prompt surfaces in the message
     body even though it lives in a tool-result record.
     """
-    qa_text = _render_qa(getattr(m, "qa", ()) or ())
-
     chunks: List[str] = []
     text = getattr(m, "text", "")
     if isinstance(text, str) and text:
@@ -626,8 +624,10 @@ def _project_message_content(m: Any) -> str:
         if text and not bool(tr.get("is_error")):
             continue
         chunks.append(_tool_result_summary(tr))
-    if qa_text:
-        chunks.append(qa_text)
+    if not (getattr(m, "extra", None) or {}).get("qa_tool_use_id"):
+        qa_text = _render_qa(getattr(m, "qa", ()) or ())
+        if qa_text:
+            chunks.append(qa_text)
     return "\n".join(chunks)
 
 
