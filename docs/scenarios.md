@@ -106,6 +106,10 @@ an interruption, even when the file has no other copies.
 For a large SQLite source, place the match and a damaged row in different
 ranges. Verify that a part with a conflicting session ID follows the owner
 of its message. Compare the result with the serial check.
+Include a matching ZCode rollout alongside a database match. Check that the
+unscoped search skips spawn metadata and the session list retains the parent.
+For Antigravity, compare a transcript match without parent indexes and a
+metadata-only plan. Check duplicate selection after adding a companion file.
 
 For Codex, compare an ordinary assistant turn with an agent message carrying
 the same visible text, sender, recipient and an encrypted part. Run

@@ -595,8 +595,18 @@ Codex starts header reads
 at 8 KiB and probes rollouts of at least 4 KiB
 before building summaries. It validates changed files independently when the
 active rollout grows. Claude excludes the same auxiliary directories from
-UUID signatures as from discovery. Antigravity builds metadata indexes only
-for roots with candidates.
+UUID signatures as from discovery. Large Claude project trees and Antigravity
+session directories use bounded parallel stat calls in deterministic order.
+Antigravity builds metadata indexes only
+for roots with candidates. It ranks copies only for duplicate IDs that
+survive the UUID probe. A transcript candidate needs no parent or workflow
+index. Metadata-only candidates retain the full eligibility check. A plan
+without a transcript can gain a title from a parent outside the session
+directory. In that case the search bypasses cached membership. Only the
+canonical reader reports errors in selected transcripts and plans.
+ZCode reads spawn metadata once for a full inventory. Unscoped UUID searches
+skip that directory for both database sessions and rollouts. Parent and noise
+filters still use the full inventory.
 For databases of at least 32 MiB, OpenCode and ZCode check message and part
 payloads by owner, including both OpenCode layouts. A change to the database
 or its WAL triggers a new check. Unreadable rows remain eligible for parsing.

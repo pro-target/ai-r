@@ -927,12 +927,11 @@ def _scan_rollout_file(
     )
 
 
-def _rollout_sessions(known_uuids: set) -> List[Session]:
+def _rollout_sessions(known_uuids: set, subagent_meta: dict) -> List[Session]:
     """Rollout-file sessions whose uuid the DB does not already cover."""
     root = _rollout_dir()
     if not root.is_dir():
         return []
-    subagent_meta = _subagent_meta_map()
     sessions: List[Session] = []
     for path in sorted(root.glob(_ROLLOUT_GLOB)):
         if not path.is_file():
@@ -1180,6 +1179,7 @@ def candidate_sessions(
     """Read the registry in canonical order, optionally skipping verified UUID non-matches."""
     sessions: List[Session] = []
     seen: set = set()
+    subagent_meta = _subagent_meta_map() if skip is None else {}
     for db_path in _resolve_db_paths(base_dir, override):
         stamp = try_source_stamp(db_path)
         conn = _open_db(db_path)
@@ -1189,7 +1189,6 @@ def candidate_sessions(
             conn.row_factory = sqlite3.Row
             count_cursor = conn.cursor()
             rows = conn.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
-            subagent_meta = _subagent_meta_map()
             if skip is not None and stamp is not None:
                 candidates = _zcode_inventory.candidate_rows(conn, db_path, stamp, rows, seen, skip)
                 if candidates is not None:
@@ -1241,7 +1240,7 @@ def candidate_sessions(
         finally:
             conn.close()
 
-    sessions.extend(_rollout_sessions(seen))
+    sessions.extend(_rollout_sessions(seen, subagent_meta))
     sessions.sort(key=lambda s: s.date, reverse=True)
     return sessions
 

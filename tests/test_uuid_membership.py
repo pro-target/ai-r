@@ -203,6 +203,45 @@ def test_brain_probe_overlaps_reads_and_propagates_errors(fake_antigravity_brain
     assert read_checked(query, agent="antigravity", text=_NEEDLE) == ([], True)
 
 
+def test_antigravity_uuid_skips_ranking_singletons(fake_antigravity_brain_with_transcript, monkeypatch):
+    from ai_r.parsers import antigravity
+
+    brain = fake_antigravity_brain_with_transcript
+    transcript = brain / ".system_generated/logs/transcript_full.jsonl"
+    transcript.write_text(transcript.read_text().replace("Set up the lab", _NEEDLE))
+    for n in range(5):
+        (brain.parent / f"unrelated-{n}").mkdir()
+    expected = query(agent="antigravity", text=_NEEDLE, scanned_sessions_out={})
+    assert len(expected) == 1
+    ranked = []
+    rank = antigravity._brain_rank
+
+    def trace(path, root_idx):
+        ranked.append(path)
+        return rank(path, root_idx)
+
+    monkeypatch.setattr(antigravity, "_brain_rank", trace)
+    assert query(agent="antigravity", text=_NEEDLE) == expected
+    assert not ranked
+
+
+def test_antigravity_uuid_transcript_skips_parent_indexes(fake_antigravity_brain_with_transcript, monkeypatch):
+    from ai_r.parsers import antigravity
+
+    brain = fake_antigravity_brain_with_transcript
+    transcript = brain / ".system_generated/logs/transcript_full.jsonl"
+    transcript.write_text(transcript.read_text().replace("Set up the lab", _NEEDLE))
+    expected = query(agent="antigravity", text=_NEEDLE, scanned_sessions_out={})
+    assert expected
+
+    def unexpected(root):
+        pytest.fail("unscoped transcript search walked the parent directories")
+
+    monkeypatch.setattr(antigravity, "_build_subagent_json_index", unexpected)
+    monkeypatch.setattr(antigravity, "_build_workflow_task_index", unexpected)
+    assert query(agent="antigravity", text=_NEEDLE) == expected
+
+
 def test_unused_duplicate_plan_does_not_interrupt_search(fake_antigravity_brain_with_transcript):
     from ai_r.parsers._history import read_checked
 
@@ -214,6 +253,45 @@ def test_unused_duplicate_plan_does_not_interrupt_search(fake_antigravity_brain_
     (copy / "implementation_plan.md").write_bytes(b"\xff")
     expected = read_checked(query, agent="antigravity", text=_NEEDLE, scanned_sessions_out={})
     assert len(expected[0]) == 1 and not expected[1]
+    assert read_checked(query, agent="antigravity", text=_NEEDLE) == expected
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_antigravity_plan_eligibility_tracks_parent_title(tmp_sessions_dir, directory):
+    root = tmp_sessions_dir / ".gemini/antigravity/brain"
+    plan = root / "child/implementation_plan.md"
+    parent = root / "parent/.system_generated/subagents/child.json"
+    plan.parent.mkdir(parents=True)
+    if directory:
+        (plan.parent / ".system_generated/logs/transcript_full.jsonl").mkdir(parents=True)
+    parent.parent.mkdir(parents=True)
+    plan.write_text(" " * 405 + "\n# " + _NEEDLE)
+    parent.write_text("{}")
+    assert not query(agent="antigravity", text=_NEEDLE)
+    parent.write_text('{"subagentDescriptor":{"role":"new title"}}')
+    expected = query(agent="antigravity", text=_NEEDLE, scanned_sessions_out={})
+    assert len(expected) == 1
+    assert query(agent="antigravity", text=_NEEDLE) == expected
+
+
+def test_antigravity_unused_sources_do_not_interrupt(fake_antigravity_brain_with_transcript, monkeypatch):
+    from ai_r.parsers import _uuid_probe
+    from ai_r.parsers._history import read_checked
+
+    brain = fake_antigravity_brain_with_transcript
+    plan = brain.parent / "other/implementation_plan.md"
+    plan.parent.mkdir()
+    plan.write_bytes(b"\xff")
+    probe = _uuid_probe.possible_file
+
+    def denied(path, needle):
+        if path.name == "overview.txt":
+            raise PermissionError(path)
+        return probe(path, needle)
+
+    monkeypatch.setattr(_uuid_probe, "possible_file", denied)
+    expected = read_checked(query, agent="antigravity", text=_NEEDLE, scanned_sessions_out={})
+    assert expected == ([], False)
     assert read_checked(query, agent="antigravity", text=_NEEDLE) == expected
 
 

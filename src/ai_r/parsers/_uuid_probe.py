@@ -110,8 +110,7 @@ def brain_candidates(brains: list[Path], needle: bytes, transcripts: tuple[str, 
 
 
 def possible_brain(brain: Path, needle: bytes, transcripts: tuple[str, ...]) -> bool:
-    from ._history import mark_interrupted
-
+    # Only the canonical reader knows which fallback files contribute events.
     for name in transcripts:
         try:
             if possible_file(brain / name, needle):
@@ -119,14 +118,12 @@ def possible_brain(brain: Path, needle: bytes, transcripts: tuple[str, ...]) -> 
         except FileNotFoundError:
             continue
         except OSError:
-            mark_interrupted()
             return True
     try:
         return needle.decode() in (brain / "implementation_plan.md").read_text(encoding="utf-8").lower()
     except FileNotFoundError:
         return False
     except (OSError, UnicodeError):
-        mark_interrupted()
         return True
 
 
@@ -134,17 +131,34 @@ def claude_signature(roots: list[str]) -> tuple | None:
     from ._history import sessions_scan_signature
     from .claude import _CLAUDE_SKIP_DIRS
 
-    projects = sessions_scan_signature(roots[:1], skip_dirs=_CLAUDE_SKIP_DIRS)
+    projects = sessions_scan_signature(roots[:1], skip_dirs=_CLAUDE_SKIP_DIRS, parallel=True)
     desktop = sessions_scan_signature(roots[1:])
     if projects is None or desktop is None:
         return None
     return projects + desktop
 
 
+def _brain_files(brain: Path) -> tuple[list[tuple], bool] | None:
+    from ._history import file_stamp
+    from .antigravity import _TRANSCRIPT_CANDIDATES
+
+    entries: list[tuple] = [(str(brain), file_stamp(brain))]
+    transcript = False
+    for name in (*_TRANSCRIPT_CANDIDATES, "implementation_plan.md"):
+        try:
+            entries.append((str(brain / name), file_stamp(brain / name)))
+            transcript |= name in _TRANSCRIPT_CANDIDATES
+        except FileNotFoundError:
+            continue
+        # A plan can become visible when a parent supplies its title.
+        if not transcript or not (brain / name).is_file():
+            return None
+    return entries, transcript
+
+
 def brain_signature(roots: list[str]) -> tuple | None:
     """Only event sources and inputs to duplicate selection affect UUID membership."""
-    from ._history import file_stamp, sessions_scan_signature
-    from .antigravity import _TRANSCRIPT_CANDIDATES
+    from ._history import sessions_scan_signature
 
     entries = []
     seen: dict[str, bool] = {}
@@ -159,22 +173,17 @@ def brain_signature(roots: list[str]) -> tuple | None:
             if not root.is_dir():
                 entries.append((str(root), None))
                 continue
-            for brain in sorted(root.iterdir()):
-                if not brain.is_dir():
-                    continue
-                entries.append((str(brain), file_stamp(brain)))
-                transcript = False
-                for name in (*_TRANSCRIPT_CANDIDATES, "implementation_plan.md"):
-                    try:
-                        entries.append((str(brain / name), file_stamp(brain / name)))
-                        transcript |= name in _TRANSCRIPT_CANDIDATES
-                    except FileNotFoundError:
-                        continue
-                # A metadata-only copy can win or disappear when a sibling
-                # changes its title. Its eligibility needs the full inventory.
-                if brain.name in seen and not (seen[brain.name] and transcript):
-                    return None
-                seen[brain.name] = transcript
+            brains = sorted(path for path in root.iterdir() if path.is_dir())
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for brain, result in zip(brains, pool.map(_brain_files, brains), strict=True):
+                    if result is None:
+                        return None
+                    files, transcript = result
+                    # A metadata-only copy can change which sibling wins.
+                    if brain.name in seen and not (seen[brain.name] and transcript):
+                        return None
+                    seen[brain.name] = transcript
+                    entries.extend(files)
     except OSError:
         return None
     return tuple(entries)

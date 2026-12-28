@@ -101,6 +101,32 @@ def test_large_zcode_missing_part_column_reports_interruption(fake_zcode_db, mon
     assert read_checked(query, agent="zcode", text=_NEEDLE) == ([], True)
 
 
+def test_uuid_search_skips_spawn_metadata_but_keeps_db_and_rollout(fake_zcode_db, fake_zcode_rollout, monkeypatch):
+    from ai_r.parsers import _uuid_probe
+
+    monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("UPDATE part SET data=? WHERE message_id='zc-m-0'",
+                   (json.dumps({"type": "text", "text": _NEEDLE}),))
+    original = fake_zcode_rollout.read_text()
+    fake_zcode_rollout.write_text(original.replace("Scan the fixture tree for jsonl files", _NEEDLE))
+    expected = query(agent="zcode", text=_NEEDLE, limit=0, scanned_sessions_out={})
+    assert len({r["session_id"] for r in expected}) == 2
+    _restart(monkeypatch)
+    reads = []
+    load = zcode._subagent_meta_map
+
+    def trace():
+        reads.append(True)
+        return load()
+
+    monkeypatch.setattr(zcode, "_subagent_meta_map", trace)
+    assert query(agent="zcode", text=_NEEDLE, limit=0) == expected
+    assert not reads
+    assert any(s.parent_uuid and s.path == str(fake_zcode_rollout) for s in zcode.list_sessions())
+    assert len(reads) == 1
+
+
 def test_zcode_changed_wal_reuses_other_sessions(fake_zcode_db, fake_zcode_rollout, monkeypatch):
     read = zcode.read_resolved_messages
     reads = []
