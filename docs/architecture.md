@@ -580,7 +580,8 @@ with up to four threads. Codex and ZCode start first. Each worker reports its
 own read interruptions. The reader merges the results in the original agent order.
 On a cold search, `parsers/_uuid_probe.py` checks UTF-8 bytes before decoding
 events. It keeps possible matches, including Unicode escapes for UUID
-characters, and checks overlapping windows in large files. Compressed
+characters. It checks each chunk directly and joins only the 35-byte prefix
+and suffix around a boundary. Compressed
 rollouts are read through the Zstandard decoder. A negative check is valid
 only for this UUID and the verified source generation. A different UUID
 can still find events in the same file. The normal parser confirms every hit.

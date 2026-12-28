@@ -60,9 +60,13 @@ class Probe:
         chunk = self._read(size)
         self.size += len(chunk)
         if chunk and not self.match:
-            data = self._tail + chunk
-            self.match = self.size >= self._limit or possible(data, self._needle)
-            self._tail = data[-35:]
+            boundary = self._tail + chunk[:35]
+            self.match = (
+                self.size >= self._limit
+                or possible(chunk, self._needle)
+                or bool(self._tail and possible(boundary, self._needle))
+            )
+            self._tail = chunk[-35:] if len(chunk) >= 35 else boundary[-35:]
         return chunk
 
     def finish(self) -> bool:

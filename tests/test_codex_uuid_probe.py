@@ -3,6 +3,26 @@ import pytest
 
 from ai_r.events import query
 from ai_r.parsers import codex
+from ai_r.parsers import _uuid_probe
+
+
+@pytest.mark.parametrize("token", [b"2E85104E-D387-44B8-AD06-5A431BAA79C1", b"\\u0041"])
+def test_probe_checks_boundaries_without_copying_whole_blocks(monkeypatch, token):
+    needle = b"2e85104e-d387-44b8-ad06-5a431baa79c1"
+    sizes = []
+    check = _uuid_probe.possible
+
+    def measure(data, key):
+        sizes.append(len(data))
+        return check(data, key)
+
+    monkeypatch.setattr(_uuid_probe, "possible", measure)
+    for split in range(1, len(token)):
+        chunks = iter([b"x" * 4096 + token[:split], token[split:] + b"y" * 4096])
+        assert _uuid_probe.Probe(lambda size: next(chunks, b""), needle).finish()
+    assert max(sizes) <= 4096 + len(token)
+    single_bytes = iter(bytes([byte]) for byte in token)
+    assert _uuid_probe.Probe(lambda size: next(single_bytes, b""), needle).finish()
 
 
 @pytest.mark.parametrize("length", [30_000, 53_446, 1_200_000])
