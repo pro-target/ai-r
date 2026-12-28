@@ -118,6 +118,12 @@ turns. Tool-error counts remain available. Edit and write calls expose
 `file` alongside the reference, so `aggregate(rows, group_by="file")`
 works directly. Redaction applies to both copies after filtering.
 
+For a Codex `agent_message` with visible text, the `assistant_turn` row includes
+an `agent_message` object. It carries the recorded `author` and `recipient` when
+available, and `encrypted: true` if the record has an encrypted part. The
+object may be empty on older records. The encrypted part is excluded from the
+text. This metadata does not establish which call delivered the message.
+
 `dossier(session, agent=None, chain_hops=2, budget_tokens=30000, redact=True)`
 accepts one ID or a list. The CLI equivalent is
 `ai-r dossier ID [ID ...] --chain-hops 2 --budget-tokens 30000`.
@@ -342,7 +348,7 @@ Surfaces: every MCP session summary (`list_sessions` / `read_session` / `search_
 
 **Audit details.** `audit_brief` always reports `tools.errors_dropped`. It is true when the detail cap or budget omitted errors. `get-body` accepts multiple IDs on the CLI. With `--json`, a single ID returns an object and multiple IDs return an ordered array with an error entry for each missing event. A missing event sets exit code 3.
 
-**Tool outcomes.** `find_tool_calls(is_error=True)` joins calls to results by `tool_use_id`. Codex supplies `call_id`, Pi supplies call `id` and result `toolCallId`. Text blocks are joined with newlines. Pi uses `isError`, OpenCode and ZCode use status, Claude uses its error flag or tool error envelope, and Antigravity uses step order and status. Codex checks explicit flags and runtime failure headers. Codex also detects the exact invalid agent name rejection when the response ID matches a pending `spawn_agent` call. Its `is_error_reliable=false` reflects incomplete evidence. Unmatched calls default to empty `output` and `is_error=false`.
+**Tool outcomes.** `find_tool_calls(is_error=True)` joins calls to results by `tool_use_id`. Codex supplies `call_id`, Pi supplies call `id` and result `toolCallId`. Text blocks are joined with newlines. Pi uses `isError`, OpenCode and ZCode use status, Claude uses its error flag or tool error envelope, and Antigravity uses step order and status. Codex checks explicit flags and runtime failure headers. Codex also recognizes the exact invalid-name and thread-limit refusals when the response ID matches a pending `spawn_agent` call. Its `is_error_reliable=false` reflects incomplete evidence. Unmatched calls default to empty `output` and `is_error=false`.
 
 ## Redaction (secrets masked on output)
 
