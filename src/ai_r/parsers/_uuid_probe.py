@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -222,9 +222,22 @@ def _probe_range(task: tuple[str, tuple[str, int, int], bytes]) -> set[str]:
                 if possible_row(raw, valid, needle)}
 
 
+def _probe_hints(conn: sqlite3.Connection, path: str, parts: int) -> Generator[None, None, None]:
+    from ._zcode_inventory import _read_ahead
+
+    # A file-wide hint can pull in mostly deleted data after compaction.
+    try:
+        free = conn.execute("PRAGMA freelist_count").fetchone()
+        pages = conn.execute("PRAGMA page_count").fetchone()
+        if free and pages and free[0] * 2 < pages[0]:
+            yield from _read_ahead(path, os.stat(path).st_size, parts)
+    except (OSError, sqlite3.Error):
+        return
+
+
 def probe_ranges(conn: sqlite3.Connection, path: str, ids: set[str], needle: bytes) -> set[str] | None:
     """Return possible owners. None delegates the entire check to the serial probe."""
-    from ._zcode_inventory import WORKERS, _has_message_key, _hash_ranges, _read_ahead
+    from ._zcode_inventory import WORKERS, _has_message_key, _hash_ranges
 
     if conn.in_transaction or WORKERS < 2 or multiprocessing.current_process().daemon:
         return None
@@ -245,7 +258,7 @@ def probe_ranges(conn: sqlite3.Connection, path: str, ids: set[str], needle: byt
         with ProcessPoolExecutor(max_workers=min(8, WORKERS, len(jobs)),
                                  mp_context=multiprocessing.get_context("spawn")) as pool:
             results = pool.map(_probe_range, ((path, job, needle) for job in jobs))
-            with closing(_read_ahead(path, os.stat(path).st_size, len(jobs))) as hints:
+            with closing(_probe_hints(conn, path, len(jobs))) as hints:
                 next(hints, None)
                 for (table, _, _), keys in zip(jobs, results, strict=True):
                     if table == "message":

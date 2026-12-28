@@ -106,9 +106,14 @@ an interruption, even when the file has no other copies.
 For Codex, split a UUID across the first 8 KiB boundary of a compressed
 rollout. Verify the match and check that a miss opens the decoder only once.
 Interrupt the probe after the header and verify recovery of readable events.
+Use a plain rollout with a 53 KiB header followed by a large message. Verify
+that the header reader consumes at most 72 KiB and the probe finds a UUID
+near the end.
 For a large SQLite source, place the match and a damaged row in different
 ranges. Verify that a part with a conflicting session ID follows the owner
 of its message. Compare the result with the serial check.
+Drop a large temporary table to leave most pages free. Check that the probe
+skips read-ahead and returns the same owners.
 Include a matching ZCode rollout alongside a database match. Check that the
 unscoped search skips spawn metadata and the session list retains the parent.
 For Antigravity, compare a transcript match without parent indexes and a

@@ -591,7 +591,9 @@ Codex skips unchanged non-matches by file fingerprint before reading the
 header. Up to six threads probe files concurrently, with duplicate selection
 in discovery order. A replacement between the header and the probe marks the
 read interrupted and triggers a fresh read without excluding other copies.
-Codex starts header reads at 8 KiB. For rollouts of at least 4 KiB, the UUID
+Codex starts header reads at 8 KiB. The shared stream grows to 64 KiB before
+the normal 1 MiB chunks, limiting text decoding beyond the header. For
+rollouts of at least 4 KiB, the UUID
 probe checks the same bytes as the header reader and continues on the open
 stream. It retains 35 bytes across reads and opens each compressed miss once.
 An interrupted probe keeps the candidate for canonical reading. Older
@@ -617,7 +619,9 @@ For standard rowid tables, read-only workers probe disjoint message and part
 ranges. The parent resolves candidate parts through their message IDs and
 checks the database and WAL generation before accepting exclusions. Unsupported
 schemas and failed workers use a complete serial check. OpenCode checks its
-additional tables separately.
+additional tables separately. When half or more of the database pages are
+free, the probe skips the optional file-wide read-ahead hint. SQLite still
+reads every relevant row.
 Smaller databases use separate fingerprint maps per database in the
 private index directory. A matching database and WAL generation permits
 reuse. After a write, the reader hashes the source rows for each session,

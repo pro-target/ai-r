@@ -74,6 +74,38 @@ def test_range_probe_retains_message_owner_and_damaged_rows(fake_zcode_db, monke
         }
 
 
+@pytest.mark.parametrize("mode", ["dense", "sparse", "freelist_count", "page_count"])
+def test_range_probe_avoids_unhelpful_file_wide_hint(fake_zcode_db, monkeypatch, mode):
+    from ai_r.parsers import _uuid_probe, _zcode_inventory as inventory
+
+    monkeypatch.setattr(inventory, "_FINGERPRINT_ROWS", 1)
+    monkeypatch.setattr(inventory, "WORKERS", 2)
+    hints = []
+
+    def track(path, size, parts):
+        hints.append(size)
+        yield
+
+    monkeypatch.setattr(inventory, "_read_ahead", track)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        if mode == "sparse":
+            db.execute("CREATE TABLE temporary_data(data BLOB)")
+            db.execute("INSERT INTO temporary_data VALUES(zeroblob(1048576))")
+            db.execute("DROP TABLE temporary_data")
+        db.execute("UPDATE part SET data=? WHERE message_id='zc-m-0'",
+                   (json.dumps({"type": "text", "text": _NEEDLE}),))
+        db.commit()
+        ids = {row[0] for row in db.execute("SELECT id FROM session")}
+        def authorize(action, name, *args):
+            if action == sqlite3.SQLITE_PRAGMA and name == mode:
+                return sqlite3.SQLITE_IGNORE
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        assert _uuid_probe.probe_ranges(db, str(fake_zcode_db), ids, _NEEDLE.encode()) == {"sess_test-zc-1"}
+        assert hints == ([fake_zcode_db.stat().st_size] if mode == "dense" else [])
+
+
 def test_invalid_message_id_preserves_damage_diagnostics(fake_zcode_db, monkeypatch):
     from ai_r.parsers import _uuid_probe, _zcode_inventory
     from ai_r.parsers._history import read_checked

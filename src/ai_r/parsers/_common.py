@@ -111,7 +111,7 @@ def iter_jsonl_records(
             read_size = 8192
             while True:
                 chunk = read(min(read_size, remaining + 1))
-                read_size = 1024 * 1024
+                read_size = min(1024 * 1024, read_size * 8) if source else 1024 * 1024
                 if not chunk:
                     break
                 if len(chunk) > remaining:
