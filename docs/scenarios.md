@@ -99,6 +99,17 @@ without changing the session timestamp. Repeat the query in a new process
 after each write and once without changes. Search for a second UUID in a file
 excluded by the first query. Check the interruption flag on a damaged row.
 
+For Codex, compare an ordinary assistant turn with an agent message carrying
+the same visible text, sender, recipient and an encrypted part. Run
+`query(agent="codex", session=uuid, type="assistant_turn")` on plain and
+compressed logs. Only the agent message should carry `agent_message`.
+Check address masking, unchanged event IDs and hashes, and exclusion of
+encrypted content. A record with only an encrypted part adds no turn.
+
+For Codex, check that a thread-limit refusal appears in
+`find_tool_calls(is_error=True)` only for the matching pending `spawn_agent`
+call. Include an unrelated command and an orphan result with the same text.
+
 <details>
 <summary>Show 16 scenarios (QRY-1…QRY-16)</summary>
 

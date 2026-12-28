@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence, Tuple
 
 from ai_r.find_file_edits import edit_path_from_input
@@ -283,6 +283,7 @@ class Event:
     body: Optional[str] = None
     has_thinking: bool = False
     tool_index: Optional[int] = None  # Parser entry position, internal only.
+    agent_message: Optional[dict] = None  # Codex delivery metadata, outside the content hash.
 
 
 def _sha256(event_type: str, text: Optional[str], refs: Sequence[dict]) -> str:
@@ -326,6 +327,29 @@ def _mk_event(
         has_thinking=has_thinking,
         tool_index=tool_index,
     )
+
+
+def _assistant_turn(
+    message: object, agent: str, session_id: str, seq: int, ts: Optional[str],
+    message_index: int, model: Optional[str],
+) -> Event:
+    event = _mk_event(
+        session_id=session_id, agent=agent, seq=seq, ts=ts,
+        event_type="assistant_turn", text=getattr(message, "text"), refs=(),
+        message_index=message_index, model=model,
+        has_thinking=bool((getattr(message, "thinking", "") or "").strip()),
+    )
+    extra = getattr(message, "extra", None)
+    if agent != "codex" or not isinstance(extra, dict) or extra.get("type") != "agent_message":
+        return event
+    notice: dict = {}
+    for key in ("author", "recipient"):
+        value = extra.get(key)
+        if isinstance(value, str) and value:
+            notice[key] = value
+    if extra.get("encrypted") is True:
+        notice["encrypted"] = True
+    return replace(event, agent_message=notice)
 
 
 def _coerce_tool_input(raw: object) -> object:

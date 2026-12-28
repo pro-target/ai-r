@@ -743,13 +743,16 @@ def test_mixed_usage_formats_ignore_invalid_counts(tmp_path):
     assert codex.read_token_usage("mixed", str(tmp_path))["total"] == 15
 
 
-def test_spawn_name_rejection_matches_only_linked_call(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rejection", [
+    "agent_name must use only lowercase letters, digits, and underscores",
+    "collab spawn failed: agent thread limit reached",
+])
+def test_spawn_rejection_matches_only_linked_call(tmp_path, monkeypatch, rejection):
     from ai_r.find_tool_calls import find_tool_calls
 
     monkeypatch.setenv("AI_R_HOME", str(tmp_path))
     path = tmp_path / ".codex/sessions/rollout-spawn.jsonl"
     path.parent.mkdir(parents=True)
-    rejection = "agent_name must use only lowercase letters, digits, and underscores"
     rows = [
         {"type": "function_call", "name": name, "call_id": key}
         for key, name in (("bad", "spawn_agent"), ("ok", "spawn_agent"), ("other", "exec_command"))
