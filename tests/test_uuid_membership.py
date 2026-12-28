@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import pytest
+from threading import Barrier
 from collections import OrderedDict
 
 from ai_r.events import _uuid_index, query
@@ -87,7 +89,6 @@ def test_short_codex_rollouts_probe_before_decoding(fake_codex_session, monkeypa
 def test_codex_parallel_probe_keeps_newest_copy_and_reports_failure(fake_codex_session, monkeypatch):
     from ai_r.parsers import codex
     from ai_r.parsers._history import read_checked
-    from threading import Barrier
 
     original = fake_codex_session.read_text()
     older = fake_codex_session.with_name("rollout-older.jsonl")
@@ -139,7 +140,6 @@ def test_codex_uuid_query_matches_direct_read_through_archive_changes(fake_codex
 
 
 def test_brain_probe_overlaps_reads_and_propagates_errors(fake_antigravity_brain_with_transcript, monkeypatch):
-    from threading import Barrier
     from ai_r.parsers import _uuid_probe
     from ai_r.parsers._history import mark_interrupted, read_checked
 
@@ -217,3 +217,60 @@ def test_companion_changes_canonical_duplicate_without_changing_transcripts(tmp_
         verify(True)
         marker.unlink()
         verify(False)
+
+
+def test_uuid_search_overlaps_event_reads_and_preserves_interruption(
+    fake_codex_session, fake_opencode_db, monkeypatch,
+):
+    import sqlite3
+    from contextlib import closing
+    from ai_r.parsers import codex, opencode
+    from ai_r.parsers._history import mark_interrupted, read_checked
+
+    needle = "6815af1f-6190-4cd3-8c09-7618581fd596"
+    fake_codex_session.write_text(fake_codex_session.read_text().replace("Done.", needle))
+    monkeypatch.setenv("OPENCODE_DB", str(fake_opencode_db))
+    with closing(sqlite3.connect(fake_opencode_db)) as db, db:
+        db.execute("UPDATE part SET data=? WHERE message_id='m-0'",
+                   ('{"type":"text","text":"' + needle + '"}',))
+    expected = query(text=needle, limit=0, scanned_sessions_out={})
+    assert {r["agent"] for r in expected} == {"codex", "opencode"}
+    monkeypatch.setattr(_common, "_msg_cache", OrderedDict())
+    monkeypatch.setattr(_common, "_msg_cache_bytes", 0)
+    barrier = Barrier(2, timeout=3)
+    for parser in (codex, opencode):
+        read = parser.read_resolved_messages
+
+        def together(session, read=read):
+            if session.uuid in ("test-codex-1", "test-oc-1"):
+                barrier.wait()
+            if session.agent.value == "CODEX":
+                mark_interrupted()
+            return read(session)
+
+        monkeypatch.setattr(parser, "read_resolved_messages", together)
+    assert read_checked(query, text=needle, limit=0) == (expected, True)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_uuid_search_reports_replaced_header_after_inventory(fake_codex_session, monkeypatch, direct):
+    from ai_r.parsers import codex
+    from ai_r.parsers._history import read_checked
+
+    needle = "6815af1f-6190-4cd3-8c09-7618581fd596"
+    original = fake_codex_session.read_text().replace("Done.", needle)
+    fake_codex_session.write_text(original)
+    other = fake_codex_session.with_name("rollout-kept.jsonl")
+    other.write_text(original.replace("test-codex-1", "kept"))
+    reader = codex.read_resolved_messages
+
+    def replace_header(session):
+        if session.uuid == "test-codex-1":
+            fake_codex_session.write_text(original.replace("test-codex-1", "new-id"))
+        return reader(session)
+
+    monkeypatch.setattr(codex, "read_resolved_messages", replace_header)
+    rows, interrupted = read_checked(query, text=needle, limit=0, scanned_sessions_out={} if direct else None)
+    assert interrupted and [row["session_id"] for row in rows] == ["kept"]
+    rows, interrupted = read_checked(query, text=needle, limit=0)
+    assert not interrupted and {row["session_id"] for row in rows} == {"kept", "new-id"}

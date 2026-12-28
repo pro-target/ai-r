@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable
 
 from ai_r.events._common import Event
 from ai_r.events._uuid_store import Store, digest
@@ -242,18 +242,25 @@ class SearchIndex:
                             needle=self.needle if self.scoped else None)
 
 
-def prepare_inventories(needle: str, parsers: Mapping[str, Any]) -> dict[str, tuple[SearchIndex, list[Session]]]:
-    """Overlap independent source checks while preserving event order in the caller."""
-    def read(agent: str) -> tuple[SearchIndex, list[Session]]:
-        index = SearchIndex(agent, parsers[agent], needle)
-        return index, index.sessions()
+def merge_search(
+    agents: list[str], scan: Callable[[str, dict[str, Any] | None], Iterable[Event]],
+    scanned: dict[str, Any] | None,
+) -> Iterable[Event]:
+    """Finish each source independently, including projection, before ordered merging."""
+    def read(agent: str) -> tuple[list[Event], bool, dict[str, Any] | None]:
+        inventory: dict[str, Any] | None = {} if scanned is not None else None
+        rows, interrupted = read_checked(lambda: list(scan(agent, inventory)))
+        return rows, interrupted, inventory
 
     # Start the largest independent scans together. Let short inventories
     # complete while the other workers are reading rollouts and database pages.
-    order = sorted(parsers, key=lambda agent: agent not in ("CODEX", "ZCODE"))
+    order = sorted(agents, key=lambda agent: agent not in ("CODEX", "ZCODE"))
     with ThreadPoolExecutor(max_workers=4) as pool:
-        inventories = dict(zip(order, pool.map(read, order)))
-    # Context variables are local to the inventory threads.
-    if any(not index.complete for index, _ in inventories.values()):
-        mark_interrupted()
-    return inventories
+        tasks = {agent: pool.submit(read, agent) for agent in order}
+        for agent in agents:
+            rows, interrupted, inventory = tasks.pop(agent).result()
+            if interrupted:
+                mark_interrupted()
+            if scanned is not None and inventory is not None:
+                scanned.update(inventory)
+            yield from rows

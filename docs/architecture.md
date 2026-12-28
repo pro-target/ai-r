@@ -574,8 +574,9 @@ events from their original sources. A damaged index is rebuilt. Each
 parser has its own extraction version, so a change in searchable fields
 can invalidate one agent's memberships independently.
 
-Unscoped UUID searches check inventories concurrently with up to four threads.
-Codex and ZCode start first. The event reader still emits the agents in their original order.
+Unscoped UUID searches check inventories and build matching events concurrently
+with up to four threads. Codex and ZCode start first. Each worker reports its
+own read interruptions. The reader merges the results in the original agent order.
 On a cold search, `parsers/_uuid_probe.py` checks UTF-8 bytes before decoding
 events. It keeps possible matches, including Unicode escapes for UUID
 characters, and checks overlapping windows in large files. Compressed
