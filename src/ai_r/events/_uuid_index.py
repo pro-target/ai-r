@@ -5,14 +5,16 @@ import re
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from threading import Lock
 from typing import Any, Callable, Iterable
 
+from ai_r._edit_scan import to_utc_aware
 from ai_r.events._common import Event
 from ai_r.events._uuid_store import Store, digest
-from ai_r.parsers import Session
-from ai_r.parsers._codex_files import RolloutFilter
-from ai_r.parsers._common import _cached_agent_sessions
+from ai_r.parsers import Message, Session
+from ai_r.parsers._codex_files import FileSignature, RolloutFilter
+from ai_r.parsers._common import _cached_agent_sessions, _is_valid_uuid
 from ai_r.parsers._history import mark_interrupted, read_checked, try_source_stamp
 from ai_r.parsers._uuid_probe import DatabaseFilter
 
@@ -42,6 +44,8 @@ class _Entry:
     needle: str
     hits: tuple[Event, ...]
     weight: int
+    date: datetime
+    summary: Session | None = None
 
 
 _lock = Lock()
@@ -67,14 +71,20 @@ def _remember(key: tuple, entry: _Entry) -> None:
 def matching_events(
     session: Session, needle: str, load: Callable[[], list[Event]],
     index: SearchIndex | None = None,
+    *, expected_stamp: tuple | None = None,
 ) -> Iterable[Event]:
     """Index only completed parses. Match bodies before preview and redaction."""
     stamp = try_source_stamp(session.path)
-    key = (session.agent, session.uuid, session.path, session.date, stamp)
+    if expected_stamp is not None and expected_stamp != stamp:
+        mark_interrupted()
+        return ()
+    # A Codex file generation fixes its summary date, even before decoding.
+    date = None if session.agent == "CODEX" else session.date
+    key = (session.agent, session.uuid, session.path, date, stamp)
     if stamp is not None:
         with _lock:
             cached = _entries.get(key)
-            if cached is not None:
+            if cached is not None and cached.date == session.date:
                 _entries.move_to_end(key)
                 if index is not None:
                     index.add(session, stamp, cached.ids)
@@ -101,7 +111,11 @@ def matching_events(
             hits.append(event)
             weight += 1024 + 4 * (len(text) + len(body) + len(str(event.refs)))
     if try_source_stamp(session.path) == stamp:
-        _remember(key, _Entry(frozenset(ids), needle, tuple(hits), weight + 128 * len(ids)))
+        summary = session if expected_stamp is not None else None
+        if summary is not None:
+            weight += 4 * len(repr(summary))
+        _remember(key, _Entry(frozenset(ids), needle, tuple(hits), weight + 128 * len(ids),
+                              session.date, summary))
         if index is not None:
             index.add(session, stamp, frozenset(ids))
     elif index is not None:
@@ -198,7 +212,8 @@ class SearchIndex:
             def skip(path: str, stamp: tuple, sid: str | None, raw_miss: bool) -> str | None:
                 key = digest((path, stamp))
                 record = store.records.get(key)
-                miss = store.records.get(digest((key, self.needle)))
+                miss_key = digest((key, self.needle))
+                miss = self.records.get(miss_key) or store.records.get(miss_key)
                 if miss is not None:
                     self._miss(key, miss[0])
                     return miss[0]
@@ -215,8 +230,26 @@ class SearchIndex:
                 self.records[key] = record
                 return record[0]
 
+            def reuse(path: str, stamp: FileSignature, sid: str) -> Session | None:
+                with _lock:
+                    cached = _entries.get(("CODEX", sid, path, None, (stamp, None)))
+                    if cached and cached.needle == self.needle:
+                        return cached.summary
+                return None
+
+            def stage(session: Session, stamp: FileSignature, messages: list[Message]) -> None:
+                from .model import _messages_to_events
+
+                if not _is_valid_uuid(session.uuid):
+                    mark_interrupted()
+                    return
+                matching_events(session, self.needle, lambda: _messages_to_events(
+                    messages, session_id=session.uuid, agent="codex",
+                    session_ts=to_utc_aware(session.date), session_path=session.path,
+                ), expected_stamp=(stamp, None))
+
             self.partial_inventory = True
-            rollout_filter = RolloutFilter(self.needle.encode(), skip)
+            rollout_filter = RolloutFilter(self.needle.encode(), skip, stage, reuse)
             sessions, interrupted = read_checked(self.parser.candidate_sessions, rollout_filter)
             self.complete = not interrupted
             return sessions

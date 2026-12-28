@@ -597,6 +597,14 @@ the normal 1 MiB chunks, limiting text decoding beyond the header. For
 rollouts of at least 4 KiB, the UUID
 probe checks the same bytes as the header reader and continues on the open
 stream. It retains 35 bytes across reads and opens each compressed miss once.
+For a large Codex candidate, the summary and message readers share one
+record stream. A completed projection can retain its summary and matching
+events in the bounded process cache. Reuse requires the same file generation,
+session ID and UUID query. Event reuse checks the summary date. A replacement
+during projection triggers a fresh summary read. A later change to a probed
+file, including a miss or an older copy, marks the scan interrupted and
+retries selection once. A second change resolves the affected session IDs
+again. Only the selected copy contributes events to the result.
 An interrupted probe keeps the candidate for canonical reading. Older
 compressed copies with an unverified tail still contribute read diagnostics. Codex
 validates changed files independently when the

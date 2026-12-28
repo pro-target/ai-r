@@ -4,19 +4,131 @@ from __future__ import annotations
 import stat
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ._history import file_stamp, mark_interrupted, read_checked
 from ._uuid_probe import Probe, _reader
+from .models import Message, Session
 
 FileSignature = tuple[int, int, int, int, int]
+Stage = Callable[[Session, FileSignature, list[Message]], None]
 
 
 @dataclass(frozen=True)
 class RolloutFilter:
     needle: bytes
     exclude: Callable[[str, FileSignature, str | None, bool], str | None]
+    stage: Stage | None = None
+    reuse: Callable[[str, FileSignature, str], Session | None] | None = None
+
+
+def interrupted(session: Session) -> bool:
+    return bool(session.completeness.get("issues", {}).get("unavailable"))
+
+
+def prefer(candidate: Session, previous: Session | None) -> bool:
+    if previous is None:
+        return True
+    if not interrupted(previous):
+        return False
+    if candidate.completeness.get("status") == "complete":
+        return True
+    return candidate.message_count > previous.message_count
+
+
+def copy_summary(session: Session) -> Session:
+    status = session.completeness
+    return replace(session, extra=session.extra.copy(),
+                   completeness={**status, "issues": status.get("issues", {}).copy()})
+
+
+def changed(stamps: dict[Path, tuple[FileSignature, str | None]]) -> list[Path]:
+    """Validate all probes, including misses and shadowed copies."""
+    result = []
+    for path, (stamp, _) in stamps.items():
+        try:
+            if file_stamp(path) == stamp:
+                continue
+        except OSError:
+            pass
+        result.append(path)
+    return result
+
+
+def refresh(
+    paths: list[Path], stamps: dict[Path, tuple[FileSignature, str | None]], chosen: dict[str, Session],
+    inventory: Callable[[Path, FileSignature], Session],
+    resolve: Callable[[str], Session],
+) -> None:
+    """After the retry, resolve only IDs affected by another replacement."""
+    affected = set()
+    for path in paths:
+        old = stamps[path][1]
+        if old is not None:
+            affected.add(old)
+        try:
+            affected.add(inventory(path, file_stamp(path)).uuid)
+        except OSError:
+            continue
+    for sid in affected:
+        try:
+            chosen[sid] = resolve(sid)
+        except (OSError, ValueError):
+            chosen.pop(sid, None)
+
+
+def select_rollouts(
+    roots: list[Path], skip: RolloutFilter | None,
+    header: Callable[[Path, FileSignature, Callable[[int], bytes] | None], str],
+    inventory: Callable[[Path, FileSignature], Session],
+    project: Callable[[Path, FileSignature, str, Stage], tuple[Session, FileSignature]],
+    resolve: Callable[[str], Session], *, retry: bool = True,
+) -> list[Session]:
+    """Resolve duplicate rollouts before excluding verified non-matches."""
+    chosen: dict[str, Session] = {}
+    stamps: dict[Path, tuple[FileSignature, str | None]] = {}
+    excluded: set[str] = set()
+    for path, stamp, sid, verified in probe_rollouts(discover_files(roots), skip, header):
+        stamps[path] = stamp, sid
+        try:
+            if sid is not None:
+                previous = chosen.get(sid)
+                resolved = sid in excluded or (previous is not None and not interrupted(previous))
+                if resolved:
+                    if not verified and path.suffix == ".zst":
+                        inventory(path, stamp)
+                    continue
+                if previous is None and verified:
+                    excluded.add(sid)
+                    continue
+            if skip and skip.stage and sid and not verified and stamp[2] >= 4096:
+                cached = skip.reuse(str(path), stamp, sid) if skip.reuse else None
+                if cached is None:
+                    candidate, stamp = project(path, stamp, sid, skip.stage)
+                else:
+                    candidate = cached
+            else:
+                candidate = inventory(path, stamp)
+        except OSError:
+            mark_interrupted()
+            continue
+        stamps[path] = stamp, candidate.uuid
+        if candidate.uuid not in excluded and prefer(candidate, chosen.get(candidate.uuid)):
+            chosen[candidate.uuid] = candidate
+    unstable = changed(stamps) if skip else []
+    if unstable:
+        mark_interrupted()
+        if retry:
+            return select_rollouts(roots, skip, header, inventory, project, resolve, retry=False)
+        refresh(unstable, stamps, chosen, inventory, resolve)
+    sessions = [copy_summary(session) for session in chosen.values()]
+    if unstable:
+        # A refreshed ID may have been inserted after another session with the same date.
+        order = {str(path): rank for rank, path in enumerate(discover_files(roots))}
+        sessions.sort(key=lambda session: order.get(session.path, len(order)))
+    sessions.sort(key=lambda s: s.date, reverse=True)
+    return sessions
 
 
 def discover_files(

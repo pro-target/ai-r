@@ -123,14 +123,14 @@ def test_uuid_cold_search_skips_large_rollout_but_preserves_other_queries(fake_c
     _common._msg_cache.clear()
     _common._agent_sessions_cache.clear()
     codex._cacheable_summary.cache_clear()
-    scan = codex._scan_file
+    scan = codex._session_records
     scanned = []
 
-    def trace(path):
+    def trace(path, *args, **kwargs):
         scanned.append(path)
-        return scan(path)
+        return scan(path, *args, **kwargs)
 
-    monkeypatch.setattr(codex, "_scan_file", trace)
+    monkeypatch.setattr(codex, "_session_records", trace)
     assert query(agent="codex", text=needle, limit=0) == reference
     assert scanned == [escaped]
     assert [r["session_id"] for r in query(agent="codex", text=other)] == ["test-codex-1"]
