@@ -70,6 +70,7 @@ def _repos(events: list[Row], project: str | None) -> Row:
 
 def _ask_pairs(messages: list[Any], sid: str, redact: bool, turns: list[Row]) -> list[Row]:
     calls: dict[str, Row] = {}
+    ambiguous: set[str] = set()
     unlinked = []
     answered = []
     linked_ids = set()
@@ -79,8 +80,14 @@ def _ask_pairs(messages: list[Any], sid: str, redact: bool, turns: list[Row]) ->
             if str(call.get("name", "")).rsplit(".", 1)[-1].lower() in _ASK:
                 item = {"tool_use_id": call.get("tool_use_id"), "message_index": index, "question_preview": str(call.get("input") or ""),
                         "_answer_text": None, "answer_key": None}
-                if call.get("tool_use_id"):
-                    calls[call["tool_use_id"]] = item
+                call_id = call.get("tool_use_id")
+                if call_id in calls:
+                    ambiguous.add(call_id)
+                    previous = calls.pop(call_id)
+                    if call_id not in linked_ids:
+                        unlinked.append(previous)
+                if call_id and call_id not in ambiguous:
+                    calls[call_id] = item
                 else:
                     unlinked.append(item)
         correlations: dict[tuple[str, str], deque[str]] = defaultdict(deque)
@@ -93,7 +100,9 @@ def _ask_pairs(messages: list[Any], sid: str, redact: bool, turns: list[Row]) ->
                     correlations[key].append(rid)
         for qa in msg.qa:
             candidates = correlations[(qa["question"], qa.get("answer", ""))]
-            call_id = candidates.popleft() if candidates else next(iter(ids)) if len(ids) == 1 else None
+            call_id = msg.extra.get("qa_tool_use_id")
+            if call_id not in calls:
+                call_id = candidates.popleft() if candidates else next(iter(ids)) if len(ids) == 1 else None
             if call_id:
                 linked_ids.add(call_id)
             answered.append({"message_index": calls[call_id]["message_index"] if call_id else index,

@@ -123,6 +123,10 @@ accepts one ID or a list. The CLI equivalent is
 `ai-r dossier ID [ID ...] --chain-hops 2 --budget-tokens 30000`.
 The JSON result includes user-turn IDs and previews, question/answer pairs,
 child sessions, edit roots, plans, a mention graph and proposed order.
+For Codex asynchronous forms, `ask_pairs` links the original call to the
+user reply. Each answered item has a `tool_use_id`, a question
+`message_index` and an `answer_message_index`. Acknowledgement alone, a
+partial reply or conflicting replies leave the call pending.
 Use `get_body` on the full event ID when `body_required` is true.
 The estimate uses four characters per token. Mandatory IDs can exceed the
 budget. Check `budget.over_budget`, `dossier_truncated`, `chain_truncated`

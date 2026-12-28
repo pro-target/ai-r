@@ -1379,3 +1379,8 @@ Run `ai-r dossier "$SESSION" --chain-hops 0 --budget-tokens 1`. Expect
 Retrieve one with `ai-r get-body "$EVENT_ID"`. With two session IDs and
 conflicting chronology, inspect `proposed_order.conflict` and the evidence
 before treating either as a continuation.
+
+For a Codex session containing an asynchronous form, run
+`ai-r dossier "$SESSION" --agent codex --chain-hops 0`. Check that the
+items in `ask_pairs` point to the original question and the actual reply.
+A form with only an acknowledgement has no `answer_message_index`.

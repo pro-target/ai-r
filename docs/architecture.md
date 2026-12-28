@@ -216,6 +216,12 @@ Inline selections and response annotations remain part of the original text
 for proof verification. Both Codex user record formats share the envelope
 parser. The quote preset retains individual comments and exposes the shared
 request separately with the same redaction and length cap as comments.
+The Codex parser uses `parsers/_codex_forms.py` to link asynchronous forms
+after mirror suppression. A matching acknowledgement and a unique subsequent
+user reply must agree on the call ID, every question position and title.
+The reply carries `qa` and its original call ID in `extra.qa_tool_use_id`.
+The dossier uses that ID to link the answer to the question. Proofs hash the
+original inline reply once. No synthetic message or decision is added.
 After compaction, Codex reconciles unique local `response_id` usage with
 `thread_token_usage` before replacing a short cumulative snapshot. Conflicts
 without corroboration fall back to a labeled estimate or unknown. Legacy
