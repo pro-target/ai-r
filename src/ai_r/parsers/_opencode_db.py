@@ -143,7 +143,7 @@ def verified_exclusions(
             excluded = skip.exclude(path, stamp, fingerprints, misses)
             remaining = ids - seen - excluded
             if remaining:
-                misses = _uuid_probe.database_misses(conn, remaining, skip.needle)
+                misses = _uuid_probe.database_misses(conn, remaining, skip.needle, path=path)
         else:
             fingerprints = database_fingerprints(conn, path, stamp, ids, namespace, reader)
     except sqlite3.Error:

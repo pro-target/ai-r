@@ -66,7 +66,7 @@ def source_stamp(path: str) -> tuple:
     return stamp, wal
 
 
-def sessions_scan_signature(roots: Sequence[str]) -> tuple | None:
+def sessions_scan_signature(roots: Sequence[str], *, skip_dirs: frozenset[str] = frozenset()) -> tuple | None:
     """Stat-only change signature for the file trees under ``roots``.
 
     Returns a hashable tuple of per-file path and source identity entries
@@ -87,6 +87,8 @@ def sessions_scan_signature(roots: Sequence[str]) -> tuple | None:
                 continue
             entries.append((root, "dir"))
             for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
+                if skip_dirs:
+                    dirnames[:] = [name for name in dirnames if name not in skip_dirs]
                 # Some parsers follow directory links. os.walk omits their
                 # descendants, so this tree cannot attest to a cache hit.
                 if any(os.path.islink(os.path.join(dirpath, name)) for name in dirnames):

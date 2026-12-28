@@ -1,11 +1,14 @@
 """Conservative UUID tests on original UTF-8 sources, before event decoding."""
 from __future__ import annotations
 
+import multiprocessing
+import os
 import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,7 +43,7 @@ def _reader(path: Path, compressed: bool) -> Iterator[Callable[[int], bytes]]:
             yield stream.read
 
 
-def possible_file(path: Path, needle: bytes, *, minimum: int = 256 * 1024) -> bool:
+def possible_file(path: Path, needle: bytes, *, minimum: int = 0) -> bool:
     """Read a bounded window, including matches across chunk boundaries."""
     from ._common import MAX_JSONL_TOTAL_BYTES
     from ._history import file_stamp
@@ -63,20 +66,47 @@ def possible_file(path: Path, needle: bytes, *, minimum: int = 256 * 1024) -> bo
     return (not compressed and size != before[2]) or file_stamp(path) != before
 
 
+def _filter_sources(paths: list[Path], check: Callable[[Path], bool]) -> list[Path]:
+    from ._history import mark_interrupted, read_checked
+
+    def probe(path: Path) -> tuple[bool, bool]:
+        return read_checked(check, path)
+
+    matches = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for path, (keep, interrupted) in zip(paths, pool.map(probe, paths), strict=True):
+            if interrupted:
+                mark_interrupted()
+            if keep:
+                matches.append(path)
+    return matches
+
+
 def claude_candidates(files: list[Path], needle: bytes) -> list[Path]:
     """Keep every copy of a duplicated stem for canonical resolution."""
     from ._history import mark_interrupted
 
     counts = Counter(path.stem for path in files)
-    candidates = []
-    for path in files:
+
+    def check(path: Path) -> bool:
         try:
-            if counts[path.stem] > 1 or possible_file(path, needle, minimum=0):
-                candidates.append(path)
+            return counts[path.stem] > 1 or possible_file(path, needle)
         except OSError:
             mark_interrupted()
-            candidates.append(path)
-    return candidates
+            return True
+
+    return _filter_sources(files, check)
+
+
+def brain_candidates(brains: list[Path], needle: bytes, transcripts: tuple[str, ...]) -> set[str]:
+    # Let canonical selection read duplicates in rank order. Lower-ranked
+    # copies must not report failures when the first copy is usable.
+    counts = Counter(p.name for p in brains)
+
+    def check(path: Path) -> bool:
+        return counts[path.name] > 1 or possible_brain(path, needle, transcripts)
+
+    return {p.name for p in _filter_sources(brains, check)}
 
 
 def possible_brain(brain: Path, needle: bytes, transcripts: tuple[str, ...]) -> bool:
@@ -84,7 +114,7 @@ def possible_brain(brain: Path, needle: bytes, transcripts: tuple[str, ...]) -> 
 
     for name in transcripts:
         try:
-            if possible_file(brain / name, needle, minimum=0):
+            if possible_file(brain / name, needle):
                 return True
         except FileNotFoundError:
             continue
@@ -98,6 +128,17 @@ def possible_brain(brain: Path, needle: bytes, transcripts: tuple[str, ...]) -> 
     except (OSError, UnicodeError):
         mark_interrupted()
         return True
+
+
+def claude_signature(roots: list[str]) -> tuple | None:
+    from ._history import sessions_scan_signature
+    from .claude import _CLAUDE_SKIP_DIRS
+
+    projects = sessions_scan_signature(roots[:1], skip_dirs=_CLAUDE_SKIP_DIRS)
+    desktop = sessions_scan_signature(roots[1:])
+    if projects is None or desktop is None:
+        return None
+    return projects + desktop
 
 
 def brain_signature(roots: list[str]) -> tuple | None:
@@ -139,7 +180,63 @@ def brain_signature(roots: list[str]) -> tuple | None:
     return tuple(entries)
 
 
-def database_misses(conn: sqlite3.Connection, ids: set[str], needle: bytes) -> set[str]:
+def _probe_range(task: tuple[str, tuple[str, int, int], bytes]) -> set[str]:
+    from ._zcode_inventory import _MMAP_BYTES
+    from ._opencode_db import _sqlite_text
+
+    path, (table, start, end), needle = task
+    owner = "session_id" if table == "message" else "message_id"
+    sql = (f"SELECT {owner}, CAST(data AS BLOB), typeof(data)='text' AND json_valid(data) "
+           f"FROM {table} WHERE rowid BETWEEN ? AND ?")
+    with closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        db.text_factory = _sqlite_text
+        db.execute(f"PRAGMA mmap_size={_MMAP_BYTES}")
+        return {key for key, raw, valid in db.execute(sql, (start, end))
+                if possible_row(raw, valid, needle)}
+
+
+def probe_ranges(conn: sqlite3.Connection, path: str, ids: set[str], needle: bytes) -> set[str] | None:
+    """Return possible owners. None delegates the entire check to the serial probe."""
+    from ._zcode_inventory import WORKERS, _has_message_key, _hash_ranges, _read_ahead
+
+    if conn.in_transaction or WORKERS < 2 or multiprocessing.current_process().daemon:
+        return None
+    if not _has_message_key(conn.cursor()):
+        return None
+    for table, key in (("message", "id"), ("part", "message_id")):
+        columns = conn.execute(f"PRAGMA table_info({table})")
+        if not any(row[1] == key and row[2].upper() == "TEXT" for row in columns):
+            return None
+        schema = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
+        if not schema or "COLLATE" in schema[0].upper():
+            return None
+    jobs = _hash_ranges(conn)
+    if not jobs or len(jobs) < 2:
+        return None
+    possible: set[str] = set()
+    try:
+        with ProcessPoolExecutor(max_workers=min(8, WORKERS, len(jobs)),
+                                 mp_context=multiprocessing.get_context("spawn")) as pool:
+            results = pool.map(_probe_range, ((path, job, needle) for job in jobs))
+            with closing(_read_ahead(path, os.stat(path).st_size, len(jobs))) as hints:
+                next(hints, None)
+                for (table, _, _), keys in zip(jobs, results, strict=True):
+                    if table == "message":
+                        possible.update(keys)
+                    else:
+                        for mid in keys:
+                            if not isinstance(mid, str):
+                                return None
+                            row = conn.execute("SELECT session_id FROM message WHERE id=?", (mid,)).fetchone()
+                            if row:
+                                possible.add(row[0])
+                    next(hints, None)
+    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+        return None
+    return ids & possible
+
+
+def database_misses(conn: sqlite3.Connection, ids: set[str], needle: bytes, *, path: str = "") -> set[str]:
     """Check all payload sources, including v2 inline content and legacy tails.
 
     Follow the message owner for legacy parts. Unreadable or ambiguous rows
@@ -154,13 +251,19 @@ def database_misses(conn: sqlite3.Connection, ids: set[str], needle: bytes) -> s
     tables = {row[0].lower(): row[1] for row in conn.execute(
         "SELECT name,type FROM sqlite_master WHERE type IN ('table','view')"
     )}
+    misses = ids.copy()
+    if path and tables.get("message") == tables.get("part") == "table":
+        candidates = probe_ranges(conn, path, ids, needle)
+        if candidates is not None:
+            misses.difference_update(candidates)
+            tables.pop("message")
+            tables.pop("part")
     sources = {
         "message": ("session_id", "message NOT INDEXED"),
         "part": ("m.session_id", "part AS p NOT INDEXED JOIN message m ON p.message_id=m.id"),
         "session_message": ("session_id", "session_message NOT INDEXED"),
         "session_part": ("session_id", "session_part NOT INDEXED"),
     }
-    misses = ids.copy()
     for name, (owner, source) in sources.items():
         if name not in tables:
             continue
@@ -170,9 +273,13 @@ def database_misses(conn: sqlite3.Connection, ids: set[str], needle: bytes) -> s
         sql = (f"SELECT {owner}, CAST({data} AS BLOB), "
                f"typeof({data})='text' AND json_valid({data}) FROM {source}")
         for sid, raw, valid in conn.execute(sql):
-            if sid in misses and (not valid or possible(raw, needle) or _uncertain(raw)):
+            if sid in misses and possible_row(raw, valid, needle):
                 misses.remove(sid)
     return misses
+
+
+def possible_row(raw: bytes, valid: bool, needle: bytes) -> bool:
+    return not valid or possible(raw, needle) or _uncertain(raw)
 
 
 def _uncertain(raw: bytes) -> bool:

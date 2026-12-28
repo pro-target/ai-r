@@ -108,7 +108,7 @@ def iter_jsonl_records(
             pending = ""
             over_long = False  # current physical line already exceeded cap
             # A UUID lookup needs only the initial header in most rollouts.
-            read_size = 8192 if path.name.endswith(".jsonl.zst") else 1024 * 1024
+            read_size = 8192
             while True:
                 chunk = read(min(read_size, remaining + 1))
                 read_size = 1024 * 1024

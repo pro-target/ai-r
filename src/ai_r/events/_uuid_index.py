@@ -209,7 +209,7 @@ class SearchIndex:
                     if sid is None:
                         return None
                     try:
-                        if possible_file(Path(path), self.needle.encode()):
+                        if possible_file(Path(path), self.needle.encode(), minimum=4096):
                             return None
                     except OSError:
                         mark_interrupted()
@@ -248,8 +248,11 @@ def prepare_inventories(needle: str, parsers: Mapping[str, Any]) -> dict[str, tu
         index = SearchIndex(agent, parsers[agent], needle)
         return index, index.sessions()
 
+    # Start the largest independent scans together. Let short inventories
+    # complete while the other workers are reading rollouts and database pages.
+    order = sorted(parsers, key=lambda agent: agent not in ("CODEX", "ZCODE"))
     with ThreadPoolExecutor(max_workers=4) as pool:
-        inventories = dict(zip(parsers, pool.map(read, parsers)))
+        inventories = dict(zip(order, pool.map(read, order)))
     # Context variables are local to the inventory threads.
     if any(not index.complete for index, _ in inventories.values()):
         mark_interrupted()

@@ -575,20 +575,31 @@ parser has its own extraction version, so a change in searchable fields
 can invalidate one agent's memberships independently.
 
 Unscoped UUID searches check inventories concurrently with up to four threads.
-The event reader still emits the agents in their original order.
+Codex and ZCode start first. The event reader still emits the agents in their original order.
 On a cold search, `parsers/_uuid_probe.py` checks UTF-8 bytes before decoding
 events. It keeps possible matches, including Unicode escapes for UUID
 characters, and checks overlapping windows in large files. Compressed
 rollouts are read through the Zstandard decoder. A negative check is valid
 only for this UUID and the verified source generation. A different UUID
 can still find events in the same file. The normal parser confirms every hit.
+Claude and Antigravity probe files in parallel and propagate interrupted reads.
 Claude keeps duplicate stems for canonical selection. Antigravity checks all
 transcript copies and the external implementation plan before excluding a brain.
 Codex skips unchanged non-matches by file fingerprint before reading the
-header. It validates changed files independently when the active rollout grows.
+header. Up to six threads probe files concurrently, with duplicate selection
+in discovery order. Codex starts header reads at 8 KiB and probes rollouts of at least 4 KiB
+before building summaries. It validates changed files independently when the
+active rollout grows. Claude excludes the same auxiliary directories from
+UUID signatures as from discovery. Antigravity builds metadata indexes only
+for roots with candidates.
 For databases of at least 32 MiB, OpenCode and ZCode check message and part
 payloads by owner, including both OpenCode layouts. A change to the database
 or its WAL triggers a new check. Unreadable rows remain eligible for parsing.
+For standard rowid tables, read-only workers probe disjoint message and part
+ranges. The parent resolves candidate parts through their message IDs and
+checks the database and WAL generation before accepting exclusions. Unsupported
+schemas and failed workers use a complete serial check. OpenCode checks its
+additional tables separately.
 Smaller databases use separate fingerprint maps per database in the
 private index directory. A matching database and WAL generation permits
 reuse. After a write, the reader hashes the source rows for each session,

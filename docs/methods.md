@@ -371,9 +371,12 @@ Exit **0** means no matches in a completed scan, **1** means findings, and **2**
 For an unscoped full UUID in `query(text=...)`, the first search builds a local
 index of identifiers and source fingerprints. Later processes can skip verified
 non-matches. The first search can exclude files and large SQLite sessions
-before event decoding. A negative check applies only to the requested UUID
+before event decoding. Large standard SQLite tables can be checked in parallel
+by row range. A negative check applies only to the requested UUID
 and the verified source version. Changes to the database or its WAL trigger
-rechecking. See [UUID text searches](architecture.md#uuid-text-searches).
+rechecking. In Python scripts, put the query under `if __name__ == "__main__"`
+so spawned workers do not repeat top-level actions. See
+[UUID text searches](architecture.md#uuid-text-searches).
 
 ## Empty results & session lookup
 

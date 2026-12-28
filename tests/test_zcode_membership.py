@@ -58,6 +58,39 @@ def test_large_db_candidates_follow_owner_and_retry_damage(
                 assert read_checked(query, agent=agent, text=_NEEDLE) == ([], True)
 
 
+def test_range_probe_retains_message_owner_and_damaged_rows(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _uuid_probe, _zcode_inventory as inventory
+
+    monkeypatch.setattr(inventory, "_FINGERPRINT_ROWS", 1)
+    monkeypatch.setattr(inventory, "WORKERS", 2)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("UPDATE part SET session_id='wrong',data=? WHERE message_id='zc-m-0'",
+                   (json.dumps({"type": "text", "text": _NEEDLE.upper()}),))
+        db.execute("UPDATE message SET data='{' WHERE session_id='sess_test-zc-2-sub'")
+        db.commit()
+        ids = {row[0] for row in db.execute("SELECT id FROM session")}
+        assert _uuid_probe.probe_ranges(db, str(fake_zcode_db), ids, _NEEDLE.encode()) == {
+            "sess_test-zc-1", "sess_test-zc-2-sub",
+        }
+
+
+def test_invalid_message_id_preserves_damage_diagnostics(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _uuid_probe, _zcode_inventory
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
+    monkeypatch.setattr(_zcode_inventory, "_FINGERPRINT_ROWS", 1)
+    monkeypatch.setattr(_zcode_inventory, "WORKERS", 2)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("UPDATE message SET id=CAST(x'FF' AS TEXT) WHERE id='zc-m-0'")
+        db.execute("UPDATE part SET message_id=CAST(x'FF' AS TEXT),data='{' WHERE message_id='zc-m-0'")
+    expected = read_checked(query, agent="zcode", text=_NEEDLE, scanned_sessions_out={})
+    assert expected == ([], True)
+    for _ in range(2):
+        _restart(monkeypatch)
+        assert read_checked(query, agent="zcode", text=_NEEDLE) == expected
+
+
 def test_large_zcode_missing_part_column_reports_interruption(fake_zcode_db, monkeypatch):
     from ai_r.parsers import _uuid_probe
     from ai_r.parsers._history import read_checked

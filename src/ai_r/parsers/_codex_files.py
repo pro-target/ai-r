@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from ._history import mark_interrupted
+from ._history import file_stamp, mark_interrupted, read_checked
+
+FileSignature = tuple[int, int, int, int, int]
+Skip = Callable[[str, FileSignature, str | None], str | None]
 
 
 def discover_files(
@@ -33,3 +37,38 @@ def discover_files(
             files.append((-info.st_mtime_ns, p.suffix == ".zst", p))
     # Equal timestamps are common when a compressor preserves the original mtime.
     return [p for _, _, p in sorted(files)]
+
+
+def probe_rollouts(
+    paths: list[Path], skip: Skip | None, header: Callable[[Path, FileSignature], str],
+) -> Iterator[tuple[Path, FileSignature, str | None, bool]]:
+    """Overlap file reads, but resolve competing copies in discovery order."""
+    def probe(path: Path) -> tuple[Path, FileSignature, str | None, bool]:
+        stamp = file_stamp(path)
+        if skip is None:
+            return path, stamp, None, False
+        cached = skip(str(path), stamp, None)
+        if cached is not None:
+            return path, stamp, cached, True
+        sid = header(path, stamp)
+        return path, stamp, sid, skip(str(path), stamp, sid) is not None
+
+    def checked(path: Path) -> tuple[tuple[Path, FileSignature, str | None, bool] | None, bool]:
+        try:
+            return read_checked(probe, path)
+        except OSError:
+            return None, True
+
+    if skip is None:
+        for path in paths:
+            try:
+                yield probe(path)
+            except OSError:
+                mark_interrupted()
+        return
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for result, interrupted in pool.map(checked, paths):
+            if interrupted:
+                mark_interrupted()
+            if result is not None:
+                yield result

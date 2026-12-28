@@ -62,6 +62,53 @@ def test_antigravity_rebuilds_membership_after_parser_upgrade(
     assert query(agent="antigravity", text=_NEEDLE) == expected
 
 
+def test_short_codex_rollouts_probe_before_decoding(fake_codex_session, monkeypatch):
+    from ai_r.parsers import codex
+
+    original = fake_codex_session.read_text()
+    fake_codex_session.write_text(original.replace("Done.", "x" * 8192))
+    other = fake_codex_session.with_name("rollout-other.jsonl")
+    other.write_text(original.replace("test-codex-1", "other").replace("Done.", _NEEDLE))
+    expected = query(agent="codex", text=_NEEDLE, scanned_sessions_out={})
+    assert [row["session_id"] for row in expected] == ["other"]
+    codex._cacheable_summary.cache_clear()
+    scan = codex._scan_file
+    scanned = []
+
+    def trace(path):
+        scanned.append(path)
+        return scan(path)
+
+    monkeypatch.setattr(codex, "_scan_file", trace)
+    assert query(agent="codex", text=_NEEDLE) == expected
+    assert scanned == [other]
+
+
+def test_codex_parallel_probe_keeps_newest_copy_and_reports_failure(fake_codex_session, monkeypatch):
+    from ai_r.parsers import codex
+    from ai_r.parsers._history import read_checked
+    from threading import Barrier
+
+    original = fake_codex_session.read_text()
+    older = fake_codex_session.with_name("rollout-older.jsonl")
+    older.write_text(original.replace("Done.", _NEEDLE))
+    fake_codex_session.write_text(original.replace("Done.", "x" * 8192))
+    barrier = Barrier(2, timeout=3)
+    header = codex._header_uuid
+
+    def parallel(path, stamp):
+        barrier.wait()
+        return header(path, stamp)
+
+    monkeypatch.setattr(codex, "_header_uuid", parallel)
+    assert read_checked(query, agent="codex", text=_NEEDLE) == ([], False)
+    monkeypatch.setattr(codex, "_header_uuid", lambda path, stamp: header(path, stamp)
+                        if path == older else (_ for _ in ()).throw(OSError()))
+    fake_codex_session.write_text(original + "\n")
+    rows, interrupted = read_checked(query, agent="codex", text=_NEEDLE)
+    assert interrupted and len(rows) == 1
+
+
 def test_codex_uuid_query_matches_direct_read_through_archive_changes(fake_codex_session):
     path = fake_codex_session
     original = path.read_text()
@@ -89,6 +136,39 @@ def test_codex_uuid_query_matches_direct_read_through_archive_changes(fake_codex
     compare(["replacement"])
     path.unlink()
     compare([])
+
+
+def test_brain_probe_overlaps_reads_and_propagates_errors(fake_antigravity_brain_with_transcript, monkeypatch):
+    from threading import Barrier
+    from ai_r.parsers import _uuid_probe
+    from ai_r.parsers._history import mark_interrupted, read_checked
+
+    brain = fake_antigravity_brain_with_transcript
+    (brain.parent / "other").mkdir()
+    barrier = Barrier(2, timeout=3)
+
+    def check(path, needle, transcripts):
+        barrier.wait()
+        if path == brain:
+            mark_interrupted()
+        return False
+
+    monkeypatch.setattr(_uuid_probe, "possible_brain", check)
+    assert read_checked(query, agent="antigravity", text=_NEEDLE) == ([], True)
+
+
+def test_unused_duplicate_plan_does_not_interrupt_search(fake_antigravity_brain_with_transcript):
+    from ai_r.parsers._history import read_checked
+
+    brain = fake_antigravity_brain_with_transcript
+    transcript = brain / ".system_generated/logs/transcript_full.jsonl"
+    transcript.write_text(transcript.read_text().replace("Set up the lab", _NEEDLE))
+    copy = brain.parents[2] / "antigravity-backup" / "brain" / brain.name
+    copy.mkdir(parents=True)
+    (copy / "implementation_plan.md").write_bytes(b"\xff")
+    expected = read_checked(query, agent="antigravity", text=_NEEDLE, scanned_sessions_out={})
+    assert len(expected[0]) == 1 and not expected[1]
+    assert read_checked(query, agent="antigravity", text=_NEEDLE) == expected
 
 
 def test_duplicate_brains_without_transcripts_follow_markdown_edits(tmp_sessions_dir):

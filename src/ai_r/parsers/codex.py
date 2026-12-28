@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
 from ._codex_content import _codex_message_text, _codex_user_refs, _extract_text_from_parts, agent_message
-from ._codex_files import discover_files
+from ._codex_files import discover_files, probe_rollouts
 from ._codex_forms import link_async_forms
 from ._codex_selection import _selection_metadata
 from ._common import (
@@ -326,19 +326,13 @@ def candidate_sessions(
     roots = _resolve_base_dir(base_dir)
     chosen: dict[str, Session] = {}
     excluded: set[str] = set()
-    for path in discover_files(roots):
+    for path, stamp, sid, verified in probe_rollouts(discover_files(roots), skip, _header_uuid):
         try:
-            stamp = file_stamp(path)
-            if skip is not None:
-                verified = skip(str(path), stamp, None)
-                if verified is not None and verified not in chosen:
-                    excluded.add(verified)
-                    continue
-                sid = verified or _header_uuid(path, stamp)
+            if sid is not None:
                 previous = chosen.get(sid)
                 if sid in excluded or (previous is not None and not _interrupted(previous)):
                     continue
-                if previous is None and skip(str(path), stamp, sid) is not None:
+                if previous is None and verified:
                     excluded.add(sid)
                     continue
             candidate = _inventory_summary(path, stamp)

@@ -98,6 +98,9 @@ and an external plan. Add and remove a mention in one OpenCode message part
 without changing the session timestamp. Repeat the query in a new process
 after each write and once without changes. Search for a second UUID in a file
 excluded by the first query. Check the interruption flag on a damaged row.
+For a large SQLite source, place the match and a damaged row in different
+ranges. Verify that a part with a conflicting session ID follows the owner
+of its message. Compare the result with the serial check.
 
 For Codex, compare an ordinary assistant turn with an agent message carrying
 the same visible text, sender, recipient and an encrypted part. Run

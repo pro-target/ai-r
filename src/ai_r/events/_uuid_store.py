@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from ai_r._local_index import digest, load_index, save_index, uuid_index_dir
 from ai_r.parsers._history import sessions_scan_signature
-from ai_r.parsers._uuid_probe import brain_signature
+from ai_r.parsers._uuid_probe import brain_signature, claude_signature
 
 # Bump an agent's version when its searchable event text or body changes.
 # Antigravity v2 includes HTTP 429 notices previously omitted from events.
@@ -17,7 +17,9 @@ class Store:
     def __init__(self, agent: str, roots: list[str]) -> None:
         self.roots = roots
         self.path = uuid_index_dir() / (digest((agent, roots, _VERSIONS.get(agent, 1))) + ".json")
-        self._signature = brain_signature if agent == "ANTIGRAVITY" else sessions_scan_signature
+        self._signature = {"ANTIGRAVITY": brain_signature, "CLAUDE": claude_signature}.get(
+            agent, sessions_scan_signature
+        )
         self.signature = self._signature(roots)
         self.version = ""
         self.records: dict[str, tuple[str, frozenset[str]]] = {}
