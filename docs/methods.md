@@ -378,6 +378,11 @@ rechecking. In Python scripts, put the query under `if __name__ == "__main__"`
 so spawned workers do not repeat top-level actions. See
 [UUID text searches](architecture.md#uuid-text-searches).
 
+An interrupted read adds `"interrupted": true` to the MCP and CLI JSON
+responses of `query`, even when some events are available. The text CLI
+warns on stderr. Retry on stable sources before relying on completeness.
+The field is absent when no interruption was detected.
+
 ## Empty results & session lookup
 
 **Empty-result diagnostics (a zero-result response explains itself, never a bare empty list):** when a scanning method — `query`, `search_sessions`, `find_tool_calls`, `find_file_edits`, `list_sessions` — matches nothing, the response carries a `diagnostics` object next to the empty list/count. Shape: `scanned` (one entry per scanned agent — `sessions` count, `date_min`/`date_max`, `source_found`, plus a per-agent `hint` such as `source not found: ~/.pi/agent/sessions` or `source present but contains no sessions`), `corpus` (total sessions + overall date bounds), `filters` (echo of the active filters), `hints` (cause candidates: a `since`/`until` bound that excludes the entire corpus is called out explicitly — e.g. `since='2030-01-01' is after the newest session (…) — the date filter excludes the entire corpus`; otherwise the remaining filters are named, or the result is declared a genuine no-match). Diagnostics are computed only on the empty path — a non-empty response never carries (or pays for) them — and never crash the response (an unreadable source degrades to a per-agent hint).

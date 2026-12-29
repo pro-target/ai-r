@@ -6,7 +6,38 @@ import pytest
 
 from ai_r.events import query
 from ai_r.parsers import codex
-from ai_r.parsers import _uuid_probe
+from ai_r.parsers import _codex_files, _uuid_probe
+
+
+@pytest.mark.parametrize("interface", ["mcp", "cli"])
+@pytest.mark.parametrize("matches", [True, False])
+def test_public_query_reports_changed_rollout(fake_codex_session, monkeypatch, capsys, interface, matches):
+    from ai_r import cli, mcp_server
+
+    needle = "2e85104e-d387-44b8-ad06-5a431baa79c1"
+    text = fake_codex_session.read_text().replace("Done.", "x" * 8192 + (needle if matches else ""))
+    fake_codex_session.write_text(text)
+    check = _codex_files.changed
+
+    def append_once(stamps):
+        monkeypatch.setattr(_codex_files, "changed", check)
+        with fake_codex_session.open("a") as stream:
+            stream.write("\n")
+        return check(stamps)
+
+    def search():
+        if interface == "mcp":
+            return mcp_server.query(agent="codex", text=needle, limit=0)
+        assert cli.main(["query", "--agent", "codex", "--text", needle, "--limit", "0", "--json"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    monkeypatch.setattr(_codex_files, "changed", append_once)
+    changed = search()
+    stable = search()
+    assert changed["interrupted"] is True
+    assert "interrupted" not in stable
+    assert changed["events"] == stable["events"]
+    assert changed["count"] == stable["count"] == int(matches)
 
 
 def test_large_candidate_reads_summary_and_messages_once(fake_codex_session, monkeypatch):

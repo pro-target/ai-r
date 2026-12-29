@@ -151,3 +151,56 @@ def _redact_user_ref_target(
         payload["target"] = new_val
         if redactions_out is not None:
             merge_redaction_counts(redactions_out, counts)
+
+
+# Reference-by-default boundary (scenario QRY-1): the ``query`` MCP wrapper
+# cuts every emitted event ``text`` to this many characters — the full body
+# stays on-demand via ``get_body``.
+_EVENT_TEXT_PREVIEW_CHARS = 160
+
+# Attached to every truncated preview so a consumer agent can never mistake
+# the cut for "the transcript has no more text" — the full body is always
+# one get_body(id) away.
+_TEXT_NOTE = "preview only; full body via get_body(id)"
+
+
+def _preview_event_texts(
+    events: List[dict[str, Any]],
+    max_chars: int = _EVENT_TEXT_PREVIEW_CHARS,
+) -> None:
+    """Cut each event's ``text`` to a preview, in place (QRY-1 contract).
+
+    Output-boundary projection ONLY: the core (:mod:`ai_r.events.query`) and
+    every in-process consumer of full event text (``plan`` / ``diff`` /
+    ``session_stats`` / ``session_diff`` / ``find_*``) keep seeing the full
+    text — this runs on the MCP wrapper's already-materialized row dicts.
+    It also runs AFTER emission-time redaction (the core redacts before
+    returning), so a secret at the head of a long body is masked in the
+    preview too.  A real cut is marked with a trailing ``…``,
+    ``text_truncated: true`` AND a ``text_note`` pointing at the retrieval
+    path (a consumer must never read the cut as "no more text exists");
+    shorter texts are left untouched (no flag, no note).
+    ``id`` / ``refs`` / ``sha256`` are never modified, so ``get_body(id)``
+    still resolves the full body.
+    """
+    for ev in events:
+        text = ev.get("text")
+        if isinstance(text, str) and len(text) > max_chars:
+            ev["text"] = text[:max_chars] + "…"
+            ev["text_truncated"] = True
+            ev["text_note"] = _TEXT_NOTE
+
+
+def query_response(
+    events: List[dict[str, Any]], interrupted: bool, *, preview: bool
+) -> dict[str, Any]:
+    """Share read status across interfaces. Only MCP shortens event text."""
+    result: dict[str, Any] = {"events": events, "count": len(events)}
+    if interrupted:
+        result["interrupted"] = True
+    if preview:
+        _preview_event_texts(events)
+        truncated = sum(1 for event in events if event.get("text_truncated") is True)
+        if truncated:
+            result["previews_truncated"] = truncated
+    return result
