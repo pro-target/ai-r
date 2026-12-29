@@ -395,6 +395,9 @@ def test_uuid_search_reports_replaced_header_after_inventory(fake_codex_session,
 
     monkeypatch.setattr(codex, "read_resolved_messages", replace_header)
     rows, interrupted = read_checked(query, text=needle, limit=0, scanned_sessions_out={} if direct else None)
-    assert interrupted and [row["session_id"] for row in rows] == ["kept"]
+    assert interrupted
+    # The indexed search rechecks the changed source before emitting events.
+    expected = ["kept"] if direct else ["new-id", "kept"]
+    assert [row["session_id"] for row in rows] == expected
     rows, interrupted = read_checked(query, text=needle, limit=0)
     assert not interrupted and {row["session_id"] for row in rows} == {"kept", "new-id"}

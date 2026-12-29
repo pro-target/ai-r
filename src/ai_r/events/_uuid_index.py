@@ -6,6 +6,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Iterable
 
@@ -13,7 +14,7 @@ from ai_r._edit_scan import to_utc_aware
 from ai_r.events._common import Event
 from ai_r.events._uuid_store import Store, digest
 from ai_r.parsers import Message, Session
-from ai_r.parsers._codex_files import FileSignature, RolloutFilter
+from ai_r.parsers._codex_files import FileSignature, ProbeResult, RolloutFilter
 from ai_r.parsers._common import _cached_agent_sessions, _is_valid_uuid
 from ai_r.parsers._history import mark_interrupted, read_checked, try_source_stamp
 from ai_r.parsers._uuid_probe import DatabaseFilter
@@ -118,8 +119,10 @@ def matching_events(
                               session.date, summary))
         if index is not None:
             index.add(session, stamp, frozenset(ids))
-    elif index is not None:
-        index.complete = False
+    else:
+        mark_interrupted()
+        if index is not None:
+            index.complete = False
     return hits
 
 
@@ -133,6 +136,7 @@ class SearchIndex:
         self.store = Store(agent, parser.source_roots())
         self.records: dict[str, tuple[str, frozenset[str]]] = {}
         self.db_keys: dict[tuple[str, str], tuple[tuple, str]] = {}
+        self.probes: dict[Path, ProbeResult] = {}
         self.complete = True
         self.partial_inventory = False
         self.scoped = False
@@ -249,7 +253,7 @@ class SearchIndex:
                 ), expected_stamp=(stamp, None))
 
             self.partial_inventory = True
-            rollout_filter = RolloutFilter(self.needle.encode(), skip, stage, reuse)
+            rollout_filter = RolloutFilter(self.needle.encode(), skip, stage, reuse, self.probes)
             sessions, interrupted = read_checked(self.parser.candidate_sessions, rollout_filter)
             self.complete = not interrupted
             return sessions
@@ -262,11 +266,14 @@ class SearchIndex:
         self.complete = not interrupted
         return sessions
 
-    def finish(self) -> None:
+    def finish(self) -> bool:
         incremental = self.agent in ("CODEX", "OPENCODE", "ZCODE")
         if self.complete or incremental:
-            self.store.save(self.records, incremental=incremental, complete=self.complete,
-                            needle=self.needle if self.scoped else None)
+            if self.store.save(self.records, incremental=incremental, complete=self.complete,
+                               needle=self.needle if self.scoped else None):
+                mark_interrupted()
+                return True
+        return False
 
 
 def merge_search(

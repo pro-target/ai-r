@@ -47,15 +47,18 @@ class Store:
     def save(
         self, records: dict[str, tuple[str, frozenset[str]]], *, incremental: bool, complete: bool,
         needle: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Check the generation even when the results cannot certify a full index."""
         if self.signature is None:
-            return
+            return False
         generation = digest((self.signature, needle)) if needle else digest(self.signature)
-        if self.version == generation and records == self.records:
-            return
-        stable = complete and self._signature(self.roots) == self.signature
+        changed = self._signature(self.roots) != self.signature
+        stable = complete and not changed
+        if stable and self.version == generation and records == self.records:
+            return False
         if not stable and not incremental:
-            return
+            return changed
         version = generation if stable else ""
         rows = [[key, sid, sorted(ids)] for key, (sid, ids) in records.items()]
         save_index(self.path, [version, rows])
+        return changed
