@@ -1145,62 +1145,84 @@ def iter_events(
                 project_dir=project_dir,
             )
             continue
-        agent_lc = agent_name.value.lower()
-        index = None
-        if index_needle:
+        index: SearchIndex | None = None
+        if index_needle and agent_name.value == "CODEX":
+            # Hold only matching events until the final generation check.
+            # A newer rollout can supersede a copy already projected.
             index = SearchIndex(agent_name.value, parser, index_needle)
-            sessions = index.sessions()
-        else:
-            sessions = _cached_agent_sessions(agent_name.value, parser)
-        if scanned_sessions_out is not None and not (index and index.partial_inventory):
-            scanned_sessions_out[agent_lc] = sessions
-        # ``parent`` subtree closure is per-agent (parent_uuid never crosses
-        # agents), computed once from this agent's session list.
-        parent_subtree = (
-            _descendant_uuids(sessions, parent) if parent is not None else None
-        )
-        multiplicity = Counter(s.uuid for s in sessions)
-        for sess in sessions:
-            if multiplicity[sess.uuid] > 1:
-                try:
-                    canonical = parser.read_session(sess.uuid)
-                except (FileNotFoundError, ValueError, OSError):
-                    continue
-                if canonical.path != sess.path:
-                    continue
-            if wanted_sessions is not None and sess.uuid not in wanted_sessions:
-                continue
-            if parent_subtree is not None and sess.uuid not in parent_subtree:
-                continue
-            if not noise_allows(sess, noise):
-                continue
-            if project_dir is not None and not project_dir_matches(
-                getattr(sess, "project_dir", None), project_dir
-            ):
-                continue
-
-            def load_events() -> list[Event]:
-                messages = cached_read_messages(
-                    agent_name.value, parser, sess.uuid,
-                    resolved=sess if wanted_sessions is None else None,
-                )
-                return _messages_to_events(
-                    messages, session_id=sess.uuid, agent=agent_lc,
-                    session_ts=to_utc_aware(sess.date), session_path=sess.path,
-                )
-
-            try:
-                if _uuid_text and wanted_sessions is None:
-                    yield from matching_events(sess, _uuid_text, load_events, index)
-                else:
-                    yield from load_events()
-            except (FileNotFoundError, ValueError, OSError):
-                mark_interrupted()
-                if index:
-                    index.complete = False
-                continue
+            for attempt in range(2):
+                rows = list(_session_events(agent_name, parser, index, scanned_sessions_out,
+                                            wanted_sessions, noise, project_dir, parent))
+                if not index.finish() or attempt:
+                    break
+                retry = SearchIndex(agent_name.value, parser, index_needle)
+                retry.probes = index.probes
+                index = retry
+            yield from rows
+            continue
+        index = SearchIndex(agent_name.value, parser, index_needle) if index_needle else None
+        yield from _session_events(agent_name, parser, index, scanned_sessions_out,
+                                   wanted_sessions, noise, project_dir, parent)
         if index:
             index.finish()
+
+
+def _session_events(
+    agent_name: Any, parser: Any, index: SearchIndex | None, scanned_sessions_out: Optional[dict[str, Any]],
+    wanted_sessions: frozenset | None, noise: str, project_dir: str | None, parent: str | None,
+) -> Iterable[Event]:
+    agent_lc = agent_name.value.lower()
+    if index:
+        sessions = index.sessions()
+    else:
+        sessions = _cached_agent_sessions(agent_name.value, parser)
+    if scanned_sessions_out is not None and not (index and index.partial_inventory):
+        scanned_sessions_out[agent_lc] = sessions
+    # ``parent`` subtree closure is per-agent (parent_uuid never crosses
+    # agents), computed once from this agent's session list.
+    parent_subtree = (
+        _descendant_uuids(sessions, parent) if parent is not None else None
+    )
+    multiplicity = Counter(s.uuid for s in sessions)
+    for sess in sessions:
+        if multiplicity[sess.uuid] > 1:
+            try:
+                canonical = parser.read_session(sess.uuid)
+            except (FileNotFoundError, ValueError, OSError):
+                continue
+            if canonical.path != sess.path:
+                continue
+        if wanted_sessions is not None and sess.uuid not in wanted_sessions:
+            continue
+        if parent_subtree is not None and sess.uuid not in parent_subtree:
+            continue
+        if not noise_allows(sess, noise):
+            continue
+        if project_dir is not None and not project_dir_matches(
+            getattr(sess, "project_dir", None), project_dir
+        ):
+            continue
+
+        def load_events() -> list[Event]:
+            messages = cached_read_messages(
+                agent_name.value, parser, sess.uuid,
+                resolved=sess if wanted_sessions is None else None,
+            )
+            return _messages_to_events(
+                messages, session_id=sess.uuid, agent=agent_lc,
+                session_ts=to_utc_aware(sess.date), session_path=sess.path,
+            )
+
+        try:
+            if index:
+                yield from matching_events(sess, index.needle, load_events, index)
+            else:
+                yield from load_events()
+        except (FileNotFoundError, ValueError, OSError):
+            mark_interrupted()
+            if index:
+                index.complete = False
+            continue
 
 
 # ``Message`` is re-exported so downstream modules that build the enrichment

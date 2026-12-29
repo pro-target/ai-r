@@ -4,7 +4,7 @@ from __future__ import annotations
 import stat
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ._history import file_stamp, mark_interrupted, read_checked
@@ -22,6 +22,7 @@ class RolloutFilter:
     exclude: Callable[[str, FileSignature, str | None, bool], str | None]
     stage: Stage | None = None
     reuse: Callable[[str, FileSignature, str], Session | None] | None = None
+    probes: dict[Path, ProbeResult] = field(default_factory=dict)
 
 
 def interrupted(session: Session) -> bool:
@@ -65,9 +66,10 @@ def refresh(
     """After the retry, resolve only IDs affected by another replacement."""
     affected = set()
     for path in paths:
-        old = stamps[path][1]
-        if old is not None:
-            affected.add(old)
+        if path in stamps:
+            old = stamps[path][1]
+            if old is not None:
+                affected.add(old)
         try:
             affected.add(inventory(path, file_stamp(path)).uuid)
         except OSError:
@@ -84,14 +86,15 @@ def select_rollouts(
     header: Callable[[Path, FileSignature, Callable[[int], bytes] | None], str],
     inventory: Callable[[Path, FileSignature], Session],
     project: Callable[[Path, FileSignature, str, Stage], tuple[Session, FileSignature]],
-    resolve: Callable[[str], Session], *, probes: dict[Path, ProbeResult] | None = None,
+    resolve: Callable[[str], Session], *, retrying: bool = False,
 ) -> list[Session]:
     """Resolve duplicate rollouts before excluding verified non-matches."""
     chosen: dict[str, Session] = {}
     stamps: dict[Path, tuple[FileSignature, str | None]] = {}
     excluded: set[str] = set()
-    checked = {} if probes is None else probes
-    for path, stamp, sid, verified in probe_rollouts(discover_files(roots), skip, header, checked):
+    checked = skip.probes if skip else {}
+    paths = discover_files(roots)
+    for path, stamp, sid, verified in probe_rollouts(paths, skip, header, checked):
         stamps[path] = stamp, sid
         try:
             if sid is not None:
@@ -118,16 +121,23 @@ def select_rollouts(
         stamps[path] = stamp, candidate.uuid
         if candidate.uuid not in excluded and prefer(candidate, chosen.get(candidate.uuid)):
             chosen[candidate.uuid] = candidate
-    unstable = changed(stamps) if skip else []
+    unstable = []
+    if skip:
+        unstable = changed(stamps)
+        # A new rollout has no stamp to compare. Include it in the same
+        # bounded retry as replacements, even if all old files are stable.
+        known = set(paths)
+        current = discover_files(roots)
+        unstable.extend(path for path in current if path not in known)
     if unstable:
         mark_interrupted()
-        if probes is None:
-            return select_rollouts(roots, skip, header, inventory, project, resolve, probes=checked)
+        if not retrying:
+            return select_rollouts(roots, skip, header, inventory, project, resolve, retrying=True)
         refresh(unstable, stamps, chosen, inventory, resolve)
     sessions = [copy_summary(session) for session in chosen.values()]
     if unstable:
         # A refreshed ID may have been inserted after another session with the same date.
-        order = {str(path): rank for rank, path in enumerate(discover_files(roots))}
+        order = {str(path): rank for rank, path in enumerate(current)}
         sessions.sort(key=lambda session: order.get(session.path, len(order)))
     sessions.sort(key=lambda s: s.date, reverse=True)
     return sessions
@@ -172,6 +182,10 @@ def probe_rollouts(
             return path, stamp, None, False
         previous = checked_probes.get(path)
         if previous is not None and previous[1] == stamp:
+            if previous[3]:
+                # Replay the exclusion into the new index. A miss for one
+                # needle must never certify an empty index for other UUIDs.
+                skip.exclude(str(path), stamp, previous[2], True)
             return previous
         cached = skip.exclude(str(path), stamp, None, False)
         if cached is not None:

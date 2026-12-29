@@ -9,6 +9,111 @@ from ai_r.parsers import codex
 from ai_r.parsers import _codex_files, _uuid_probe
 
 
+@pytest.mark.parametrize("during_retry", [False, True])
+def test_live_search_sees_new_rollout_after_discovery(fake_codex_session, monkeypatch, during_retry):
+    from ai_r.parsers._history import read_checked
+
+    needle = "11111111-1111-4111-8111-111111111111"
+    path = fake_codex_session
+    original = path.read_text().replace("Done.", "x" * 8192 + needle)
+    path.write_text(original)
+    arrived = path.with_name("rollout-new.jsonl")
+    check = _codex_files.changed
+    passes = 0
+
+    def add_rollout(stamps):
+        nonlocal passes
+        passes += 1
+        if during_retry and passes == 1:
+            path.write_text(original + "\n")
+        elif passes == (2 if during_retry else 1):
+            arrived.write_text(original.replace("test-codex-1", "new"))
+        return check(stamps)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_codex_files, "changed", add_rollout)
+        result = read_checked(query, agent="codex", text=needle)
+    expected = query(agent="codex", text=needle, scanned_sessions_out={})
+    assert len(expected) == 2
+    assert result == (expected, True)
+    assert read_checked(query, agent="codex", text=needle) == (expected, False)
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+@pytest.mark.parametrize("damaged", [False, True])
+def test_live_search_checks_generation_after_projection(fake_codex_session, monkeypatch, shadow, damaged):
+    from ai_r.parsers._history import read_checked
+
+    needle = "11111111-1111-4111-8111-111111111111"
+    path = fake_codex_session
+    original = path.read_text().replace("Done.", needle)
+    path.write_text(original)
+    if damaged:
+        path.with_name("rollout-broken.jsonl").touch()
+    arrived = path.with_name("rollout-new.jsonl")
+    read = codex.read_resolved_messages
+
+    def add_rollout(session):
+        if not arrived.exists():
+            arrived.write_text(original.replace(needle, "absent") if shadow else
+                               original.replace("test-codex-1", "new"))
+        return read(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(codex, "read_resolved_messages", add_rollout)
+        result = read_checked(query, agent="codex", text=needle)
+    expected = query(agent="codex", text=needle, scanned_sessions_out={})
+    assert len(expected) == (0 if shadow else 2)
+    assert result == (expected, True)
+    assert read_checked(query, agent="codex", text=needle) == (expected, damaged)
+
+
+@pytest.mark.parametrize("initial", [False, True])
+def test_live_search_rechecks_short_rollout_after_read(fake_codex_session, monkeypatch, initial):
+    from ai_r.parsers._history import read_checked
+
+    needle = "11111111-1111-4111-8111-111111111111"
+    path = fake_codex_session
+    before = path.read_text()
+    after = before.replace("Done.", needle)
+    path.write_text(after if initial else before)
+    read = codex.read_resolved_messages
+
+    def replace_once(session):
+        messages = read(session)
+        path.write_text(before if initial else after)
+        monkeypatch.setattr(codex, "read_resolved_messages", read)
+        return messages
+
+    monkeypatch.setattr(codex, "read_resolved_messages", replace_once)
+    result = read_checked(query, agent="codex", text=needle)
+    expected = query(agent="codex", text=needle, scanned_sessions_out={})
+    assert len(expected) == int(not initial)
+    assert result == (expected, True)
+
+
+def test_retry_preserves_scope_of_reused_negative_probe(fake_codex_session, monkeypatch):
+    from ai_r.parsers._history import read_checked
+
+    first = "11111111-1111-4111-8111-111111111111"
+    second = "22222222-2222-4222-8222-222222222222"
+    original = fake_codex_session.read_text()
+    large = fake_codex_session.with_name("rollout-large.jsonl")
+    large.write_text(original.replace("test-codex-1", "large").replace("Done.", "x" * 8192 + second))
+    new = fake_codex_session.with_name("rollout-new.jsonl")
+    read = codex.read_resolved_messages
+
+    def add_rollout(session):
+        if not new.exists():
+            new.write_text(original.replace("test-codex-1", "new"))
+        return read(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(codex, "read_resolved_messages", add_rollout)
+        assert read_checked(query, agent="codex", text=first) == ([], True)
+    assert [r["session_id"] for r in query(agent="codex", text=second)] == ["large"]
+
+
 @pytest.mark.parametrize("interface", ["mcp", "cli"])
 @pytest.mark.parametrize("matches", [True, False])
 def test_public_query_reports_changed_rollout(fake_codex_session, monkeypatch, capsys, interface, matches):

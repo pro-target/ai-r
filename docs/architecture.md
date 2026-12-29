@@ -606,9 +606,15 @@ events in the bounded process cache. Reuse requires the same file generation,
 session ID and UUID query. Event reuse checks the summary date. A replacement
 during projection triggers a fresh summary read. A later change to a probed
 file, including a miss or an older copy, marks the scan interrupted and
-retries selection once. Only successful probes with the same file fingerprint
+retries selection once. The same retry covers new rollouts discovered after
+the initial directory walk. Only successful probes with the same file fingerprint
 are reused within that retry. A second change resolves the affected session IDs
 again. Only the selected copy contributes events to the result.
+The final source signature is also checked after event projection, including
+on a cache hit. A change marks the query interrupted. For Codex, a change
+detected at this check triggers one more selection before emitting events,
+even if a damaged file prevented saving a complete index. The new selection
+replaces the earlier results and reuses probes with unchanged file stamps.
 An interrupted probe keeps the candidate for canonical reading. Older
 compressed copies with an unverified tail still contribute read diagnostics. Codex
 validates changed files independently when the
