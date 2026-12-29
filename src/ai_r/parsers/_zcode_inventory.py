@@ -7,7 +7,7 @@ import sqlite3
 from hashlib import sha256
 from pathlib import Path
 from collections import Counter, defaultdict
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field, replace
@@ -16,6 +16,7 @@ from .._local_index import Inventory as _Inventory
 from ._history import _apply_diagnostics, try_source_stamp
 from ._opencode_db import _check_session_keys, _hash_session_rows, _json_or_none, _sqlite_text, _update_row_hashes, verified_exclusions
 from .models import Session
+from ._uuid_probe import DatabaseFilter
 
 MIN_BYTES = 256 * 1024 * 1024
 WORKERS = min(14, os.cpu_count() or 1)
@@ -184,10 +185,15 @@ def session_fingerprints(conn: sqlite3.Connection, ids: set[str]) -> dict[str, s
 
 def candidate_rows(
     conn: sqlite3.Connection, path: str, stamp: tuple, rows: list[sqlite3.Row], seen: set[str],
-    skip: Callable[[str, tuple, dict[str, str]], set[str]],
+    skip: DatabaseFilter,
 ) -> list[sqlite3.Row] | None:
     ids = {r["id"] for r in rows if isinstance(r["id"], str)}
-    excluded = verified_exclusions(conn, path, stamp, ids, seen, "zcode-range-fingerprints", session_fingerprints, skip)
+    from .zcode import _SELECT_MESSAGES_WITH_PARTS
+
+    excluded = verified_exclusions(
+        conn, path, stamp, ids, seen, "zcode-range-fingerprints", session_fingerprints, skip,
+        history_sql=_SELECT_MESSAGES_WITH_PARTS,
+    )
     if excluded is None:
         return None
     seen.update(excluded)

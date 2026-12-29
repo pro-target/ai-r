@@ -348,7 +348,7 @@ Surfaces: every MCP session summary (`list_sessions` / `read_session` / `search_
 
 **Audit details.** `audit_brief` always reports `tools.errors_dropped`. It is true when the detail cap or budget omitted errors. `get-body` accepts multiple IDs on the CLI. With `--json`, a single ID returns an object and multiple IDs return an ordered array with an error entry for each missing event. A missing event sets exit code 3.
 
-**Tool outcomes.** `find_tool_calls(is_error=True)` joins calls to results by `tool_use_id`. Codex supplies `call_id`, Pi supplies call `id` and result `toolCallId`. Text blocks are joined with newlines. Pi uses `isError`, OpenCode and ZCode use status, Claude uses its error flag or tool error envelope, and Antigravity uses step order and status. Codex checks explicit flags and runtime failure headers. Codex also recognizes the exact invalid-name and thread-limit refusals when the response ID matches a pending `spawn_agent` call. Its `is_error_reliable=false` reflects incomplete evidence. Unmatched calls default to empty `output` and `is_error=false`.
+**Tool outcomes.** `find_tool_calls(is_error=True)` joins calls to results by `tool_use_id`. Codex supplies `call_id`, Pi supplies call `id` and result `toolCallId`. Text blocks are joined with newlines. Pi uses `isError`, OpenCode and ZCode use status, Claude uses its error flag or tool error envelope, and Antigravity uses step order and status. Codex checks explicit flags and runtime failure headers. Codex also recognizes invalid-name, thread-limit and duplicate agent path refusals when the response ID matches a pending `spawn_agent` call. Its `is_error_reliable=false` reflects incomplete evidence. Unmatched calls default to empty `output` and `is_error=false`.
 
 ## Redaction (secrets masked on output)
 
@@ -370,9 +370,13 @@ Exit **0** means no matches in a completed scan, **1** means findings, and **2**
 
 For an unscoped full UUID in `query(text=...)`, the first search builds a local
 index of identifiers and source fingerprints. Later processes can skip verified
-non-matches. Codex and OpenCode checks can overlap. OpenCode reuses fingerprints
-for unchanged databases. For a changed database, the search checks each session's
-rows and decodes only changed sessions and possible matches. See [UUID text searches](architecture.md#uuid-text-searches).
+non-matches. The first search can exclude files and large SQLite sessions
+before event decoding. Large standard SQLite tables can be checked in parallel
+by row range. A negative check applies only to the requested UUID
+and the verified source version. Changes to the database or its WAL trigger
+rechecking. In Python scripts, put the query under `if __name__ == "__main__"`
+so spawned workers do not repeat top-level actions. See
+[UUID text searches](architecture.md#uuid-text-searches).
 
 ## Empty results & session lookup
 

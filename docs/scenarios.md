@@ -90,11 +90,40 @@ parameters. Events carry **references** (`refs`), never inlined bodies: the emit
 ~160-char preview (a real cut ends with `…` and sets `text_truncated: true`); the full body is
 fetched on demand via `get_body(id)`.
 
-For a full UUID, compare an unscoped `query(text=uuid, limit=0)` with the next
-process on the same sources. Check event IDs and order, including UUIDs inside
-long tool arguments. Add and remove a mention in one OpenCode message part
+For a full UUID, start with an empty private index and run
+`query(text=uuid, limit=0)` in a fresh process. Compare the ordered results and
+content hashes with `query(text=uuid, limit=0, scanned_sessions_out={})` on the
+same sources. Include uppercase and JSON-escaped UUIDs, long tool arguments
+and an external plan. Add and remove a mention in one OpenCode message part
 without changing the session timestamp. Repeat the query in a new process
-after each write and compare with a fresh scan of the same database.
+after each write and once without changes. Search for a second UUID in a file
+excluded by the first query. Check the interruption flag on a damaged row.
+Replace a Codex rollout after reading its header but before checking its text.
+Expect an interruption and the match from the surviving copy. A retry on
+stable files must agree with direct reading.
+Append to a matching live rollout at the same point. Expect the match and
+an interruption, even when the file has no other copies.
+For Codex, split a UUID across the first 8 KiB boundary of a compressed
+rollout. Verify the match and check that a miss opens the decoder only once.
+Interrupt the probe after the header and verify recovery of readable events.
+Use a plain rollout with a 53 KiB header followed by a large message. Verify
+that the header reader consumes at most 72 KiB and the probe finds a UUID
+near the end.
+Search a large matching Codex rollout twice in one process. Count one
+decoded record stream across both searches. Replace the file during event
+projection and compare the returned session ID, dates and events with a
+direct read. The replacement must mark the search interrupted.
+Replace a previously checked file during projection of a second rollout.
+Count two probes of the changed file and one of the unchanged rollout.
+For a large SQLite source, place the match and a damaged row in different
+ranges. Verify that a part with a conflicting session ID follows the owner
+of its message. Compare the result with the serial check.
+Drop a large temporary table to leave most pages free. Check that the probe
+skips read-ahead and returns the same owners.
+Include a matching ZCode rollout alongside a database match. Check that the
+unscoped search skips spawn metadata and the session list retains the parent.
+For Antigravity, compare a transcript match without parent indexes and a
+metadata-only plan. Check duplicate selection after adding a companion file.
 
 For Codex, compare an ordinary assistant turn with an agent message carrying
 the same visible text, sender, recipient and an encrypted part. Run
@@ -103,9 +132,9 @@ compressed logs. Only the agent message should carry `agent_message`.
 Check address masking, unchanged event IDs and hashes, and exclusion of
 encrypted content. A record with only an encrypted part adds no turn.
 
-For Codex, check that a thread-limit refusal appears in
+For Codex, check that a thread-limit or duplicate agent path refusal appears in
 `find_tool_calls(is_error=True)` only for the matching pending `spawn_agent`
-call. Include an unrelated command and an orphan result with the same text.
+call. Include an unrelated command, an orphan result and a quoted refusal.
 
 <details>
 <summary>Show 16 scenarios (QRY-1…QRY-16)</summary>

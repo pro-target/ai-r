@@ -35,14 +35,16 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
 from ._codex_content import _codex_message_text, _codex_user_refs, _extract_text_from_parts, agent_message
-from ._codex_files import discover_files
+from . import _codex_files
+from ._codex_files import (
+    RolloutFilter, Stage, copy_summary, discover_files, interrupted as _interrupted, prefer,
+)
 from ._codex_forms import link_async_forms
 from ._codex_selection import _selection_metadata
 from ._common import (
@@ -153,8 +155,8 @@ def _session_records(path: Path, diagnostics: Optional[JsonlDiagnostics] = None)
         yield record
 
 
-def _scan_file(jsonl_path: Path) -> Optional[Session]:
-    """Parse a Codex rollout file into a :class:`Session`."""
+def _summary_records(jsonl_path: Path, complete: Callable[[Session], None]) -> Iterator[dict]:
+    """Pass records to the message reader and report the final summary at EOF."""
     uuid: Optional[str] = None
     cwd: Optional[str] = None
     originator: Optional[str] = None
@@ -170,6 +172,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
 
     diagnostics = JsonlDiagnostics()
     for record in _session_records(jsonl_path, diagnostics):
+        yield record
         rec_type = record.get("type")
         payload = record.get("payload") or {}
         if not isinstance(payload, dict):
@@ -192,8 +195,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         if rec_type == "session_meta" and uuid is None:
             uuid = payload.get("id") if isinstance(payload.get("id"), str) else None
             if not uuid:
-                # session_meta without a usable id is unusable
-                return None
+                return
             cwd_val = payload.get("cwd")
             if isinstance(cwd_val, str):
                 cwd = cwd_val
@@ -207,10 +209,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
             meta_ts = _parse_iso_timestamp(payload.get("timestamp", ""))
             if meta_ts is not None:
                 timestamp = meta_ts
-            # Subagent signal: ``thread_source ∈ {"user", "subagent"}`` plus a
-            # flat ``parent_thread_id``; older/newer layouts may carry the
-            # parent only in the nested ``source.subagent.thread_spawn`` blob,
-            # so read both (flat wins when present).
+            # _parent_id prefers the flat ID over a nested spawn.
             if payload.get("thread_source") in ("subagent", "guardian_review"):
                 is_subagent = True
             parent_val = _parent_id(payload)
@@ -243,7 +242,7 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
                         title = first_line
 
     if uuid is None:
-        return None
+        return
 
     if title:
         final_title = truncate_title(title.replace("\n", " ").replace("\r", " ").strip(), _TITLE_MAX_LEN)
@@ -258,9 +257,9 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
                 jsonl_path.stat().st_mtime, tz=timezone.utc
             )
         except OSError:
-            return None
+            return
 
-    return Session(
+    complete(Session(
         uuid=uuid,
         agent=AgentName.CODEX,
         title=final_title,
@@ -274,18 +273,35 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
         models=tuple(models),
         extra={"cwd": cwd} if cwd else {},
         completeness=diagnostics.completeness(message_count or int(has_events)),
-    )
+    ))
+
+
+def _scan_file(jsonl_path: Path) -> Optional[Session]:
+    summaries: list[Session] = []
+    for _ in _summary_records(jsonl_path, summaries.append):
+        pass
+    return summaries[0] if summaries else None
 
 
 _FileSignature = Tuple[int, int, int, int, int]
 
 
 @lru_cache(maxsize=4096)
-def _header_uuid(path: Path, signature: _FileSignature) -> str:
-    uid = _peek_session_uuid(path)
-    if uid is None:
-        raise FileNotFoundError("no readable session header")
-    return uid
+def _cached_header(path: Path, signature: _FileSignature) -> str:
+    return _header_uuid(path, signature)
+
+
+def _header_uuid(path: Path, signature: _FileSignature, source: Callable[[int], bytes] | None = None) -> str:
+    """Identify the session without parsing the whole rollout."""
+    for record in iter_jsonl_records(path, source=source):
+        if record.get("type") == "session_meta":
+            payload = record.get("payload")
+            if isinstance(payload, dict):
+                uid = payload.get("id")
+                if isinstance(uid, str) and uid:
+                    return uid
+                break
+    raise FileNotFoundError("no readable session header")
 
 
 class _IncompleteSummary(Exception):
@@ -319,72 +335,28 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     return candidate_sessions(None, base_dir)
 
 
-def candidate_sessions(
-    skip: Callable[[str, _FileSignature, str | None], str | None] | None, base_dir: Optional[str] = None,
-) -> List[Session]:
-    """Resolve duplicate rollouts before excluding verified non-matches."""
-    roots = _resolve_base_dir(base_dir)
-    chosen: dict[str, Session] = {}
-    excluded: set[str] = set()
-    for path in discover_files(roots):
-        try:
-            stamp = file_stamp(path)
-            if skip is not None:
-                verified = skip(str(path), stamp, None)
-                if verified is not None and verified not in chosen:
-                    excluded.add(verified)
-                    continue
-                sid = verified or _header_uuid(path, stamp)
-                previous = chosen.get(sid)
-                if sid in excluded or (previous is not None and not _interrupted(previous)):
-                    continue
-                if previous is None and skip(str(path), stamp, sid) is not None:
-                    excluded.add(sid)
-                    continue
-            candidate = _inventory_summary(path, stamp)
-        except OSError:
-            mark_interrupted()
-            continue
-        if candidate.uuid not in excluded and _prefer(candidate, chosen.get(candidate.uuid)):
-            chosen[candidate.uuid] = candidate
-    sessions = [_copy_summary(session) for session in chosen.values()]
-    sessions.sort(key=lambda s: s.date, reverse=True)
-    return sessions
+def _project_candidate(path: Path, stamp: _FileSignature, sid: str, stage: Stage) -> tuple[Session, _FileSignature]:
+    summaries: list[Session] = []
+    try:
+        records = _summary_records(path, summaries.append)
+        messages = _extract_messages_from_rollout(path, sid, records)
+        if summaries and not _interrupted(summaries[0]):
+            stage(summaries[0], stamp, fold_orphan_thinking(messages))
+    except (ValueError, OSError):
+        # Let the ordinary reader report projection failures for the chosen copy.
+        pass
+    current = file_stamp(path)
+    if current != stamp:
+        mark_interrupted()
+    elif summaries:
+        return summaries[0], current
+    return _inventory_summary(path, current), current
 
-
-def _interrupted(session: Session) -> bool:
-    return bool(session.completeness.get("issues", {}).get("unavailable"))
-
-
-def _prefer(candidate: Session, previous: Session | None) -> bool:
-    if previous is None:
-        return True
-    if not _interrupted(previous):
-        return False
-    if candidate.completeness.get("status") == "complete":
-        return True
-    return candidate.message_count > previous.message_count
-
-
-def _copy_summary(session: Session) -> Session:
-    status = session.completeness
-    return replace(session, extra=session.extra.copy(),
-                   completeness={**status, "issues": status.get("issues", {}).copy()})
-
-
-def _peek_session_uuid(path: Path) -> Optional[str]:
-    """Read only up to the ``session_meta`` header to identify a file's
-    session, without parsing the whole rollout.  Returns the session id or
-    ``None`` when no valid header is present.  Keeps a by-uuid lookup from
-    reading every candidate file end-to-end (audit: O(N^2) corpus rescan)."""
-    for record in iter_jsonl_records(path):
-        if record.get("type") != "session_meta":
-            continue
-        payload = record.get("payload")
-        if isinstance(payload, dict) and isinstance(payload.get("id"), str):
-            return payload["id"]
-        return None
-    return None
+def candidate_sessions(skip: RolloutFilter | None, base_dir: Optional[str] = None) -> List[Session]:
+    return _codex_files.select_rollouts(
+        _resolve_base_dir(base_dir), skip, _header_uuid, _inventory_summary, _project_candidate,
+        lambda uid: read_session(uid, base_dir),
+    )
 
 
 def _find_session_file(
@@ -397,17 +369,17 @@ def _find_session_file(
     for path in discover_files(roots):
         try:
             signature = file_stamp(path)
-            if _header_uuid(path, signature) != uuid:
+            if _cached_header(path, signature) != uuid:
                 continue
             session = _inventory_summary(path, signature)
         except OSError:
             continue
-        if _prefer(session, best):
+        if prefer(session, best):
             best = session
             if not _interrupted(session):
                 break
     if best is not None:
-        return Path(best.path), _copy_summary(best)
+        return Path(best.path), copy_summary(best)
     raise FileNotFoundError(f"Codex session {uuid!r} not found under {roots}")
 
 
@@ -436,15 +408,15 @@ def _safe_json(blob: object) -> object:
 
 
 def _result_failed(payload: dict, output: str, *, spawn_result: bool = False) -> bool:
-    """Only interpret structured flags and runtime headers, never arbitrary stderr."""
     for key in ("is_error", "isError"):
         if isinstance(payload.get(key), bool):
             return bool(payload[key])
     if payload.get("status") in ("failed", "error") or payload.get("error"):
         return True
-    if spawn_result and output in (
-        "agent_name must use only lowercase letters, digits, and underscores",
-        "collab spawn failed: agent thread limit reached",
+    if spawn_result and re.fullmatch(
+        r"agent_name must use only lowercase letters, digits, and underscores"
+        r"|collab spawn failed: agent thread limit reached"
+        r"|agent path `/root(?:/[a-z0-9_]+)+` already exists", output,
     ):
         return True
     if output.startswith(("Script failed\n", "exec_command failed:", "apply_patch verification failed:")):
@@ -453,27 +425,13 @@ def _result_failed(payload: dict, output: str, *, spawn_result: bool = False) ->
     return bool(match and match[1].lstrip("-0"))
 
 
-def _extract_messages_from_rollout(path: Path, expected_id: str = "") -> List[Message]:
-    """Read a Codex rollout JSONL into structured :class:`Message` objects.
-
-    Codex rollouts store ``response_item`` records.  ``message`` payloads
-    become user/assistant :class:`Message` objects.  ``function_call``
-    payloads (and the ``local_shell_call`` family) become assistant
-    ``tool_use`` entries; ``function_call_output`` payloads become
-    ``tool`` messages with a ``tool_result`` entry.  ``reasoning``
-    payloads with a non-empty plaintext ``summary`` become assistant
-    messages carrying :attr:`Message.thinking`. Tool outcomes use explicit
-    flags or runtime headers when available. Task errors are separate.
-
-    Lines that are not valid JSON are silently skipped; an
-    :class:`OSError` returns whatever was collected so far.
-    """
+def _extract_messages_from_rollout(
+    path: Path, expected_id: str = "", records: Iterator[dict] | None = None,
+) -> List[Message]:
+    """Read structured messages from the canonical session stream."""
     messages: List[Message] = []
     mirror: Optional[tuple[str, str]] = None
-    # Pending request_user_input calls: call_id -> structured questions.
-    # The chosen answers arrive later in the matching function_call_output,
-    # so we buffer the questions and pair them by call_id when the output
-    # lands (the answer text is keyed by question id, not positional).
+    # Pair request_user_input answers with questions by call ID.
     pending_questions: dict[str, list] = {}
     has_async_forms = False
     pending_spawns: set[str] = set()
@@ -482,7 +440,7 @@ def _extract_messages_from_rollout(path: Path, expected_id: str = "") -> List[Me
     # assistant item until the next ``turn_context`` was produced by it.
     # ``None`` until the first ``turn_context`` (honest absence).
     current_model: Optional[str] = None
-    for record in _session_records(path):
+    for record in records if records is not None else _session_records(path):
         rec_type = record.get("type")
         payload = record.get("payload") or {}
         if not isinstance(payload, dict):

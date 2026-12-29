@@ -235,8 +235,9 @@ and masks addresses at the same boundary as other emitted strings. Ordinary
 assistant turns retain their existing shape. An encrypted part alone creates
 no additional turn. This preserves existing event IDs and hashes.
 
-Codex recognizes the exact thread-limit refusal for a pending `spawn_agent`
-call. A matching string in an unrelated tool output has no such meaning.
+Codex recognizes invalid names, thread limits and occupied agent paths
+as refusals for the matching pending `spawn_agent` call. A matching string
+in an unrelated tool output has no such meaning.
 Codex and Pi use the shared `_tool_link` helper for both sides of a tool
 exchange. The event layer and `find_tool_calls` join on `tool_use_id`.
 A single-agent, single-session lookup reads the session directly. Empty
@@ -558,8 +559,8 @@ facts contain no transcript bodies or intent text.
 ### UUID text searches
 
 `events/_uuid_index.py` reuses per-session candidates for a full UUID in
-`query(text=...)` without a session filter. The initial query still parses
-the sources. It indexes case-insensitive substrings, including overlaps in
+`query(text=...)` without a session filter. It indexes case-insensitive
+substrings, including overlaps in
 the full event text and tool arguments. A later search skips unchanged
 sessions with no match. It can reuse the last matching events for each
 session. Ordering, filters, limits, redaction and previews remain in `query`.
@@ -574,20 +575,73 @@ events from their original sources. A damaged index is rebuilt. Each
 parser has its own extraction version, so a change in searchable fields
 can invalidate one agent's memberships independently.
 
-Unscoped UUID searches check Codex and OpenCode inventories concurrently.
-The event reader still emits the agents in their original order.
+Unscoped UUID searches check inventories and build matching events concurrently
+with up to four threads. Codex and ZCode start first. Each worker reports its
+own read interruptions. The reader merges the results in the original agent order.
+On a cold search, `parsers/_uuid_probe.py` checks UTF-8 bytes before decoding
+events. It keeps possible matches, including Unicode escapes for UUID
+characters. It checks each chunk directly and joins only the 35-byte prefix
+and suffix around a boundary. Compressed
+rollouts are read through the Zstandard decoder. A negative check is valid
+only for this UUID and the verified source generation. A different UUID
+can still find events in the same file. The normal parser confirms every hit.
+Claude and Antigravity probe files in parallel and propagate interrupted reads.
+Claude keeps duplicate stems for canonical selection. Antigravity checks all
+transcript copies and the external implementation plan before excluding a brain.
 Codex skips unchanged non-matches by file fingerprint before reading the
-header. It validates changed files independently when the active rollout grows.
-OpenCode and ZCode keep separate fingerprint maps per database in the
+header. Up to six threads probe files concurrently, with duplicate selection
+in discovery order. A replacement between the header and the probe marks the
+read interrupted and triggers a fresh read without excluding other copies.
+Codex starts header reads at 8 KiB. The shared stream grows to 64 KiB before
+the normal 1 MiB chunks, limiting text decoding beyond the header. For
+rollouts of at least 4 KiB, the UUID
+probe checks the same bytes as the header reader and continues on the open
+stream. It retains 35 bytes across reads and opens each compressed miss once.
+For a large Codex candidate, the summary and message readers share one
+record stream. A completed projection can retain its summary and matching
+events in the bounded process cache. Reuse requires the same file generation,
+session ID and UUID query. Event reuse checks the summary date. A replacement
+during projection triggers a fresh summary read. A later change to a probed
+file, including a miss or an older copy, marks the scan interrupted and
+retries selection once. Only successful probes with the same file fingerprint
+are reused within that retry. A second change resolves the affected session IDs
+again. Only the selected copy contributes events to the result.
+An interrupted probe keeps the candidate for canonical reading. Older
+compressed copies with an unverified tail still contribute read diagnostics. Codex
+validates changed files independently when the
+active rollout grows. Claude excludes the same auxiliary directories from
+UUID signatures as from discovery. Large Claude project trees and Antigravity
+session directories use bounded parallel stat calls in deterministic order.
+Antigravity builds metadata indexes only
+for roots with candidates. It ranks copies only for duplicate IDs that
+survive the UUID probe. A transcript candidate needs no parent or workflow
+index. Metadata-only candidates retain the full eligibility check. A plan
+without a transcript can gain a title from a parent outside the session
+directory. In that case the search bypasses cached membership. Only the
+canonical reader reports errors in selected transcripts and plans.
+ZCode reads spawn metadata once for a full inventory. Unscoped UUID searches
+skip that directory for both database sessions and rollouts. Parent and noise
+filters still use the full inventory.
+For databases of at least 32 MiB, OpenCode and ZCode check message and part
+payloads by owner, including both OpenCode layouts. A change to the database
+or its WAL triggers a new check. Unreadable rows remain eligible for parsing.
+For standard rowid tables, read-only workers probe disjoint message and part
+ranges. The parent resolves candidate parts through their message IDs and
+checks the database and WAL generation before accepting exclusions. Unsupported
+schemas and failed workers use a complete serial check. OpenCode checks its
+additional tables separately. When half or more of the database pages are
+free, the probe skips the optional file-wide read-ahead hint. SQLite still
+reads every relevant row.
+Smaller databases use separate fingerprint maps per database in the
 private index directory. A matching database and WAL generation permits
 reuse. After a write, the reader hashes the source rows for each session,
 including SQLite value types, before skipping unchanged non-matches.
 The hash follows message ownership for legacy parts and includes ZCode
 part order and tool usage. OpenCode also covers legacy tails.
-Large ZCode stores hash message and part rows in fixed ranges. Workers
-return only per-session digests. The reader combines them in range order,
-retries serially on worker failure and checks that the database and WAL
-remained stable before using the exclusions. Nonstandard
+The fingerprint reader can hash ZCode message and part rows in fixed ranges,
+combining per-session digests in range order and retrying serially on worker
+failure. The reader checks that the database and WAL remained stable before
+using the exclusions. Nonstandard
 ownership comparisons can require a full read. An unreadable JSON row
 keeps its session eligible for retry while other verified memberships
 remain reusable. After canonical source selection,

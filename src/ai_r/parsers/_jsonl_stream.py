@@ -8,7 +8,7 @@ import logging
 import shutil
 import subprocess
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import cast
@@ -77,8 +77,10 @@ def _zstd_reader(path: Path) -> Iterator[Callable[[int], bytes]]:
 
 
 @contextmanager
-def jsonl_reader(path: Path, errors: str) -> Iterator[Callable[[int], str]]:
-    if not path.name.endswith(".jsonl.zst"):
+def jsonl_reader(
+    path: Path, errors: str, source: Callable[[int], bytes] | None = None,
+) -> Iterator[Callable[[int], str]]:
+    if source is None and not path.name.endswith(".jsonl.zst"):
         with path.open("r", encoding="utf-8", errors=errors) as fh:
             yield fh.read
         return
@@ -86,7 +88,7 @@ def jsonl_reader(path: Path, errors: str) -> Iterator[Callable[[int], str]]:
     decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")(errors), True)
     sizes = _archive_read_sizes.get()
     key = str(path)
-    with _zstd_reader(path) as raw_read:
+    with (_zstd_reader(path) if source is None else nullcontext(source)) as raw_read:
         def read(size: int) -> str:
             while True:
                 data = raw_read(size)

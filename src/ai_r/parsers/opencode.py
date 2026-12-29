@@ -83,7 +83,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 
 # Connection-pool plumbing lives in ._opencode_db; the *behavioural* DB
@@ -119,6 +119,7 @@ from ._common import _qa_from_structured_answers, fold_orphan_thinking
 from ..redact import truncate_title
 from ._history import annotate_history, annotate_inventory, mark_interrupted, try_source_stamp
 from .models import AgentName, Message, Session
+from ._uuid_probe import DatabaseFilter
 from ..user_refs import make_user_ref
 
 
@@ -541,7 +542,7 @@ def list_sessions(
 
 
 def candidate_sessions(
-    skip: Callable[[str, tuple, dict[str, str]], set[str]] | None,
+    skip: DatabaseFilter | None,
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
 ) -> List[Session]:

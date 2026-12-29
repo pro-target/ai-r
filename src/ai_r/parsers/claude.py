@@ -103,6 +103,7 @@ from ._common import (
 )
 from ..redact import truncate_title
 from ._history import JsonlDiagnostics
+from ._uuid_probe import claude_candidates
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
 
@@ -1201,10 +1202,19 @@ def list_sessions(
     root (see module docstring) is overlaid under the participation rule
     of :func:`_desktop_scan_enabled`; a missing root contributes nothing.
     """
+    return candidate_sessions(None, base_dir, desktop_dir, _pool=_pool)
+
+
+def candidate_sessions(
+    needle: bytes | None, base_dir: Optional[str] = None, desktop_dir: Optional[str] = None,
+    *, _pool: Optional[_PoolFactory] = None,
+) -> List[Session]:
     root = _resolve_base_dir(base_dir)
     sessions: List[Session] = []
     if root.is_dir():
         files = list(dict.fromkeys(_iter_claude_session_files(root, _pool)))
+        if needle:
+            files = claude_candidates(files, needle)
         if _pool is not None and len(files) >= 2 and _large_inventory(files):
             rows = _pool().map(_scan_file, files, repeat(root), chunksize=4)
         else:

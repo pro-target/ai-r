@@ -107,6 +107,60 @@ def _make_parser(root: Path, calls: dict) -> SimpleNamespace:
 # --- (a) inventory cache: iter_events must not rescan a warm corpus ----------
 
 
+def test_uuid_cold_search_skips_large_rollout_but_preserves_other_queries(fake_codex_session, monkeypatch):
+    from ai_r.events import query
+    from ai_r.parsers import codex
+
+    needle = "70429583-f557-45bf-b1bb-ac2699619e34"
+    other = "21538092-3221-4c52-9924-983558899830"
+    original = fake_codex_session.read_text()
+    fake_codex_session.write_text(original.replace("Done.", "x" * 300_000 + other))
+    escaped = fake_codex_session.with_name("rollout-escaped.jsonl")
+    escaped.write_text(original.replace("test-codex-1", "escaped").replace(
+        "Done.", "x" * 300_000 + r"\u0037" + needle[1:].upper()))
+    reference = query(agent="codex", text=needle, limit=0, scanned_sessions_out={})
+    assert [row["session_id"] for row in reference] == ["escaped"]
+    _common._msg_cache.clear()
+    _common._agent_sessions_cache.clear()
+    codex._cacheable_summary.cache_clear()
+    scan = codex._session_records
+    scanned = []
+
+    def trace(path, *args, **kwargs):
+        scanned.append(path)
+        return scan(path, *args, **kwargs)
+
+    monkeypatch.setattr(codex, "_session_records", trace)
+    assert query(agent="codex", text=needle, limit=0) == reference
+    assert scanned == [escaped]
+    assert [r["session_id"] for r in query(agent="codex", text=other)] == ["test-codex-1"]
+
+
+def test_uuid_nested_tool_escape_in_large_rollout(fake_codex_session):
+    import json
+    from ai_r.events import query
+
+    needle = "70429583-f557-45bf-b1bb-ac2699619e34"
+    call = {"type": "response_item", "payload": {
+        "type": "function_call", "name": "exec", "call_id": "t",
+        "arguments": json.dumps({"command": "x" * 300_000 + needle})}}
+    raw = json.dumps(call).replace(needle, needle.replace("-", r"\u005cu002d", 1))
+    fake_codex_session.write_text(fake_codex_session.read_text() + raw + "\n")
+    expected = query(agent="codex", text=needle, scanned_sessions_out={})
+    assert len(expected) == 1
+    assert query(agent="codex", text=needle) == expected
+
+
+def test_uuid_unreadable_external_plan_without_mention(fake_antigravity_brain_with_transcript):
+    from ai_r.events import query
+    from ai_r.parsers._history import read_checked
+
+    plan = fake_antigravity_brain_with_transcript / "implementation_plan.md"
+    plan.write_bytes(b"\xff")
+    needle = "70429583-f557-45bf-b1bb-ac2699619e34"
+    assert read_checked(query, agent="antigravity", text=needle) == ([], True)
+
+
 def test_uuid_index_survives_process_restart_without_transcript(fake_codex_session, monkeypatch, tmp_path):
     from ai_r.events import query, _uuid_index
     from ai_r.parsers import codex
@@ -273,9 +327,9 @@ def test_codex_restart_skips_unchanged_headers_when_another_file_changes(
     other.write_text(fake_codex_session.read_text().replace("test-codex-1", "new-session").replace("Done.", needle))
     read = codex._header_uuid
 
-    def check(path, stamp):
+    def check(path, stamp, source):
         assert path != fake_codex_session
-        return read(path, stamp)
+        return read(path, stamp, source)
 
     monkeypatch.setattr(codex, "_header_uuid", check)
     assert [row["session_id"] for row in query(agent="codex", text=needle)] == ["new-session"]

@@ -66,7 +66,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ._common import (
     _is_valid_uuid,
@@ -87,6 +87,7 @@ from ._history import (
 )
 from . import _zcode_inventory
 from ._zcode_inventory import SELECT_MESSAGE_DATA as _SELECT_MESSAGE_DATA, message_model as _message_model
+from ._uuid_probe import DatabaseFilter
 from ._zcode_inventory import session_models as _session_models, zcode_counts_and_models
 from .models import AgentName, Message, Session
 
@@ -926,12 +927,11 @@ def _scan_rollout_file(
     )
 
 
-def _rollout_sessions(known_uuids: set) -> List[Session]:
+def _rollout_sessions(known_uuids: set, subagent_meta: dict) -> List[Session]:
     """Rollout-file sessions whose uuid the DB does not already cover."""
     root = _rollout_dir()
     if not root.is_dir():
         return []
-    subagent_meta = _subagent_meta_map()
     sessions: List[Session] = []
     for path in sorted(root.glob(_ROLLOUT_GLOB)):
         if not path.is_file():
@@ -1172,13 +1172,14 @@ def list_sessions(
 
 
 def candidate_sessions(
-    skip: Callable[[str, tuple, dict[str, str]], set[str]] | None,
+    skip: DatabaseFilter | None,
     base_dir: Optional[str] = None,
     override: Optional[str] = None,
 ) -> List[Session]:
     """Read the registry in canonical order, optionally skipping verified UUID non-matches."""
     sessions: List[Session] = []
     seen: set = set()
+    subagent_meta = _subagent_meta_map() if skip is None else {}
     for db_path in _resolve_db_paths(base_dir, override):
         stamp = try_source_stamp(db_path)
         conn = _open_db(db_path)
@@ -1188,7 +1189,6 @@ def candidate_sessions(
             conn.row_factory = sqlite3.Row
             count_cursor = conn.cursor()
             rows = conn.execute(_session_select(conn) + " ORDER BY time_updated DESC").fetchall()
-            subagent_meta = _subagent_meta_map()
             if skip is not None and stamp is not None:
                 candidates = _zcode_inventory.candidate_rows(conn, db_path, stamp, rows, seen, skip)
                 if candidates is not None:
@@ -1240,7 +1240,7 @@ def candidate_sessions(
         finally:
             conn.close()
 
-    sessions.extend(_rollout_sessions(seen))
+    sessions.extend(_rollout_sessions(seen, subagent_meta))
     sessions.sort(key=lambda s: s.date, reverse=True)
     return sessions
 

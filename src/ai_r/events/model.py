@@ -25,7 +25,7 @@ from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
 from ai_r.origin import classify_origin
 from ai_r.find_file_edits import to_utc_aware
-from ai_r.parsers import PARSERS, Message, ParserModule, iso, target_agents
+from ai_r.parsers import PARSERS, Message, iso, target_agents
 from ai_r.parsers._common import (
     _cached_agent_sessions,
     cached_read_messages,
@@ -44,7 +44,7 @@ from ai_r.events._common import (
     classify_tool,
     resolve_tool,
 )
-from ai_r.events._uuid_index import SearchIndex, matching_events, prepare_inventories
+from ai_r.events._uuid_index import SearchIndex, matching_events, merge_search
 
 
 # --- plan signals (INTERNAL, agent-specific normalization) ----------------
@@ -1119,16 +1119,15 @@ def iter_events(
     validate_noise(noise)
     wanted_sessions = normalize_session_filter(session)
     agents = target_agents(agent)
-    inventories = {}
     index_needle = (
         _uuid_text if wanted_sessions is None and not parent and not project_dir and noise == "include" else None
     )
-    if index_needle:
-        parallel: dict[str, ParserModule] = {
-            name.value: PARSERS[name] for name in agents if name.value in ("CODEX", "OPENCODE")
-        }
-        if len(parallel) == 2:
-            inventories = prepare_inventories(index_needle, parallel)
+    if index_needle and len(agents) > 1:
+        def scan(name: str, inventory: dict[str, Any] | None) -> Iterable[Event]:
+            return iter_events(name, _uuid_text=index_needle, scanned_sessions_out=inventory)
+
+        yield from merge_search([name.value for name in agents], scan, scanned_sessions_out)
+        return
     for agent_name in agents:
         parser = PARSERS[agent_name]
         if (
@@ -1148,9 +1147,7 @@ def iter_events(
             continue
         agent_lc = agent_name.value.lower()
         index = None
-        if agent_name.value in inventories:
-            index, sessions = inventories[agent_name.value]
-        elif index_needle:
+        if index_needle:
             index = SearchIndex(agent_name.value, parser, index_needle)
             sessions = index.sessions()
         else:
@@ -1198,6 +1195,7 @@ def iter_events(
                 else:
                     yield from load_events()
             except (FileNotFoundError, ValueError, OSError):
+                mark_interrupted()
                 if index:
                     index.complete = False
                 continue

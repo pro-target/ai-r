@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from copy import deepcopy
 from threading import Lock
@@ -66,7 +67,9 @@ def source_stamp(path: str) -> tuple:
     return stamp, wal
 
 
-def sessions_scan_signature(roots: Sequence[str]) -> tuple | None:
+def sessions_scan_signature(
+    roots: Sequence[str], *, skip_dirs: frozenset[str] = frozenset(), parallel: bool = False,
+) -> tuple | None:
     """Stat-only change signature for the file trees under ``roots``.
 
     Returns a hashable tuple of per-file path and source identity entries
@@ -87,6 +90,8 @@ def sessions_scan_signature(roots: Sequence[str]) -> tuple | None:
                 continue
             entries.append((root, "dir"))
             for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
+                if skip_dirs:
+                    dirnames[:] = [name for name in dirnames if name not in skip_dirs]
                 # Some parsers follow directory links. os.walk omits their
                 # descendants, so this tree cannot attest to a cache hit.
                 if any(os.path.islink(os.path.join(dirpath, name)) for name in dirnames):
@@ -95,6 +100,17 @@ def sessions_scan_signature(roots: Sequence[str]) -> tuple | None:
                 for name in sorted(filenames):
                     path = os.path.join(dirpath, name)
                     entries.append((path, file_stamp(path)))
+                if parallel and dirpath == root and len(dirnames) >= 128:
+                    # Batch independent project trees, retaining discovery order.
+                    paths = [os.path.join(root, name) for name in dirnames]
+                    dirnames.clear()
+                    batches = (paths[i:i + 128] for i in range(0, len(paths), 128))
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        for batch in pool.map(lambda group: sessions_scan_signature(group, skip_dirs=skip_dirs),
+                                              batches):
+                            if batch is None:
+                                return None
+                            entries.extend(batch)
     except OSError:
         return None
     return tuple(entries)

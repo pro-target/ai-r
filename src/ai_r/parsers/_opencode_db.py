@@ -37,6 +37,7 @@ from hashlib import sha256
 from typing import Callable, Iterable, Optional, Tuple
 
 from .._local_index import digest, load_index, save_index, uuid_index_dir
+from . import _uuid_probe
 from .models import Message
 
 _EPOCH_ZERO = datetime.fromtimestamp(0, tz=timezone.utc)
@@ -124,20 +125,34 @@ def _update_row_hashes(hashes, table: str, rows: sqlite3.Cursor, *, collect: boo
 def verified_exclusions(
     conn: sqlite3.Connection, path: str, stamp: tuple, ids: set[str], seen: set[str], namespace: str,
     reader: Callable[[sqlite3.Connection, set[str]], dict[str, str]],
-    skip: Callable[[str, tuple, dict[str, str]], set[str]],
+    skip: _uuid_probe.DatabaseFilter,
+    *, history_sql: str | None = None,
 ) -> set[str] | None:
     """Discard non-matches only after resolving their current database and owner."""
     from ._history import mark_interrupted, try_source_stamp
 
     try:
-        fingerprints = database_fingerprints(conn, path, stamp, ids, namespace, reader)
+        misses: set[str] = set()
+        if stamp[0][2] >= _uuid_probe.MIN_DB_BYTES:
+            if history_sql:
+                conn.execute("EXPLAIN " + history_sql, ("",))
+            # A database generation identifies every row, including WAL
+            # changes. On a new generation, probe before decoding sessions.
+            fingerprint = digest(("generation", stamp))
+            fingerprints = dict.fromkeys(ids - seen, fingerprint)
+            excluded = skip.exclude(path, stamp, fingerprints, misses)
+            remaining = ids - seen - excluded
+            if remaining:
+                misses = _uuid_probe.database_misses(conn, remaining, skip.needle, path=path)
+        else:
+            fingerprints = database_fingerprints(conn, path, stamp, ids, namespace, reader)
     except sqlite3.Error:
         # A readable nonstandard schema can still use the ordinary reader.
         return None
     if try_source_stamp(path) != stamp:
         mark_interrupted()
         return None
-    return skip(path, stamp, {sid: fingerprints[sid] for sid in ids - seen})
+    return skip.exclude(path, stamp, {sid: fingerprints[sid] for sid in ids - seen}, misses)
 
 
 def database_fingerprints(

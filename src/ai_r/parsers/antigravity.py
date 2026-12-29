@@ -74,6 +74,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ._history import JsonlDiagnostics, mark_interrupted
+from ._uuid_probe import brain_candidates
 from ._sqlite_metadata import read_sqlite_metadata
 from .models import AgentName, Message, Session
 
@@ -1231,15 +1232,16 @@ def _scan_brain(
 
 def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
     """Return every Antigravity session across all search roots (deduped by uuid)."""
-    candidates_by_uuid: Dict[str, List[Tuple[Tuple[int, int, int, float], Path, int]]] = {}
-    subagent_indices: Dict[int, Dict[str, _BrainMeta]] = {}
-    workflow_indices: Dict[int, Dict[str, _BrainMeta]] = {}
+    return candidate_sessions(None, base_dir)
 
-    for root_idx, root in enumerate(_resolve_brain_roots(base_dir)):
+
+def candidate_sessions(needle: bytes | None, base_dir: Optional[str] = None) -> List[Session]:
+    candidates_by_uuid: Dict[str, List[Tuple[Path, int]]] = {}
+    metadata: Dict[int, Tuple[Dict[str, _BrainMeta], Dict[str, _BrainMeta]]] = {}
+    roots = _resolve_brain_roots(base_dir)
+    for root_idx, root in enumerate(roots):
         if not root.is_dir():
             continue
-        subagent_indices[root_idx] = _build_subagent_json_index(root)
-        workflow_indices[root_idx] = _build_workflow_task_index(root)
         try:
             brains = sorted(root.iterdir(), key=lambda p: p.name)
         except OSError:
@@ -1248,26 +1250,30 @@ def list_sessions(base_dir: Optional[str] = None) -> List[Session]:
         for brain in brains:
             if not brain.is_dir():
                 continue
-            rank = _brain_rank(brain, root_idx)
-            candidates_by_uuid.setdefault(brain.name, []).append(
-                (rank, brain, root_idx)
-            )
+            candidates_by_uuid.setdefault(brain.name, []).append((brain, root_idx))
 
     sessions: List[Session] = []
-    for candidates in candidates_by_uuid.values():
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        for _, brain, root_idx in candidates:
-            session = _scan_brain(
-                brain,
-                subagent_index=subagent_indices.get(root_idx),
-                workflow_index=workflow_indices.get(root_idx),
-            )
+    brains = [brain for group in candidates_by_uuid.values() for brain, _ in group]
+    matches = brain_candidates(brains, needle, _TRANSCRIPT_CANDIDATES) if needle else None
+    for uid, candidates in candidates_by_uuid.items():
+        if matches is not None and uid not in matches:
+            continue
+        if len(candidates) > 1:
+            candidates.sort(key=lambda item: _brain_rank(*item), reverse=True)
+        for brain, root_idx in candidates:
+            subagents: Dict[str, _BrainMeta] = {}
+            workflows: Dict[str, _BrainMeta] = {}
+            if needle is None or not any((brain / name).is_file() for name in _TRANSCRIPT_CANDIDATES):
+                if root_idx not in metadata:
+                    root = roots[root_idx]
+                    metadata[root_idx] = _build_subagent_json_index(root), _build_workflow_task_index(root)
+                subagents, workflows = metadata[root_idx]
+            session = _scan_brain(brain, subagent_index=subagents, workflow_index=workflows)
             if session is not None:
                 sessions.append(session)
                 break
 
-    sessions.sort(key=lambda s: s.date, reverse=True)
-    return sessions
+    return sorted(sessions, key=lambda s: s.date, reverse=True)
 
 
 def _find_brain(uuid: str, base_dir: Optional[str]) -> Path:

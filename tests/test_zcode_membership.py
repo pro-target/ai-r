@@ -20,6 +20,145 @@ def _restart(monkeypatch):
     monkeypatch.setattr(_common, "_msg_cache_bytes", 0)
 
 
+@pytest.mark.parametrize("agent", ["zcode", "opencode"])
+def test_large_db_candidates_follow_owner_and_retry_damage(
+    agent, fake_zcode_db, fake_opencode_db, monkeypatch
+):
+    from ai_r.parsers import _uuid_probe, opencode
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
+    monkeypatch.setenv("OPENCODE_DB", str(fake_opencode_db))
+    path = fake_zcode_db if agent == "zcode" else fake_opencode_db
+    parser = zcode if agent == "zcode" else opencode
+    mid = "zc-m-0" if agent == "zcode" else "m-0"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        data = json.dumps({"type": "text", "text": _NEEDLE.upper()}).replace("D736", r"\u0044736")
+        db.execute("UPDATE part SET data=?,session_id='other' WHERE message_id=?", (data, mid))
+        db.commit()
+        expected = query(agent=agent, text=_NEEDLE, limit=0, scanned_sessions_out={})
+        assert len(expected) == 1
+        read = parser.read_resolved_messages
+        reads = []
+
+        def trace(session):
+            reads.append(session.uuid)
+            return read(session)
+
+        monkeypatch.setattr(parser, "read_resolved_messages", trace)
+        _restart(monkeypatch)
+        assert query(agent=agent, text=_NEEDLE, limit=0) == expected
+        assert reads == [expected[0]["session_id"]]
+        for damaged in ("{", '{"v":1}\x00', '{"n":' + "1" * 4500 + "}", b'{"text":"\xff"}'):
+            db.execute("UPDATE part SET data=CAST(? AS TEXT) WHERE message_id=?", (damaged, mid))
+            db.commit()
+            for _ in range(2):
+                _restart(monkeypatch)
+                assert read_checked(query, agent=agent, text=_NEEDLE) == ([], True)
+
+
+def test_range_probe_retains_message_owner_and_damaged_rows(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _uuid_probe, _zcode_inventory as inventory
+
+    monkeypatch.setattr(inventory, "_FINGERPRINT_ROWS", 1)
+    monkeypatch.setattr(inventory, "WORKERS", 2)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("UPDATE part SET session_id='wrong',data=? WHERE message_id='zc-m-0'",
+                   (json.dumps({"type": "text", "text": _NEEDLE.upper()}),))
+        db.execute("UPDATE message SET data='{' WHERE session_id='sess_test-zc-2-sub'")
+        db.commit()
+        ids = {row[0] for row in db.execute("SELECT id FROM session")}
+        assert _uuid_probe.probe_ranges(db, str(fake_zcode_db), ids, _NEEDLE.encode()) == {
+            "sess_test-zc-1", "sess_test-zc-2-sub",
+        }
+
+
+@pytest.mark.parametrize("mode", ["dense", "sparse", "freelist_count", "page_count"])
+def test_range_probe_avoids_unhelpful_file_wide_hint(fake_zcode_db, monkeypatch, mode):
+    from ai_r.parsers import _uuid_probe, _zcode_inventory as inventory
+
+    monkeypatch.setattr(inventory, "_FINGERPRINT_ROWS", 1)
+    monkeypatch.setattr(inventory, "WORKERS", 2)
+    hints = []
+
+    def track(path, size, parts):
+        hints.append(size)
+        yield
+
+    monkeypatch.setattr(inventory, "_read_ahead", track)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        if mode == "sparse":
+            db.execute("CREATE TABLE temporary_data(data BLOB)")
+            db.execute("INSERT INTO temporary_data VALUES(zeroblob(1048576))")
+            db.execute("DROP TABLE temporary_data")
+        db.execute("UPDATE part SET data=? WHERE message_id='zc-m-0'",
+                   (json.dumps({"type": "text", "text": _NEEDLE}),))
+        db.commit()
+        ids = {row[0] for row in db.execute("SELECT id FROM session")}
+        def authorize(action, name, *args):
+            if action == sqlite3.SQLITE_PRAGMA and name == mode:
+                return sqlite3.SQLITE_IGNORE
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorize)
+        assert _uuid_probe.probe_ranges(db, str(fake_zcode_db), ids, _NEEDLE.encode()) == {"sess_test-zc-1"}
+        assert hints == ([fake_zcode_db.stat().st_size] if mode == "dense" else [])
+
+
+def test_invalid_message_id_preserves_damage_diagnostics(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _uuid_probe, _zcode_inventory
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
+    monkeypatch.setattr(_zcode_inventory, "_FINGERPRINT_ROWS", 1)
+    monkeypatch.setattr(_zcode_inventory, "WORKERS", 2)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("UPDATE message SET id=CAST(x'FF' AS TEXT) WHERE id='zc-m-0'")
+        db.execute("UPDATE part SET message_id=CAST(x'FF' AS TEXT),data='{' WHERE message_id='zc-m-0'")
+    expected = read_checked(query, agent="zcode", text=_NEEDLE, scanned_sessions_out={})
+    assert expected == ([], True)
+    for _ in range(2):
+        _restart(monkeypatch)
+        assert read_checked(query, agent="zcode", text=_NEEDLE) == expected
+
+
+def test_large_zcode_missing_part_column_reports_interruption(fake_zcode_db, monkeypatch):
+    from ai_r.parsers import _uuid_probe
+    from ai_r.parsers._history import read_checked
+
+    monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("ALTER TABLE part RENAME COLUMN sequence TO previous_sequence")
+    assert read_checked(query, agent="zcode", text=_NEEDLE) == ([], True)
+
+
+def test_uuid_search_skips_spawn_metadata_but_keeps_db_and_rollout(fake_zcode_db, fake_zcode_rollout, monkeypatch):
+    from ai_r.parsers import _uuid_probe
+
+    monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
+        db.execute("UPDATE part SET data=? WHERE message_id='zc-m-0'",
+                   (json.dumps({"type": "text", "text": _NEEDLE}),))
+    original = fake_zcode_rollout.read_text()
+    fake_zcode_rollout.write_text(original.replace("Scan the fixture tree for jsonl files", _NEEDLE))
+    expected = query(agent="zcode", text=_NEEDLE, limit=0, scanned_sessions_out={})
+    assert len({r["session_id"] for r in expected}) == 2
+    _restart(monkeypatch)
+    reads = []
+    load = zcode._subagent_meta_map
+
+    def trace():
+        reads.append(True)
+        return load()
+
+    monkeypatch.setattr(zcode, "_subagent_meta_map", trace)
+    assert query(agent="zcode", text=_NEEDLE, limit=0) == expected
+    assert not reads
+    assert any(s.parent_uuid and s.path == str(fake_zcode_rollout) for s in zcode.list_sessions())
+    assert len(reads) == 1
+
+
 def test_zcode_changed_wal_reuses_other_sessions(fake_zcode_db, fake_zcode_rollout, monkeypatch):
     read = zcode.read_resolved_messages
     reads = []
@@ -176,7 +315,7 @@ def test_shadowed_rowid_keeps_zcode_events_visible(fake_zcode_db, monkeypatch):
 
 
 def test_zcode_hashes_read_view_and_recover_after_worker_failure(fake_zcode_db, monkeypatch):
-    from ai_r.parsers import _zcode_inventory as inventory
+    from ai_r.parsers import _uuid_probe, _zcode_inventory as inventory
 
     with closing(sqlite3.connect(fake_zcode_db)) as db:
         ids = {sid for (sid,) in db.execute("SELECT id FROM session")}
@@ -192,6 +331,7 @@ def test_zcode_hashes_read_view_and_recover_after_worker_failure(fake_zcode_db, 
         assert inventory.session_fingerprints(db, ids) == expected
 
         db.executescript("ALTER TABLE part RENAME TO restored; CREATE VIEW part AS SELECT * FROM restored;")
+        monkeypatch.setattr(_uuid_probe, "MIN_DB_BYTES", 0)
         assert query(agent="zcode", text=_NEEDLE) == []
         db.execute("UPDATE restored SET data=? WHERE id='zc-p-0'", (json.dumps({"type": "text", "text": _NEEDLE}),))
         db.commit()

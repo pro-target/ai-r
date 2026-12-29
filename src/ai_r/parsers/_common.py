@@ -24,7 +24,7 @@ import threading
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Tuple
 
 from ..redact import truncate_title
 from ._history import JsonlDiagnostics, mark_interrupted, read_checked, source_stamp
@@ -72,6 +72,7 @@ def iter_jsonl_records(
     max_line_bytes: int = MAX_JSONL_LINE_BYTES,
     max_total_bytes: int = MAX_JSONL_TOTAL_BYTES,
     errors: str = "replace",
+    source: Callable[[int], bytes] | None = None,
 ) -> Iterator[dict]:
     """Yield each valid ``dict`` record from a JSONL file, guarded.
 
@@ -103,15 +104,14 @@ def iter_jsonl_records(
     try:
         # Distinguish invalid bytes from a literal replacement character.
         decoder = "surrogateescape" if errors == "replace" and diagnostics is not None else errors
-        with jsonl_reader(path, decoder) as read:
+        with jsonl_reader(path, decoder, source) as read:
             remaining = max(0, max_total_bytes)
             pending = ""
             over_long = False  # current physical line already exceeded cap
-            # A UUID lookup needs only the initial header in most rollouts.
-            read_size = 8192 if path.name.endswith(".jsonl.zst") else 1024 * 1024
+            read_size = 8192
             while True:
                 chunk = read(min(read_size, remaining + 1))
-                read_size = 1024 * 1024
+                read_size = min(1024 * 1024, read_size * 8) if source else 1024 * 1024
                 if not chunk:
                     break
                 if len(chunk) > remaining:
