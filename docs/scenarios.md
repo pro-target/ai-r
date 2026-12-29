@@ -103,6 +103,9 @@ Expect an interruption and the match from the surviving copy. A retry on
 stable files must agree with direct reading.
 Append to a matching live rollout at the same point. Expect the match and
 an interruption, even when the file has no other copies.
+Check `interrupted: true` in the MCP and CLI JSON responses for both a
+match and an empty result. A stable retry must omit the flag and preserve
+the events when the append added no new match.
 For Codex, split a UUID across the first 8 KiB boundary of a compressed
 rollout. Verify the match and check that a miss opens the decoder only once.
 Interrupt the probe after the header and verify recovery of readable events.

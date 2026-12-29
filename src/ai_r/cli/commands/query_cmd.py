@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from typing import Any
 
 from ai_r.cli.shared import (
@@ -74,12 +75,15 @@ def _parse_n(raw: Any) -> Any:
 
 def _run_query(args: argparse.Namespace) -> int:
     """Run the ``query`` subcommand over :func:`ai_r.events.query.query`."""
+    from ai_r.events._projection import query_response
     from ai_r.events.query import query as _query_core
+    from ai_r.parsers._history import read_checked
 
     redactions: dict[str, int] = {}
     semantic_info: dict[str, Any] = {}
     try:
-        events = _query_core(
+        events, interrupted = read_checked(
+            _query_core,
             type=args.event_type,
             agent=args.agent,
             session=args.session,
@@ -112,13 +116,15 @@ def _run_query(args: argparse.Namespace) -> int:
         return _exit_with_error(str(exc), code=2)
 
     if args.json:
-        payload: dict[str, Any] = {"events": events, "count": len(events)}
+        payload = query_response(events, interrupted, preview=False)
         if redactions:
             payload["redactions"] = redactions
         if semantic_info:
             payload["semantic"] = semantic_info
         return _dump_json(payload)
 
+    if interrupted:
+        print("ai-r: query interrupted; results may be incomplete", file=sys.stderr)
     if not events:
         print("no events found")
         return 0

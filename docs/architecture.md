@@ -578,6 +578,9 @@ can invalidate one agent's memberships independently.
 Unscoped UUID searches check inventories and build matching events concurrently
 with up to four threads. Codex and ZCode start first. Each worker reports its
 own read interruptions. The reader merges the results in the original agent order.
+The MCP and CLI query wrappers use the same per-request interruption check.
+They retain available events and signal an interrupted read separately from
+preview truncation and empty-result diagnostics.
 On a cold search, `parsers/_uuid_probe.py` checks UTF-8 bytes before decoding
 events. It keeps possible matches, including Unicode escapes for UUID
 characters. It checks each chunk directly and joins only the 35-byte prefix

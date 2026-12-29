@@ -118,6 +118,7 @@ from ai_r.redact import (  # noqa: E402
     merge_redaction_counts as _merge_redactions,
     redact_value as _redact_value,
 )
+from ai_r.events._projection import query_response  # noqa: E402
 from ai_r.events import (  # noqa: E402
     query as _query_core,
     plan as _plan_core,
@@ -229,44 +230,6 @@ def _redact_fields(
         if counts:
             obj[field] = new_val
             _merge_redactions(redactions, counts)
-
-
-# Reference-by-default boundary (scenario QRY-1): the ``query`` MCP wrapper
-# cuts every emitted event ``text`` to this many characters — the full body
-# stays on-demand via ``get_body``.
-_EVENT_TEXT_PREVIEW_CHARS = 160
-
-# Attached to every truncated preview so a consumer agent can never mistake
-# the cut for "the transcript has no more text" — the full body is always
-# one get_body(id) away.
-_TEXT_NOTE = "preview only; full body via get_body(id)"
-
-
-def _preview_event_texts(
-    events: List[dict[str, Any]],
-    max_chars: int = _EVENT_TEXT_PREVIEW_CHARS,
-) -> None:
-    """Cut each event's ``text`` to a preview, in place (QRY-1 contract).
-
-    Output-boundary projection ONLY: the core (:mod:`ai_r.events.query`) and
-    every in-process consumer of full event text (``plan`` / ``diff`` /
-    ``session_stats`` / ``session_diff`` / ``find_*``) keep seeing the full
-    text — this runs on the MCP wrapper's already-materialized row dicts.
-    It also runs AFTER emission-time redaction (the core redacts before
-    returning), so a secret at the head of a long body is masked in the
-    preview too.  A real cut is marked with a trailing ``…``,
-    ``text_truncated: true`` AND a ``text_note`` pointing at the retrieval
-    path (a consumer must never read the cut as "no more text exists");
-    shorter texts are left untouched (no flag, no note).
-    ``id`` / ``refs`` / ``sha256`` are never modified, so ``get_body(id)``
-    still resolves the full body.
-    """
-    for ev in events:
-        text = ev.get("text")
-        if isinstance(text, str) and len(text) > max_chars:
-            ev["text"] = text[:max_chars] + "…"
-            ev["text_truncated"] = True
-            ev["text_note"] = _TEXT_NOTE
 
 
 def _unknown_tool_args(
@@ -2754,7 +2717,9 @@ def query(
     ``{"error": ..., "message": ...}`` dict on invalid arguments.  When
     ``count == 0`` the dict additionally carries ``diagnostics`` (scanned
     agents + session counts, corpus date bounds, cause hints) so an empty
-    result is explainable.
+    result is explainable. The top-level ``interrupted: true`` flags a read
+    interruption, even when events were returned. Retry on stable sources
+    before treating the result as complete.
     """
     if kind is not None:
         return {
@@ -2772,7 +2737,8 @@ def query(
     redactions: dict[str, int] = {}
     semantic_info: dict[str, Any] = {}
     try:
-        events = _query_core(
+        events, interrupted = read_checked(
+            _query_core,
             type=type,
             agent=agent,
             session=session,
@@ -2805,20 +2771,7 @@ def query(
         )
     except ValueError as exc:
         return {"error": "invalid_argument", "message": str(exc)}
-    # Reference-by-default (QRY-1): cut emitted ``text`` to a preview at the
-    # output boundary — AFTER the core's emission-time redaction, so secrets
-    # in a long head are masked before the cut.  In-process consumers call
-    # the core directly and keep the full text.
-    _preview_event_texts(events)
-    result: dict[str, Any] = {"events": events, "count": len(events)}
-    previews_truncated = sum(
-        1 for ev in events if ev.get("text_truncated") is True
-    )
-    if previews_truncated:
-        # Honest signal: N previews were cut here, but the full bodies are
-        # NOT missing — each carries ``text_note`` and resolves via
-        # ``get_body(id)``.
-        result["previews_truncated"] = previews_truncated
+    result = query_response(events, interrupted, preview=True)
     if redactions:
         result["redactions"] = redactions
     if semantic_info:
