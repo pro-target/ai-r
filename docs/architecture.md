@@ -1101,3 +1101,5 @@ and retains up to 1,024 edges and 64 related sessions. These bounds do not
 limit the time spent enumerating the underlying session store. The order
 uses first-event timestamps and flags contradictory mentions. The caller
 decides whether a newer reader continued the work.
+
+Project-scoped CLI, MCP and event scans use `project_paths.py` to match recorded directories through verified local aliases. See [session origin](methods.md#session-origin-project_dir--launch_surface).

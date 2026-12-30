@@ -886,3 +886,55 @@ def test_antigravity_d6_mid_text_user_request_not_origin_human(
     assert len(user_evs) == 1
     assert user_evs[0]["origin"] == "ambiguous"
     assert {"origin": "human"} not in user_evs[0]["refs"]
+
+
+def test_list_project_relocation(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("AI_R_HOME", str(fake_home))
+    new = fake_home / "group" / "library"
+    new.mkdir(parents=True)
+    old = fake_home / "work" / "old-library"
+    old.parent.mkdir()
+    old.symlink_to(new, target_is_directory=True)
+    other = fake_home / "work" / "old-library-tools"
+    config = fake_home / ".config" / "ai-r" / "project-aliases.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({str(old): str(new)}))
+    config.chmod(0o600)
+    for uid, root in [("old-session", old / "retired-subdir"), ("new-session", new),
+                      ("other-session", other)]:
+        _write_claude_proj_session(fake_home, uid, cwd=str(root), ts="2026-08-01T09:00:00Z")
+
+    def found(project):
+        rc, stdout, stderr = _run_inproc(
+            ["list", "--agent", "claude", "--project", str(project), "--all", "--json"],
+            env={"AI_R_HOME": str(fake_home)},
+        )
+        assert rc == 0, stderr
+        return {s["uuid"] for s in json.loads(stdout)}
+
+    for root in (old, new):
+        assert found(root) == {"old-session", "new-session"}
+    assert found(old.parent) == {"old-session", "new-session", "other-session"}
+    listed = m.list_sessions(agent="claude", project_dir=str(new))["sessions"]
+    assert {s["uuid"]: s["project_dir"] for s in listed} == {
+        "old-session": str(old / "retired-subdir"), "new-session": str(new),
+    }
+    for subset in (None, ["old-session", "new-session", "other-session"]):
+        result = m.query(type="user_turn", agent="claude", project_dir=str(old), session=subset)
+        assert {e["session_id"] for e in result["events"]} == {"old-session", "new-session"}
+    assert found(new / "retired-subdir") == {"old-session"}
+    assert found("OLD-LIBRARY") == {"old-session", "other-session"}
+    assert found("library-tools") == {"other-session"}
+    old.unlink()
+    other.mkdir()
+    old.symlink_to(other, target_is_directory=True)
+    assert found(new) == {"new-session"}
+    assert found(other) == {"other-session"}
+
+
+def test_project_filter_rejects_parent_traversal():
+    from ai_r.project_paths import project_matcher
+
+    assert not project_matcher("/work/library")("/work/library/../different")
+    assert not project_matcher("/work/library/../different")("/work/library/../different")

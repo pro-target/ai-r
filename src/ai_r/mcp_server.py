@@ -97,9 +97,9 @@ from ai_r.tokens import (  # noqa: E402
     tokens_by_model,
 )
 from ai_r.parsers import AgentName, ParserModule, Session  # noqa: E402
+from ai_r.project_paths import project_matcher
 from ai_r.parsers._common import (  # noqa: E402
     _cached_agent_sessions,
-    project_dir_matches,
     source_stamp,
 )
 from ai_r.parsers._noise import NOISE_MODES, noise_allows  # noqa: E402
@@ -1053,6 +1053,7 @@ def list_sessions(
     except ValueError as exc:
         return {"error": "invalid_argument", "message": str(exc)}
 
+    matches = project_matcher(project_dir) if project_dir is not None else None
     summaries: List[dict[str, Any]] = []
     # Per-agent list_sessions() results, reused by the empty-result
     # diagnostics below so an empty inventory never pays for a second scan.
@@ -1101,9 +1102,7 @@ def list_sessions(
                 continue
             if not noise_allows(session, noise):
                 continue
-            if project_dir is not None and not project_dir_matches(
-                session.project_dir, project_dir
-            ):
+            if matches is not None and not matches(session.project_dir):
                 continue
             kept_sessions.append(session)
 
