@@ -8,7 +8,7 @@ import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from ai_r.cli.shared import (
     _add_filter_group,
@@ -22,11 +22,9 @@ from ai_r.cli.shared import (
     _validate_date_args,
 )
 from ai_r.parsers import PARSERS as _PARSERS, target_agents as _target_agents
-from ai_r.parsers._common import (
-    _parse_iso_timestamp,
-    project_dir_matches,
-)
+from ai_r.parsers._common import _parse_iso_timestamp
 from ai_r.parsers._noise import noise_allows
+from ai_r.project_paths import project_matcher
 
 _EPOCH_MIN = datetime.min.replace(tzinfo=timezone.utc)
 
@@ -87,21 +85,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     list_p.set_defaults(func=_run_list)
 
 
-def _passes_project_filter(session: Any, project_filter: Optional[str]) -> bool:
-    """Return True when ``session.project_dir`` matches ``project_filter``."""
-    if project_filter is None:
-        return True
-    cand = getattr(session, "project_dir", None)
-    if not cand:
-        return False
-    if "/" in project_filter or project_filter.startswith("~"):
-        wanted = (
-            os.path.expanduser(project_filter)
-            if project_filter.startswith("~")
-            else project_filter
-        )
-        return project_dir_matches(cand, wanted)
-    return project_filter.lower() in cand.lower()
+def _project_filter(value: str) -> Callable[[str | None], bool]:
+    if "/" in value or value.startswith("~"):
+        return project_matcher(os.path.expanduser(value))
+    needle = value.lower()
+    return lambda candidate: bool(candidate and needle in candidate.lower())
 
 
 def _run_list(args: argparse.Namespace) -> int:
@@ -118,6 +106,7 @@ def _run_list(args: argparse.Namespace) -> int:
         if not project_filter:
             return _exit_with_error("--project must be a non-empty string")
 
+    matches = _project_filter(project_filter) if project_filter else None
     kind = getattr(args, "kind", None)
     noise = getattr(args, "noise", "include")
 
@@ -140,7 +129,7 @@ def _run_list(args: argparse.Namespace) -> int:
                 continue
             if not noise_allows(session, noise):
                 continue
-            if not _passes_project_filter(session, project_filter):
+            if matches is not None and not matches(session.project_dir):
                 continue
             if _passes_date_filters(session, args):
                 summaries.append(_session_to_dict(session))

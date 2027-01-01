@@ -223,6 +223,7 @@ call. Include an unrelated command, an orphan result and a quoted refusal.
 - **Steps:** `mcp__ai-r__query(agent="claude", type="user_turn", project_dir="/home/u/dev/x")`; then `project_dir="/nowhere"`; then `project_dir=""`.
 - **Expected:** The first call returns only events of the `/home/u/dev/x` and `/home/u/dev/x/sub` sessions — the sibling `/home/u/dev/xy` is excluded (prefix ≠ subpath); `/nowhere` returns `count=0` with `diagnostics.filters.project_dir` echoed; `""` returns `{"error": "invalid_argument", …}`.
 - **Pass criteria:** GO when descendant sessions are included, the path boundary excludes the sibling, absence of signal never matches, and the blank filter is a loud error.
+- **Relocation variant:** Point `/home/u/dev/x` at `/home/u/group/x` with a symlink. Configure `{"/home/u/dev/x":"/home/u/group/x"}` in `$AI_R_HOME/.config/ai-r/project-aliases.json` (mode `0600`). Add a session recorded under `/home/u/group/x`. Both roots must return the same three sessions with their original paths. Retarget the link and repeat. Each root must now match only its own history.
 
 ### QRY-11 — wrapper-aware `tool_kind` + real names under wrappers (`tool_resolved`)
 - **Function:** `query`
