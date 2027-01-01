@@ -888,6 +888,10 @@ def test_antigravity_d6_mid_text_user_request_not_origin_human(
     assert {"origin": "human"} not in user_evs[0]["refs"]
 
 
+@pytest.mark.skipif(
+    not all(hasattr(os, key) for key in ("O_NOFOLLOW", "O_NONBLOCK", "getuid")),
+    reason="verified aliases require owner and symlink checks",
+)
 def test_list_project_relocation(tmp_path, monkeypatch):
     fake_home = tmp_path / "home"
     monkeypatch.setenv("AI_R_HOME", str(fake_home))
@@ -931,6 +935,39 @@ def test_list_project_relocation(tmp_path, monkeypatch):
     old.symlink_to(other, target_is_directory=True)
     assert found(new) == {"new-session"}
     assert found(other) == {"other-session"}
+
+
+@pytest.mark.skipif(
+    not all(hasattr(os, key) for key in ("O_NOFOLLOW", "O_NONBLOCK", "getuid")),
+    reason="verified aliases require owner and symlink checks",
+)
+def test_nested_project_relocation(tmp_path, monkeypatch):
+    from ai_r.project_paths import project_matcher
+
+    monkeypatch.setenv("AI_R_HOME", str(tmp_path))
+    old, new, tools = (tmp_path / name for name in ("old", "new", "tools"))
+    new.mkdir()
+    tools.mkdir()
+    old.symlink_to(new)
+    (new / "tools").symlink_to(tools)
+    config = tmp_path / ".config/ai-r/project-aliases.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({str(old / "tools"): str(tools), str(old): str(new)}))
+    config.chmod(0o600)
+    for root in (old, new):
+        matches = project_matcher(str(root))
+        assert matches(str(old / "tools/job"))
+        assert matches(str(new / "tools/job"))
+        assert matches(str(tools / "job"))
+        assert not matches(str(tmp_path / "tools-extra/job"))
+    assert project_matcher(str(new / "tools"))(str(old / "tools/job"))
+
+
+def test_project_filter_unresolvable_home(monkeypatch):
+    from ai_r.project_paths import project_matcher
+
+    monkeypatch.setenv("AI_R_HOME", "~missing-user-for-test")
+    assert project_matcher("/work/library")("/work/library/sub")
 
 
 def test_project_filter_rejects_parent_traversal():

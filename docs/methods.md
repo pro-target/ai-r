@@ -288,7 +288,8 @@ To retain path-based session discovery after a local move, create a user-owned
 physical project directories, for example `{"/work/old-lib":"/work/group/lib"}`.
 Set the configuration file mode to `0600` (group- or world-writable files are ignored).
 Each link must still resolve to its configured directory. A missing or retargeted link
-stops matching across that pair. Recorded paths, substring filtering and native session
+stops matching across that pair. Paths containing a `..` component are excluded from
+absolute project filters. Recorded paths, substring filtering and native session
 files stay unchanged. With `AI_R_HOME`, the configuration lives under that home.
 
 ## Session recency (`last_activity` + `age_sec` + `activity`)

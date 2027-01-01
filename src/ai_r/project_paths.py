@@ -11,9 +11,9 @@ from typing import Callable
 def _aliases() -> dict[str, str]:
     if not all(hasattr(os, key) for key in ("O_NOFOLLOW", "O_NONBLOCK", "getuid")):
         return {}
-    home = Path(os.environ.get("AI_R_HOME") or Path.home()).expanduser()
-    config = home / ".config" / "ai-r" / "project-aliases.json"
     try:
+        home = Path(os.environ.get("AI_R_HOME") or Path.home()).expanduser()
+        config = home / ".config" / "ai-r" / "project-aliases.json"
         # This file is owner configuration, never parser or transcript input.
         fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as source:
@@ -22,7 +22,7 @@ def _aliases() -> dict[str, str]:
                     or info.st_mode & 0o022 or info.st_size > 65536):
                 return {}
             pairs = json.loads(source.read(65537))
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RuntimeError):
         return {}
     if not isinstance(pairs, dict) or len(pairs) > 128:
         return {}
@@ -40,6 +40,12 @@ def _aliases() -> dict[str, str]:
                 verified[str(origin)] = str(target)
         except (OSError, RuntimeError, ValueError):
             continue
+    # A nested link is also reachable through its parent's verified target.
+    for link in sorted(verified, key=len):
+        parent, _, name = link.rpartition("/")
+        physical = _canonical(parent, verified)
+        if physical != parent:
+            verified[physical + "/" + name] = verified[link]
     return verified
 
 
@@ -58,8 +64,14 @@ def project_matcher(wanted: str) -> Callable[[str | None], bool]:
     """Resolve configured root aliases once per scan, preserving historical origins."""
     aliases = _aliases() if wanted.startswith("/") else {}
     base = _canonical(wanted.rstrip("/") or "/", aliases)
-    prefix = base.rstrip("/") + "/"
-    roots = {base, *(target for link, target in aliases.items() if link.startswith(prefix))}
+    roots = {base}
+    pending = [base]
+    while pending:
+        prefix = pending.pop().rstrip("/") + "/"
+        for link, target in aliases.items():
+            if link.startswith(prefix) and target not in roots:
+                roots.add(target)
+                pending.append(target)
     prefixes = tuple(root.rstrip("/") + "/" for root in roots)
 
     def matches(candidate: str | None) -> bool:
