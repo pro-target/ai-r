@@ -460,6 +460,19 @@ def _project_dir_from_slug(slug: str) -> Optional[str]:
 _SPAWN_TOOL_NAMES = ("Task", "Agent")
 
 
+def _queued_notification(record: dict) -> Optional[str]:
+    """Claude can persist a delivered background result as a queued attachment."""
+    if record.get("type") != "attachment":
+        return None
+    attachment = record.get("attachment")
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+        return None
+    if attachment.get("commandMode") != "task-notification":
+        return None
+    prompt = attachment.get("prompt")
+    return prompt if isinstance(prompt, str) and prompt.strip() else None
+
+
 def _scan_file(
     jsonl_path: Path, base_dir: Optional[Path] = None
 ) -> Optional[Session]:
@@ -578,7 +591,7 @@ def _scan_file(
                 and first_user_text is None
             ):
                 first_user_text = text
-        elif rec_type == "assistant":
+        elif rec_type == "assistant" or _queued_notification(record) is not None:
             message_count += 1
 
     title = _resolve_title(custom_title, ai_title, first_user_text, jsonl_path)
@@ -1580,9 +1593,19 @@ def _message_from_record(record: dict) -> Optional[Message]:
     The record→Message half of :func:`_parse_jsonl_line`, factored out so
     the generator-driven extraction loop can reuse it without a redundant
     ``json.loads``.  Returns ``None`` for records whose ``type`` is not
-    ``"user"``/``"assistant"``.
+    ``"user"``/``"assistant"`` or a queued task notification.
     """
     rec_type = record.get("type")
+    if rec_type == "attachment":
+        prompt = _queued_notification(record)
+        if prompt is None:
+            return None
+        return Message(
+            role="user",
+            text=prompt,
+            timestamp=_parse_iso_timestamp(record.get("timestamp", "")),
+            extra={"claude_origin_kind": "task-notification", "queued_notification": True},
+        )
     if rec_type not in ("user", "assistant"):
         return None
     payload = record.get("message") or {}
@@ -1739,8 +1762,8 @@ def _message_from_record(record: dict) -> Optional[Message]:
 def _extract_messages_from_jsonl(path: Path) -> List[Message]:
     """Read a Claude JSONL file into structured :class:`Message` objects.
 
-    Lines that are not valid JSON or not ``user``/``assistant`` records
-    are silently skipped.  An :class:`OSError` reading the file returns
+    Keep user and assistant records and queued task notifications.
+    An :class:`OSError` reading the file returns
     whatever was collected so far.
     """
     messages: List[Message] = []

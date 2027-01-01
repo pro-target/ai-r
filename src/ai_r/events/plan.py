@@ -24,7 +24,7 @@ from typing import (
 )
 
 from ai_r.parsers import PARSERS, coerce_agent, target_agents
-from ai_r.parsers._common import _cached_agent_sessions, cached_read_messages
+from ai_r.parsers._common import cached_read_messages
 from ai_r.redact import merge_redaction_counts, redact_value
 
 from ai_r.events._common import _coerce_tool_input, _plan_ref_value
@@ -35,6 +35,7 @@ from ai_r.events.model import (
     _normalize_task_key,
     _plan_responses_for_session,
     _plan_signals_for_session,
+    _scoped_messages,
     iter_events,
 )
 from ai_r.events.query import query
@@ -207,23 +208,23 @@ def _session_plan_context(
     """
     for agent_name in target_agents(agent_hint):
         parser = PARSERS[agent_name]
-        for sess in _cached_agent_sessions(agent_name.value, parser):
+        try:
+            if not parser.session_exists(session_id):
+                continue
+            sess = parser.read_session(session_id)
             if sess.uuid != session_id:
                 continue
-            try:
-                messages = cached_read_messages(
-                    agent_name.value, parser, sess.uuid
-                )
-            except (FileNotFoundError, ValueError, OSError):
-                return [], []
-            agent_lc = agent_name.value.lower()
-            signals = _plan_signals_for_session(
-                messages,
-                agent=agent_lc,
-                session_path=getattr(sess, "path", "") or "",
-            )
-            responses = _plan_responses_for_session(messages, agent=agent_lc)
-            return signals, responses
+            messages = _scoped_messages(agent_name.value, parser, sess)
+        except (FileNotFoundError, ValueError, OSError):
+            return [], []
+        agent_lc = agent_name.value.lower()
+        signals = _plan_signals_for_session(
+            messages,
+            agent=agent_lc,
+            session_path=getattr(sess, "path", "") or "",
+        )
+        responses = _plan_responses_for_session(messages, agent=agent_lc)
+        return signals, responses
     return [], []
 
 
@@ -543,26 +544,8 @@ def _resolve_plan_signal(event_id: str) -> Optional[_PlanSignal]:
     owning = next((e for e in stream if e.id == event_id), None)
     if owning is None:
         return None
-    for agent_name in target_agents(owning.agent):
-        parser = PARSERS[agent_name]
-        for sess in _cached_agent_sessions(agent_name.value, parser):
-            if sess.uuid != session_id:
-                continue
-            try:
-                messages = cached_read_messages(
-                    agent_name.value, parser, sess.uuid
-                )
-            except (FileNotFoundError, ValueError, OSError):
-                return None
-            signals = _plan_signals_for_session(
-                messages,
-                agent=agent_name.value.lower(),
-                session_path=getattr(sess, "path", "") or "",
-            )
-            if 0 <= ordinal < len(signals):
-                return signals[ordinal]
-            return None
-    return None
+    signals, _ = _session_plan_context(session_id, owning.agent)
+    return signals[ordinal] if ordinal < len(signals) else None
 
 
 # Default char cap on a returned ``get_body`` body/text.  Generous — normal

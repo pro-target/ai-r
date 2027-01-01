@@ -163,7 +163,8 @@ def _walk_relative(
             if not n_all and len(out) >= n:
                 break
         j += step
-    out.sort(key=lambda e: int(e.id.rsplit(":", 1)[-1]))
+    if direction == "prev":
+        out.reverse()
     return out
 
 

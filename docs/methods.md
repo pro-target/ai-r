@@ -118,6 +118,15 @@ turns. Tool-error counts remain available. Edit and write calls expose
 `file` alongside the reference, so `aggregate(rows, group_by="file")`
 works directly. Redaction applies to both copies after filtering.
 
+Claude can record a background task notification as a user message or as
+an `attachment` with `type="queued_command"` and `commandMode="task-notification"`.
+Both are visible in `read_session` and `query` with `origin="harness"`. Queue
+operations do not add turns. A queued notification uses a content-based
+`<session>:tn<sha256>` reference so existing numeric event IDs keep their meaning.
+Repeated identical notices receive a suffix (`-1`, `-2`, and so on).
+Use `get_body` for its full text. A notification is not a user instruction
+or evidence that the reported work succeeded.
+
 For a Codex `agent_message` with visible text, the `assistant_turn` row includes
 an `agent_message` object. It carries the recorded `author` and `recipient` when
 available, and `encrypted: true` if the record has an encrypted part. The
@@ -147,6 +156,10 @@ The proposed order is marked ambiguous when evidence conflicts.
 **Grouping by task = `task_id` (stable key):** for Claude it's the plan slug `plans/<slug>.md` (Write carries the path directly; `ExitPlanMode` without a path inherits the slug of the nearest preceding plan-Write in the session; if there is no slug yet — fallback to the normalized title). For Antigravity — the `implementation_plan.md` path on legacy file-backed brains, or the normalized title for v1.5+ `exit_plan_mode` (`args.plan`) / `enter_plan_mode` (`args.reason`) calls (carrying `status: "approved" | "rejected"` from the correlated `tool_result`). For Codex (no file) — the normalized title (a continuous `update_plan` run). Keyed by slug, NOT by title, because the title drifts within one iteration chain (decorations change the heading) — on real data that split one task into several. In a group the last plan_event by (ts, seq) = `final`, the earlier ones = `draft`; strictly earlier tasks (a DIFFERENT slug) = `completed_major`. The internal parser→signal table (`ExitPlanMode`/`Write plans/*.md`/`update_plan`/`implementation_plan.md`/`exit_plan_mode`/`enter_plan_mode`) is an implementation detail, invisible from outside.
 
 ## Plan iterations (final body, feedback, versions, rounds)
+
+For a specific session, `plan` and feedback references resolve the source
+directly without listing unrelated sessions. The same version and comment
+ordering applies to both scoped and unscoped calls.
 
 By default `plan` returns everything a consumer needs to replay a plan-approval iteration without inlining every draft (measured ≈×3.7 cheaper than "all bodies"; F3.4):
 

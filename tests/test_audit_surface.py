@@ -31,6 +31,69 @@ def test_file_grouping(audit_session):
     assert aggregate(rows, group_by="file")["groups"] == [{"group": "/repo/demo.py", "count": 2}]
 
 
+def test_claude_queued_notifications(audit_session, tmp_sessions_dir, capsys):
+    from ai_r.parsers import claude
+
+    path = next(tmp_sessions_dir.rglob("*.jsonl"))
+    scope = dict(agent="claude", session=audit_session)
+    before = query(**scope)
+    rows = path.read_text().splitlines()
+    prompt = "<task-notification><task-id>worker</task-id>finished</task-notification>"
+    entry = {"type": "queued_command", "commandMode": "task-notification", "prompt": prompt}
+    extra = [
+        {"type": "queue-operation", "operation": "enqueue", "content": prompt},
+        {"type": "queue-operation", "operation": "dequeue", "content": prompt},
+        {"type": "attachment", "attachment": dict(entry, commandMode="prompt")},
+        {"type": "attachment", "attachment": dict(entry, prompt=[])},
+        {"type": "attachment", "attachment": dict(entry, prompt=" ")},
+        {"type": "attachment", "attachment": entry},
+    ]
+    rows[2:2] = [json.dumps(dict(row, timestamp="2026-07-19T12:00:01.5Z")) for row in extra]
+    path.write_text("\n".join(rows) + "\n")
+    session = claude.read_session(audit_session)
+    messages = claude.read_messages(audit_session)
+    assert session.message_count == len(messages) == 4
+    assert [m.text for m in messages if m.text][-1] == prompt
+    assert [m.text for m in claude.read_session_incremental(audit_session)[0]] == [
+        m.text for m in messages
+    ]
+    assert [r["text"] for r in query(**scope, origin="human")] == ["Check this file"]
+    notices = query(**scope, origin="harness")
+    assert [r["text"] for r in notices] == [messages[1].text, prompt]
+    assert notices[-1]["id"].startswith(f"{audit_session}:tn")
+    assert [(r["id"], r["sha256"]) for r in query(**scope) if r != notices[-1]] == [
+        (r["id"], r["sha256"]) for r in before
+    ]
+    assert query(**scope, relative_to=before[-1]["id"], direction="prev", n=2) == notices
+    assert query(**scope, relative_to=notices[-1]["id"], direction="prev", n=1) == notices[:1]
+    assert mcp_server.get_body(notices[-1]["id"], agent="claude")["text"] == prompt
+    assert main(["get-body", notices[-1]["id"], "--agent", "claude", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["text"] == prompt
+    notice = mcp_server.read_session(audit_session, agent="claude")["messages"][2]
+    assert notice["content"] == prompt and notice["origin"] == "harness"
+    tools = query(**scope, type="tool_call", with_intent=True)
+    assert [row["id"] for row in tools] == [r["id"] for r in before[-2:]]
+    assert all(row["intent"] == "Check this file" for row in tools)
+    # A second delivery before the first one must not hijack its saved link.
+    second = json.dumps(dict(extra[-1], attachment=dict(entry, prompt="Second result")))
+    rows.insert(-2, second)
+    path.write_text("\n".join(rows) + "\n")
+    updated = query(**scope, origin="harness")
+    assert len(updated) == 3 and len({r["id"] for r in updated}) == 3
+    assert mcp_server.get_body(notices[-1]["id"], agent="claude")["text"] == prompt
+    rows.insert(-2, rows[-2])
+    path.write_text("\n".join(rows) + "\n")
+    assert len({r["id"] for r in query(**scope, origin="harness")}) == 4
+
+
+def test_invalid_notification_refs():
+    from ai_r.cli.commands.get_body_cmd import _validate_event_id
+
+    for tail in ("tn²", "tn00", "tn", "tn0", "tn" + "a" * 64 + "-0"):
+        with pytest.raises(ValueError):
+            _validate_event_id("session:" + tail)
+
+
 def test_file_redaction_is_consistent(audit_session, tmp_sessions_dir):
     path = next(tmp_sessions_dir.rglob("*.jsonl"))
     secret = "sk-" + "a1" * 18

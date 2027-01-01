@@ -693,6 +693,8 @@ def _project_messages(
         # shape stays {user|assistant}.
         role = m.role if m.role in ("user", "assistant") else "user"
         entry: dict[str, Any] = {"role": role, "content": content}
+        if getattr(m, "extra", {}).get("claude_origin_kind") == "task-notification":
+            entry["origin"] = "harness"
         # Reasoning (opt-in): surface model thinking as a SEPARATE field so it
         # never contaminates ``content``.  Absent by default (byte-identical
         # historical shape); present only when requested AND the message

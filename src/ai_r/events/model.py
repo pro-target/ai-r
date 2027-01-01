@@ -789,6 +789,7 @@ def _messages_to_events(
     """
     events: List[Event] = []
     seq = 0
+    notifications: Counter[str] = Counter()
     session_iso = iso(session_ts) if session_ts is not None else None
 
     # Correlate tool_result outcomes back to their calls by ``tool_use_id``.
@@ -860,6 +861,7 @@ def _messages_to_events(
                     origin = extra.get("origin")
                     if isinstance(origin, str) and origin:
                         refs_list.append({"origin": origin})
+                # The newly visible attachment must not renumber saved event links.
                 event = _mk_event(
                     session_id=session_id, agent=agent, seq=seq, ts=ts_iso,
                     event_type="user_turn", text=text, refs=tuple(refs_list),
@@ -867,8 +869,16 @@ def _messages_to_events(
                 )
                 # Provenance enrichment keeps previously published content hashes stable.
                 user_refs = tuple(ref for ref in refs_list if "origin" not in ref)
+                if agent == "claude" and isinstance(extra, dict) and extra.get("queued_notification"):
+                    key = f"{session_id}:tn{event.sha256}"
+                    if notifications[key]:
+                        event = replace(event, id=f"{key}-{notifications[key]}")
+                    else:
+                        event = replace(event, id=key)
+                    notifications[key] += 1
+                else:
+                    seq += 1
                 events.append(replace(event, refs=(*user_refs, {"origin": classify_origin(msg)})))
-                seq += 1
             continue
 
         if role == "assistant":
@@ -1020,6 +1030,16 @@ def _descendant_uuids(sessions: Sequence[Any], root_uuid: str) -> "frozenset[str
     return frozenset(descendants)
 
 
+def _scoped_messages(agent: str, parser: Any, session: Any) -> List[Message]:
+    """Read an already located session without rebuilding its agent's inventory."""
+    messages = getattr(session, "messages", None)
+    if messages:
+        return list(messages)
+    return cached_read_messages(
+        agent, parser, session.uuid, session_path=getattr(session, "path", "") or ""
+    )
+
+
 def _iter_wanted_session_events(
     agent_name: Any,
     parser: Any,
@@ -1043,16 +1063,10 @@ def _iter_wanted_session_events(
         if matches is not None and not matches(getattr(sess, "project_dir", None)):
             continue
         sess_path = getattr(sess, "path", "") or ""
-        sess_msgs = getattr(sess, "messages", None)
-        if sess_msgs:
-            messages = list(sess_msgs)
-        else:
-            try:
-                messages = cached_read_messages(
-                    agent_name.value, parser, sess.uuid, session_path=sess_path
-                )
-            except (FileNotFoundError, ValueError, OSError):
-                continue
+        try:
+            messages = _scoped_messages(agent_name.value, parser, sess)
+        except (FileNotFoundError, ValueError, OSError):
+            continue
         yield from _messages_to_events(
             messages,
             session_id=sess.uuid,

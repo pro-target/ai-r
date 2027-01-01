@@ -26,6 +26,7 @@ from ai_r._edit_scan import (
     canonical_claude_sessions, edit_query_bounds, parse_iso_bound, read_edit_messages,
     to_utc_aware,
 )
+from ai_r.origin import classify_origin
 from ai_r.parsers import (
     PARSERS,
     AgentName,
@@ -318,7 +319,7 @@ def previous_user_intent(
         msg = messages[j]
         role = getattr(msg, "role", None)
         text = getattr(msg, "text", "") or ""
-        if role == "user" and isinstance(text, str) and text.strip():
+        if role == "user" and isinstance(text, str) and text.strip() and classify_origin(msg) != "harness":
             return text
     return None
 

@@ -522,6 +522,8 @@ Normalized plan atoms of a session; agent differences hidden. Task grouping is b
 - **Expected:** Each pair carries `plan_id` (a `plan_event` id from the same response, `null` only when the transcript records no call id), `verdict ∈ rejected|stay_in_plan_mode`, `quote` (the plan excerpt, `null` for a free-text comment), the verbatim `comment`, `ts` and a `ref` of the form `"<session>:pf<N>"`. Technical failures (permission-stream errors) and bare no-comment rejections produce NO pairs. Secrets in quotes/comments are redacted by default.
 - **Pass criteria:** GO when all user pairs are present in chronological order with correct verdicts and revision binding, filtered garbage is absent, and `feedback=false` omits the list.
 
+- **Scoped variant:** Repeat with `agent="claude"` and the same `session`. Compare every version and feedback field. Fetch each distinct `ref` with `get_body` and verify that the matching response contains the recorded comment, including repeated selections.
+
 ### PLAN-8 — honest empty feedback where no approval flow exists
 - **Function:** `plan`
 - **Goal:** Agents without an interactive plan-approval flow (codex, antigravity, opencode, pi) contribute an honest empty `feedback` — never fabricated pairs.
@@ -1415,6 +1417,13 @@ on a transcript with one plain request, a task notification and two edits to
 the same file. Expect one human turn. Query the tool calls without an origin
 filter and group by `file`. Expect one bucket with count two. A child session
 with no human verdict has outcome `unknown` even when its tools failed.
+
+Repeat with a Claude `attachment` containing a `queued_command` in
+`task-notification` mode between the request and edits. Include matching
+enqueue and dequeue records and an unrelated queued prompt. The attachment
+adds exactly one `origin="harness"` turn. Verify its full prompt via
+`read_session` and `get_body` using its `<session>:tn<sha256>` ID. The original numeric
+IDs and hashes must still match. The edits retain the human request as intent.
 
 ### AUD-2 — inspect a bounded dossier `[hermetic-ok]`
 
