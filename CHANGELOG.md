@@ -60,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Claude task notifications in queued attachments retain their full text and
+  harness provenance without renumbering existing event references.
+- Scoped plan and feedback reads avoid scanning the entire session inventory.
 - History listings keep ZCode model order and skip counts consistent with
   individual reads, including recovered databases with duplicate message IDs.
 - UUID searches refresh Antigravity results when conversation metadata changes
