@@ -1,6 +1,27 @@
 """Explicit agent scope must cover child discovery and zero-hit diagnostics."""
+import os
+
 from ai_r import mcp_server
 from ai_r.parsers import claude, codex
+
+
+def test_bulk_calls_use_inventory_paths(fake_codex_session_with_tools, fake_codex_subagent, monkeypatch):
+    path = fake_codex_session_with_tools
+    older = path.with_name("rollout-older.jsonl")
+    older.write_text(path.read_text().replace("pytest", "obsolete"))
+    os.utime(older, (100, 100))
+    filters = dict(agent="codex", tool_name="shell", limit=0)
+    expected = mcp_server.find_tool_calls(session="codex-tools-1", **filters)
+    assert expected["count"] == 1
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("bulk search looked up an inventoried session again")
+
+    monkeypatch.setattr(codex, "_find_session_file", forbidden)
+    assert mcp_server.find_tool_calls(**filters) == expected
+    with path.open("a") as stream:
+        stream.write(path.read_text().splitlines(keepends=True)[2].replace("pytest", "ls"))
+    assert mcp_server.find_tool_calls(**filters)["count"] == 2
 
 
 def test_codex_rollup_stays_in_scope(fake_codex_session, fake_codex_subagent, monkeypatch):

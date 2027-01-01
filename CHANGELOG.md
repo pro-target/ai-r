@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tool-call searches reuse resolved session sources instead of looking up
+  each session ID again during a bulk scan.
 - Claude task notifications in queued attachments retain their full text and
   harness provenance without renumbering existing event references.
 - Scoped plan and feedback reads avoid scanning the entire session inventory.

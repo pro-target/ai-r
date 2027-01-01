@@ -1020,6 +1020,7 @@ Cross-agent tool-call search by exact name or substring pattern. A session or co
 
 ### FTC-1 — exact vs pattern search, cross-agent, fail-loud arg contract
 - **Function:** `find_tool_calls`
+- **Inventory check:** With two Codex rollouts, block individual ID lookups and repeat a bulk search. The results must match the original search (`tests/test_scoped_history.py`).
 - **Goal:** Locate tool invocations across every agent by exact name or substring, and reject a fully unfiltered call instead of returning a misleading empty list.
 - **Preconditions:** A vault where at least one agent recorded tool calls (e.g. `Read`, an edit tool). `[needs-real-vault]`.
 - **Steps:** `mcp__ai-r__find_tool_calls(tool_name="Read", limit=20)`; then `mcp__ai-r__find_tool_calls(tool_name_pattern="edit", limit=20)`; then the invalid `mcp__ai-r__find_tool_calls()` (NO name, NO pattern, and NO session, and NONE of `input_contains`/`output_contains`/`output_excludes`/`is_error`).

@@ -32,6 +32,7 @@ from ai_r.parsers import (
     iso,
     target_agents,
 )
+from ai_r.parsers._common import cached_read_messages
 from ai_r.events._common import resolve_tool
 from ai_r.events.model import normalize_session_filter
 from ai_r.outcome import ERROR_FLAG_RELIABLE_AGENTS
@@ -411,7 +412,9 @@ def find_tool_calls(
             if wanted_sessions is not None and sess.uuid not in wanted_sessions:
                 continue
             try:
-                messages = parser.read_messages(sess.uuid)
+                messages = cached_read_messages(
+                    agent_name.value, parser, sess.uuid, resolved=sess
+                )
             except (FileNotFoundError, ValueError, OSError):
                 continue
             # ``with_subagent_cost`` join map, built lazily on the FIRST spawn
