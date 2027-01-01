@@ -15,6 +15,45 @@ from pathlib import Path
 import pytest
 
 from ai_r.events import get_body, iter_events, plan, plan_feedback, query
+from ai_r.parsers import claude
+
+
+def test_scoped_plan_and_feedback_skip_inventory(
+    fake_claude_plan_feedback: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_r import mcp_server
+
+    def unexpected_inventory(*args, **kwargs):
+        pytest.fail("A scoped plan must not list unrelated sessions")
+
+    monkeypatch.setattr(claude, "list_sessions", unexpected_inventory)
+    scope = {"agent": "claude", "session": fake_claude_plan_feedback}
+    result = mcp_server.plan(**scope, feedback=True)
+    assert result["count"] == 4 and result["feedback_count"] == 5
+    ids = [p["id"] for p in result["plans"]]
+    assert [item["plan_id"] for item in result["feedback"]] == [ids[1]] * 3 + [ids[2]] * 2
+    for item in result["feedback"]:
+        response = get_body(item["ref"], agent="claude")
+        assert response["plan_id"] == item["plan_id"]
+        assert {"quote": item["quote"], "comment": item["comment"]} in response["pairs"]
+    assert mcp_server.plan(agent="claude", session="absent-session")["plans"] == []
+
+
+def test_plan_lookup_skips_nonmatching_session(fake_claude_plan_feedback, monkeypatch):
+    from dataclasses import replace
+    from importlib import import_module
+
+    from ai_r.events.plan import _session_plan_context
+    from ai_r.parsers import AgentName, codex
+
+    other = replace(claude.read_session(fake_claude_plan_feedback), uuid="other-session")
+    monkeypatch.setattr(codex, "session_exists", lambda uid: True)
+    monkeypatch.setattr(codex, "read_session", lambda uid: other)
+    monkeypatch.setattr(import_module("ai_r.events.plan"), "target_agents",
+                        lambda hint: [AgentName.CODEX, AgentName.CLAUDE])
+    signals, responses = _session_plan_context(fake_claude_plan_feedback, None)
+    assert len(signals) == 4
+    assert [r.tool_use_id for r in responses] == ["tu-plan-1", "tu-plan-2", "tu-plan-3"]
 
 
 # ---------------------------------------------------------------------------

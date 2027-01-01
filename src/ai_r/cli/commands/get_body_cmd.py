@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import Any
 
@@ -23,7 +24,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "get-body",
         help=(
             "Print the on-demand body for an event/plan id "
-            "(<uuid>:N message index or <uuid>:pfN plan feedback)."
+            "(<uuid>:N event, <uuid>:tn<sha256> notification or <uuid>:pfN plan feedback)."
         ),
     )
     gb_p.add_argument(
@@ -31,7 +32,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         nargs="+",
         help=(
             "Event id ``<session-uuid>:<N>`` (e.g. the 8-hex head + index) "
-            "or plan-feedback ref ``<session-uuid>:pf<N>`` — the same ids "
+            "or notification ``<session-uuid>:tn<sha256>`` or plan-feedback ref ``<session-uuid>:pf<N>`` — the same ids "
             "``query``/``find_file_edits``/``plan`` emit. Multiple IDs "
             "return results in input order, as a JSON array with --json."
         ),
@@ -74,11 +75,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 
 def _validate_event_id(value: str) -> str:
-    """Light validation: ``<uuid>:N`` or ``<uuid>:pfN`` (same ids as MCP)."""
+    """Validate ordinary events, queued notifications and plan feedback refs."""
     if not value or ":" not in value:
         raise ValueError(
             f"invalid event id {value!r}: expected <session-uuid>:N "
-            "or <session-uuid>:pfN"
+            "or <session-uuid>:tn<sha256> or <session-uuid>:pfN"
         )
     session_part, _, tail = value.rpartition(":")
     if not _UUID_PATTERN.match(session_part):
@@ -86,11 +87,13 @@ def _validate_event_id(value: str) -> str:
             f"invalid event id {value!r}: session part {session_part!r} "
             "must be 1-128 chars of [A-Za-z0-9_.-]"
         )
+    if re.fullmatch(r"tn[0-9a-f]{64}(?:-[1-9][0-9]*)?", tail):
+        return value
     if tail.startswith("pf"):
         tail = tail[2:]
     if not tail.isdigit():
         raise ValueError(
-            f"invalid event id {value!r}: index part must be N or pfN"
+            f"invalid event id {value!r}: index part must be N, tn<sha256> or pfN"
         )
     return value
 

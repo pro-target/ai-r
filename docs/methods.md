@@ -118,6 +118,15 @@ turns. Tool-error counts remain available. Edit and write calls expose
 `file` alongside the reference, so `aggregate(rows, group_by="file")`
 works directly. Redaction applies to both copies after filtering.
 
+Claude can record a background task notification as a user message or as
+an `attachment` with `type="queued_command"` and `commandMode="task-notification"`.
+Both are visible in `read_session` and `query` with `origin="harness"`. Queue
+operations do not add turns. A queued notification uses a content-based
+`<session>:tn<sha256>` reference so existing numeric event IDs keep their meaning.
+Repeated identical notices receive a suffix (`-1`, `-2`, and so on).
+Use `get_body` for its full text. A notification is not a user instruction
+or evidence that the reported work succeeded.
+
 For a Codex `agent_message` with visible text, the `assistant_turn` row includes
 an `agent_message` object. It carries the recorded `author` and `recipient` when
 available, and `encrypted: true` if the record has an encrypted part. The
@@ -147,6 +156,10 @@ The proposed order is marked ambiguous when evidence conflicts.
 **Grouping by task = `task_id` (stable key):** for Claude it's the plan slug `plans/<slug>.md` (Write carries the path directly; `ExitPlanMode` without a path inherits the slug of the nearest preceding plan-Write in the session; if there is no slug yet — fallback to the normalized title). For Antigravity — the `implementation_plan.md` path on legacy file-backed brains, or the normalized title for v1.5+ `exit_plan_mode` (`args.plan`) / `enter_plan_mode` (`args.reason`) calls (carrying `status: "approved" | "rejected"` from the correlated `tool_result`). For Codex (no file) — the normalized title (a continuous `update_plan` run). Keyed by slug, NOT by title, because the title drifts within one iteration chain (decorations change the heading) — on real data that split one task into several. In a group the last plan_event by (ts, seq) = `final`, the earlier ones = `draft`; strictly earlier tasks (a DIFFERENT slug) = `completed_major`. The internal parser→signal table (`ExitPlanMode`/`Write plans/*.md`/`update_plan`/`implementation_plan.md`/`exit_plan_mode`/`enter_plan_mode`) is an implementation detail, invisible from outside.
 
 ## Plan iterations (final body, feedback, versions, rounds)
+
+For a specific session, `plan` and feedback references resolve the source
+directly without listing unrelated sessions. The same version and comment
+ordering applies to both scoped and unscoped calls.
 
 By default `plan` returns everything a consumer needs to replay a plan-approval iteration without inlining every draft (measured ≈×3.7 cheaper than "all bodies"; F3.4):
 
@@ -281,7 +294,16 @@ Every session summary (`list_sessions` / `read_session` / `search_sessions` cand
 - **`project_dir`** — the project directory the session ran in. Per-agent signal (parser-internal normalization, one public field): **Claude** — the record-level `cwd` of the CLI transcript; fallback to the Desktop metadata `cwd`/`originCwd` (F1.3 overlay), then to a **filesystem-verified** decode of the `projects/<slug>` storage encoding (the slug flattens `/` and `.` to `-`, so a dash inside a real name is ambiguous — the decoder searches the possible segment boundaries and accepts only a path that actually exists as a directory; unverifiable → `null`, no guessing). **Codex** — `session_meta.payload.cwd`. **OpenCode** — the `session.directory` column (legacy DBs predating the column degrade to `null` via a legacy-SELECT fallback, enumeration never breaks). **Pi** — the session-header `cwd`. **Antigravity** — decoded `file://` workspace URI from companion `conversations/<uuid>.db` (`f1.1` / `f7`, or `conversations/<uuid>.pb` / `conversation_summaries.db`) or `workspaceUris` in `<parent_brain>/.system_generated/subagents/<uuid>.json`; legacy `overview.txt` brains without companion metadata carry no signal → honest `null`.
 - **`launch_surface`** — the concrete surface the session was driven from, only where the data makes it distinguishable: **Claude** — `"claude-cli"` | `"claude-desktop"` (from the F1.3 Desktop-overlay signal). **Codex** — the raw `session_meta.payload.originator` string passed through verbatim (observed: `"codex_vscode"`, `"Codex Desktop"`; no invented taxonomy on top of the raw value). **Antigravity** — `"antigravity-ide"` | `"antigravity-cli"` (derived from which `~/.gemini/antigravity*` root holds the deduplicated session across `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-backup}`: `antigravity`/`antigravity-ide` for the IDE app, `antigravity-cli` for the CLI). **OpenCode**/**Pi** — no signal in the format → always `null` (OpenCode's `agent` column is the *mode* — plan/build — not a surface).
 
-**`project_dir` filter** on `list_sessions` and `query`: keeps only sessions whose `project_dir` equals the given path **or is a descendant of it** — path-boundary aware (`/a/b` matches `/a/b` and `/a/b/sub`, never the sibling `/a/bc`), trailing slashes ignored, no other normalisation (`~`/`..`/symlinks are compared as recorded). Chosen over exact-only because "sessions of this project" must include sessions started in a subdirectory of the project root. Sessions with `project_dir=null` never match (absence is not a wildcard). Applied at the *session* level before any message is read (like `noise`), composes with the other filters by AND, ignored on the `relative_to` walk, and an empty/blank filter value fails loud (`invalid_argument`). Semantics SSOT: `src/ai_r/parsers/_common.py::project_dir_matches`.
+**`project_dir` filter** on `list_sessions` and `query`: keeps only sessions whose `project_dir` equals the given path **or is a descendant of it** — path-boundary aware (`/a/b` matches `/a/b` and `/a/b/sub`, never the sibling `/a/bc`), trailing slashes ignored, except for verified aliases below, no other normalisation (`~`/`..`/symlinks are compared as recorded). Chosen over exact-only because "sessions of this project" must include sessions started in a subdirectory of the project root. Sessions with `project_dir=null` never match (absence is not a wildcard). Applied at the *session* level before any message is read (like `noise`), composes with the other filters by AND, ignored on the `relative_to` walk, and an empty/blank filter value fails loud (`invalid_argument`). Shared matcher: `src/ai_r/project_paths.py::project_matcher`.
+
+To retain path-based session discovery after a local move, create a user-owned
+`~/.config/ai-r/project-aliases.json` mapping absolute compatibility links to their
+physical project directories, for example `{"/work/old-lib":"/work/group/lib"}`.
+Set the configuration file mode to `0600` (group- or world-writable files are ignored).
+Each link must still resolve to its configured directory. A missing or retargeted link
+stops matching across that pair. Paths containing a `..` component are excluded from
+absolute project filters. Recorded paths, substring filtering and native session
+files stay unchanged. With `AI_R_HOME`, the configuration lives under that home.
 
 ## Session recency (`last_activity` + `age_sec` + `activity`)
 

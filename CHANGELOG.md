@@ -62,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Tool-call searches reuse resolved session sources instead of looking up
   each session ID again during a bulk scan.
+- Claude task notifications in queued attachments retain their full text and
+  harness provenance without renumbering existing event references.
+- Scoped plan and feedback reads avoid scanning the entire session inventory.
+- Project filters can follow verified local aliases across a directory move
+  while preserving each session's recorded path.
 - History listings keep ZCode model order and skip counts consistent with
   individual reads, including recovered databases with duplicate message IDs.
 - UUID searches refresh Antigravity results when conversation metadata changes

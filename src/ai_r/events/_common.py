@@ -210,7 +210,8 @@ class Event:
     Attributes:
         id: Stable within-session identity, ``"{session_id}:{seq}"``
             where ``seq`` is the monotonic event index within the
-            session's normalized stream.  Unique per session; use with
+            session's normalized stream. Claude queued notifications use
+            ``tn<sha256>`` to preserve the numbering of existing events. Unique per session; use with
             ``session_id`` for global identity.
         session_id: Owning session uuid.
         agent: Lowercase agent name (``claude``/``codex``/...).
