@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tool-call searches reuse resolved session sources instead of looking up
+  each session ID again during a bulk scan.
 - History listings keep ZCode model order and skip counts consistent with
   individual reads, including recovered databases with duplicate message IDs.
 - UUID searches refresh Antigravity results when conversation metadata changes
