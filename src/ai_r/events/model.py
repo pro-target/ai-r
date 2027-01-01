@@ -23,13 +23,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
+from ai_r.project_paths import project_matcher
 from ai_r.origin import classify_origin
 from ai_r.find_file_edits import to_utc_aware
 from ai_r.parsers import PARSERS, Message, iso, target_agents
 from ai_r.parsers._common import (
     _cached_agent_sessions,
     cached_read_messages,
-    project_dir_matches,
 )
 from ai_r.parsers._noise import noise_allows, validate_noise
 from ai_r.parsers._history import mark_interrupted
@@ -1029,6 +1029,7 @@ def _iter_wanted_session_events(
     project_dir: Optional[str],
 ) -> Iterable[Event]:
     """Fast path for explicit ``session`` filters without ``list_sessions``."""
+    matches = project_matcher(project_dir) if project_dir is not None else None
     agent_lc = agent_name.value.lower()
     for uid in sorted(wanted_sessions):
         try:
@@ -1039,9 +1040,7 @@ def _iter_wanted_session_events(
             continue
         if not noise_allows(sess, noise):
             continue
-        if project_dir is not None and not project_dir_matches(
-            getattr(sess, "project_dir", None), project_dir
-        ):
+        if matches is not None and not matches(getattr(sess, "project_dir", None)):
             continue
         sess_path = getattr(sess, "path", "") or ""
         sess_msgs = getattr(sess, "messages", None)
@@ -1171,6 +1170,7 @@ def _session_events(
     agent_name: Any, parser: Any, index: SearchIndex | None, scanned_sessions_out: Optional[dict[str, Any]],
     wanted_sessions: frozenset | None, noise: str, project_dir: str | None, parent: str | None,
 ) -> Iterable[Event]:
+    matches = project_matcher(project_dir) if project_dir is not None else None
     agent_lc = agent_name.value.lower()
     if index:
         sessions = index.sessions()
@@ -1198,9 +1198,7 @@ def _session_events(
             continue
         if not noise_allows(sess, noise):
             continue
-        if project_dir is not None and not project_dir_matches(
-            getattr(sess, "project_dir", None), project_dir
-        ):
+        if matches is not None and not matches(getattr(sess, "project_dir", None)):
             continue
 
         def load_events() -> list[Event]:
