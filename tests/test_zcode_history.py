@@ -1,6 +1,7 @@
 """Regression coverage for ZCode sliding snapshots and empty error turns."""
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -15,7 +16,7 @@ def test_error_result_with_empty_output(fake_zcode_db, output, expected):
     part = {"type": "tool", "tool": "Bash", "callID": "quota-call",
             "state": {"status": "error", "input": {"command": "test"},
                       "output": output, "error": "[1308] quota"}}
-    with sqlite3.connect(fake_zcode_db) as db:
+    with closing(sqlite3.connect(fake_zcode_db)) as db, db:
         db.execute(
             "INSERT INTO part SELECT 'err-part',id,session_id,time_created,time_updated,?,1 "
             "FROM message WHERE session_id=?", (json.dumps(part), sid))

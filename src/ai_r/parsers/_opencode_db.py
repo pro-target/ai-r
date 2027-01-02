@@ -25,6 +25,7 @@ This module therefore resolves :func:`_open_db` and
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
 import json
 import logging
@@ -284,6 +285,28 @@ def _close_pooled(conn: sqlite3.Connection) -> None:
         pass
 
 
+class _ThreadConnections:
+    """Keep ownership in thread-local storage even if a traceback retains the cache."""
+
+    def __init__(self) -> None:
+        self.cache: dict[str, tuple[sqlite3.Connection, float, tuple | None]] = {}
+
+    def close(self) -> None:
+        for conn, _, _ in self.cache.values():
+            _close_pooled(conn)
+        self.cache.clear()
+
+    def __del__(self) -> None:
+        self.close()
+
+
+@atexit.register
+def _close_current_thread_connections() -> None:
+    owner = getattr(_conn_pool, "owner", None)
+    if owner is not None:
+        owner.close()
+
+
 def _pooled_conn(db_path: str):
     """Context manager yielding a cached RO connection for ``db_path``.
 
@@ -295,7 +318,7 @@ def _pooled_conn(db_path: str):
 
     The connection is NOT closed on context exit — it stays cached for
     the next call on the same thread.  Closes happen only on expiry
-    (next call past TTL) or process teardown (atexit / GC).
+    (next call past TTL), a SQLite failure or thread teardown.
     """
     # Lazy import: opencode.py imports from this module at load time, so
     # importing it here (at call time, not module time) breaks the cycle
@@ -306,10 +329,9 @@ def _pooled_conn(db_path: str):
 
     @contextlib.contextmanager
     def _cm():
-        cache = getattr(_conn_pool, "conns", None)
-        if cache is None:
-            cache = {}
-            _conn_pool.conns = cache
+        if not hasattr(_conn_pool, "owner"):
+            _conn_pool.owner = _ThreadConnections()
+        cache = _conn_pool.owner.cache
 
         from ._history import mark_interrupted, try_source_stamp
         stamp = try_source_stamp(db_path)

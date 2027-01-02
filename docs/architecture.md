@@ -118,6 +118,9 @@ rows and uses a v2 aggregate only when it can be attributed to the prefix.
 OpenCode and ZCode count invalid JSON objects separately for SQLite
 messages and parts. A warning gives the parser name and both counts.
 Valid parts survive. Corrupt parts alone cannot create an empty turn.
+OpenCode reuses read-only connections within a worker thread while the
+source stamp and reuse window remain valid. Each worker closes its cached
+connections on exit.
 Claude incremental reads checkpoint each consumed line and retry an
 incomplete final record from its first byte.
 

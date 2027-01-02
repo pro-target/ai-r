@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -26,6 +30,68 @@ def test_list_sessions_real(real_opencode_db: Path) -> None:
     # No duplicates across the same DB.
     ids = [s.uuid for s in sessions]
     assert len(ids) == len(set(ids))
+
+
+def test_worker_reuses_connection_and_closes_it_on_exit(
+    fake_opencode_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ai_r.parsers import _opencode_db
+
+    opened = []
+    closed = []
+
+    class TrackedConnection(sqlite3.Connection):
+        def close(self) -> None:
+            super().close()
+            closed.append(self)
+
+    def track(path: str) -> sqlite3.Connection:
+        if path != str(fake_opencode_db):
+            raise RuntimeError("second database unavailable")
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, factory=TrackedConnection)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(opencode, "_open_db", track)
+    monkeypatch.setattr(_opencode_db, "_CONN_TTL_SEC", float("inf"))
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for _ in range(2):
+            sessions = worker.submit(opencode.list_sessions, override=str(fake_opencode_db)).result()
+            assert sessions
+        assert len(opened) == 1
+        assert not closed
+        # Retain the failed call's traceback past thread exit.
+        second_db = tmp_path / "second.db"
+        second_db.touch()
+        failed = worker.submit(opencode.list_sessions, override=str(second_db))
+        assert isinstance(failed.exception(), RuntimeError)
+        assert not closed
+    assert closed == opened
+
+
+def test_main_thread_closes_cached_connection_at_shutdown(fake_opencode_db: Path) -> None:
+    script = """
+import sqlite3
+import sys
+from ai_r.parsers import opencode
+
+class TrackedConnection(sqlite3.Connection):
+    def close(self):
+        super().close()
+        print("closed")
+
+def connect(path):
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, factory=TrackedConnection)
+
+opencode._open_db = connect
+assert opencode.list_sessions(override=sys.argv[1])
+print("read")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(fake_opencode_db)],
+        check=True, capture_output=True, text=True,
+    )
+    assert result.stdout.splitlines() == ["read", "closed"]
 
 
 def test_get_session_info(fake_opencode_db: Path) -> None:
@@ -277,7 +343,7 @@ def test_failed_tool_keeps_error_text(
     fake_opencode_db_with_tools: Path, state: dict, expected: str,
 ) -> None:
     part = {"type": "tool", "tool": "write", "callID": "c2", "state": {"status": "error", **state}}
-    with sqlite3.connect(fake_opencode_db_with_tools) as conn:
+    with closing(sqlite3.connect(fake_opencode_db_with_tools)) as conn, conn:
         conn.execute("UPDATE part SET data=? WHERE id='a1-p4'", (json.dumps(part),))
     assistant = opencode.read_messages("oc-tools-1", override=str(fake_opencode_db_with_tools))[1]
     assert assistant.tool_result[1] == {"content": expected, "is_error": True, "tool_use_id": "c2"}
