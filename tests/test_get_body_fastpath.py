@@ -159,7 +159,7 @@ def test_ses_prefix_routes_opencode_first(
         AgentName.ZCODE,
     ):
         parser = PARSERS[ag_name]
-        orig = parser.session_exists
+        orig = parser.read_session
 
         def _make_probe(label: str, fn):
             def _probe(uuid: str, *a, **kw):
@@ -167,7 +167,7 @@ def test_ses_prefix_routes_opencode_first(
                 return fn(uuid, *a, **kw)
             return _probe
 
-        monkeypatch.setattr(parser, "session_exists", _make_probe(ag_name.value.lower(), orig))
+        monkeypatch.setattr(parser, "read_session", _make_probe(ag_name.value.lower(), orig))
 
     body = get_body("ses_oc_fast_1:0")
     assert body["text"] == "OpenCode body"
@@ -190,7 +190,7 @@ def test_sess_prefix_routes_zcode_first(
         AgentName.ZCODE,
     ):
         parser = PARSERS[ag_name]
-        orig = parser.session_exists
+        orig = parser.read_session
 
         def _make_probe(label: str, fn):
             def _probe(uuid: str, *a, **kw):
@@ -198,7 +198,7 @@ def test_sess_prefix_routes_zcode_first(
                 return fn(uuid, *a, **kw)
             return _probe
 
-        monkeypatch.setattr(parser, "session_exists", _make_probe(ag_name.value.lower(), orig))
+        monkeypatch.setattr(parser, "read_session", _make_probe(ag_name.value.lower(), orig))
 
     body = get_body("sess_test-zc-1:0")
     assert body["text"] == "Add zcode support"

@@ -82,7 +82,7 @@ def refresh(
 
 
 def select_rollouts(
-    roots: list[Path], skip: RolloutFilter | None,
+    discover: Callable[[], list[Path]], skip: RolloutFilter | None,
     header: Callable[[Path, FileSignature, Callable[[int], bytes] | None], str],
     inventory: Callable[[Path, FileSignature], Session],
     project: Callable[[Path, FileSignature, str, Stage], tuple[Session, FileSignature]],
@@ -93,7 +93,7 @@ def select_rollouts(
     stamps: dict[Path, tuple[FileSignature, str | None]] = {}
     excluded: set[str] = set()
     checked = skip.probes if skip else {}
-    paths = discover_files(roots)
+    paths = discover()
     for path, stamp, sid, verified in probe_rollouts(paths, skip, header, checked):
         stamps[path] = stamp, sid
         try:
@@ -127,12 +127,12 @@ def select_rollouts(
         # A new rollout has no stamp to compare. Include it in the same
         # bounded retry as replacements, even if all old files are stable.
         known = set(paths)
-        current = discover_files(roots)
+        current = discover()
         unstable.extend(path for path in current if path not in known)
     if unstable:
         mark_interrupted()
         if not retrying:
-            return select_rollouts(roots, skip, header, inventory, project, resolve, retrying=True)
+            return select_rollouts(discover, skip, header, inventory, project, resolve, retrying=True)
         refresh(unstable, stamps, chosen, inventory, resolve)
     sessions = [copy_summary(session) for session in chosen.values()]
     if unstable:

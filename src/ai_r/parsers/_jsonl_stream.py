@@ -11,7 +11,20 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from typing import cast
+from typing import IO, cast
+
+
+# A link can be retargeted just for open(), even when pre- and post-read
+# path stats agree. Check the actual opened descriptor before consuming it.
+expected_files: ContextVar[dict[Path, tuple] | None] = ContextVar("expected_files", default=None)
+
+
+def check_opened_file(path: Path, stream: IO) -> None:
+    from ._history import file_stamp
+
+    expected = expected_files.get()
+    if expected is not None and file_stamp(stream.fileno()) != expected.get(path):
+        raise OSError("Transcript changed during metadata lookup")
 
 
 class MissingDecoder(OSError):
@@ -47,8 +60,10 @@ def _zstd_reader(path: Path) -> Iterator[Callable[[int], bytes]]:
         zstd = None
     if zstd is not None:
         try:
-            with zstd.open(path, "rb") as stream:
-                yield stream.read1
+            with path.open("rb") as source:
+                check_opened_file(path, source)
+                with zstd.open(source, "rb") as stream:
+                    yield stream.read1
         except (zstd.ZstdError, EOFError) as exc:
             raise InvalidArchive from exc
         return
@@ -56,24 +71,26 @@ def _zstd_reader(path: Path) -> Iterator[Callable[[int], bytes]]:
     executable = shutil.which("zstd")
     if executable is None:
         raise MissingDecoder
-    with path.open("rb") as source, subprocess.Popen(
-        [executable, "-q", "-d", "-c"], stdin=source,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-    ) as process:
-        assert process.stdout is not None
-        stdout = cast(io.BufferedReader, process.stdout)
+    with path.open("rb") as source:
+        check_opened_file(path, source)
+        with subprocess.Popen(
+            [executable, "-q", "-d", "-c"], stdin=source,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as process:
+            assert process.stdout is not None
+            stdout = cast(io.BufferedReader, process.stdout)
 
-        def read(size: int) -> bytes:
-            chunk = stdout.read1(size)
-            if not chunk and process.wait():
-                raise InvalidArchive
-            return chunk
+            def read(size: int) -> bytes:
+                chunk = stdout.read1(size)
+                if not chunk and process.wait():
+                    raise InvalidArchive
+                return chunk
 
-        try:
-            yield read
-        finally:
-            if process.poll() is None:
-                process.kill()
+            try:
+                yield read
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
 
 @contextmanager
@@ -82,6 +99,7 @@ def jsonl_reader(
 ) -> Iterator[Callable[[int], str]]:
     if source is None and not path.name.endswith(".jsonl.zst"):
         with path.open("r", encoding="utf-8", errors=errors) as fh:
+            check_opened_file(path, fh)
             yield fh.read
         return
 

@@ -158,7 +158,7 @@ def _block(session: str, agent: str | None, redact: bool, flags: list[str]) -> R
     sess, parser = _resolve_session(session, agent, redact=redact)
     name = sess.agent.value.lower()
     rows = query(session=[sess.uuid], agent=name, redact=redact)
-    messages = cached_read_messages(sess.agent.value, parser, sess.uuid, session_path=str(sess.path))
+    messages = cached_read_messages(sess.agent.value, parser, sess.uuid, resolved=sess)
     turns = [_turn(e) for e in rows if e["type"] == "user_turn"]
     plan = [e for e in rows if e["type"] == "plan_event"]
     titles = [{"id": e["id"], "sha256": e["sha256"], "title": e.get("text"),

@@ -402,7 +402,7 @@ def find_tool_calls(
             # Match query's direct lookup, even without an agent hint.
             try:
                 uid = next(iter(wanted_sessions))
-                agent_sessions = [parser.read_session(uid)] if parser.session_exists(uid) else []
+                agent_sessions = [parser.read_session(uid)]
             except (FileNotFoundError, ValueError, OSError):
                 agent_sessions = []
         else:

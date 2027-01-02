@@ -501,11 +501,21 @@ A single session ID in `query` can be probed directly without assembling
 the full inventory. Empty responses use the signature-checked inventory
 for both corpus size and UUID diagnostics, as do empty tool searches.
 
-Codex keeps two process-local caches of up to 4096 successful header and
-summary reads each. Keys include the path, device, inode, modification
-and change times in nanoseconds, and size. A growing rollout invalidates
-its own metadata independently of other files. No message body is stored
-in these caches. Each returned summary gets its own metadata mapping.
+Direct queries and tool searches resolve each requested session once per
+parser. The message cache accepts that resolved session so adapters can
+read the selected file or database row without a second lookup.
+
+Codex, Claude and Antigravity reuse process-local transcript summaries
+across inventory refreshes. Each cache keeps one version per path and
+prunes disappeared paths on discovery. A fixed entry limit would evict
+the entire working set on successive scans of a larger archive. Keys
+include device, inode, modification and change times in nanoseconds, and
+size. Antigravity checks every transcript candidate in priority order.
+Claude sidecars and Antigravity companion metadata are applied separately
+so changes to parent links do not require parsing the transcript again.
+Codex header probes can reuse the UUID from a summary with the same stamp.
+Interrupted reads are retried. These caches hold metadata only and returned
+sessions own their mutable fields.
 
 Every hot core call (`iter_events` → `get_body` / `query` / the plan
 projections / `audit_brief`) used to re-run the parser's full corpus scan

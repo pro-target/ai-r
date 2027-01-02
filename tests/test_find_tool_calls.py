@@ -1316,7 +1316,7 @@ def test_find_tool_calls_is_error_reliable_antigravity(
     ]
     fake_parser = types.SimpleNamespace(
         list_sessions=lambda: [fake_session],
-        read_messages=lambda uuid: fake_msgs,
+        read_resolved_messages=lambda session: fake_msgs,
         source_roots=lambda: (),
     )
     monkeypatch.setitem(PARSERS, AgentName.ANTIGRAVITY, fake_parser)
