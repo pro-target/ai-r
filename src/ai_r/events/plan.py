@@ -23,8 +23,7 @@ from typing import (
     Tuple,
 )
 
-from ai_r.parsers import PARSERS, coerce_agent, target_agents
-from ai_r.parsers._common import cached_read_messages
+from ai_r.parsers import PARSERS, target_agents
 from ai_r.redact import merge_redaction_counts, redact_value
 
 from ai_r.events._common import _coerce_tool_input, _plan_ref_value
@@ -593,84 +592,6 @@ def _cap_body_fields(
 _FEEDBACK_ID_RE = re.compile(r"^(?P<sid>.+):pf(?P<ord>\d+)$")
 
 
-def _resolve_tool_use(event: Any, stream: Sequence[Any]) -> Optional[tuple[dict, Sequence[Any]]]:
-    """Return the raw tool call and its session messages for result lookup.
-
-    A single assistant message can host several tool calls, so the event id
-    alone does not name the tool.  We recover the ordinal the same way
-    :func:`ai_r.events.model._messages_to_events` assigns it: the position of
-    this event among the ``tool_call`` events sharing its ``message_index``,
-    then re-read the session and pick the Nth ``tool_use`` that passed the same
-    ``isinstance(dict)`` + non-empty-``name`` filter the event builder used.
-    Returns ``None`` when the message can't be read or the ordinal is out of
-    range (fail-soft — an audit tool prefers a partial answer to a crash).
-    """
-    ordinal = 0
-    for ev in stream:
-        if ev.id == event.id:
-            break
-        if ev.message_index == event.message_index and str(
-            ev.type
-        ).startswith("tool_call"):
-            ordinal += 1
-    try:
-        agent_name = coerce_agent(event.agent)
-        parser = PARSERS[agent_name]
-    except (KeyError, ValueError):
-        return None
-    try:
-        session = parser.read_session(event.session_id)
-        messages = cached_read_messages(
-            agent_name.value, parser, event.session_id, session_path=session.path
-        )
-    except (FileNotFoundError, ValueError, OSError):
-        return None
-    if not (0 <= event.message_index < len(messages)):
-        return None
-    msg = messages[event.message_index]
-    seen = 0
-    for tool in getattr(msg, "tool_use", ()) or ():
-        if not isinstance(tool, dict):
-            continue
-        name = tool.get("name", "")
-        if not isinstance(name, str) or not name:
-            continue
-        if seen == ordinal:
-            return tool, messages
-        seen += 1
-    return None
-
-
-def _reread_thinking(event: Any) -> str:
-    """Re-read the model reasoning (``thinking``) of a turn event's message.
-
-    Reuses the same re-read path as :func:`_resolve_tool_use`: resolve the
-    parser for ``event.agent``, read the session's messages, and pick the
-    hosting message by ``event.message_index``.  Reasoning is kept OFF the
-    :class:`Event` (reference-by-default) so it is only paid for on demand
-    here.  Fail-soft — returns ``""`` when the message can't be read, the
-    index is out of range, or the message carried no reasoning.
-    """
-    idx = getattr(event, "message_index", None)
-    if not isinstance(idx, int):
-        return ""
-    try:
-        agent_name = coerce_agent(event.agent)
-        parser = PARSERS[agent_name]
-    except (KeyError, ValueError):
-        return ""
-    try:
-        messages = cached_read_messages(
-            agent_name.value, parser, event.session_id
-        )
-    except (FileNotFoundError, ValueError, OSError):
-        return ""
-    if not (0 <= idx < len(messages)):
-        return ""
-    thinking = getattr(messages[idx], "thinking", "")
-    return thinking if isinstance(thinking, str) else ""
-
-
 def _linked_result(tool: dict, messages: Sequence[Any]) -> dict[str, Any]:
     """Require a unique call and result in this session. Never infer a link by position."""
     link = tool.get("tool_use_id")
@@ -690,7 +611,8 @@ def _linked_result(tool: dict, messages: Sequence[Any]) -> dict[str, Any]:
 
 def _tool_call_body(
     event: Any,
-    stream: Sequence[Any],
+    tool: Optional[dict],
+    messages: Sequence[Any],
     *,
     max_chars: int,
     redact: bool,
@@ -706,9 +628,8 @@ def _tool_call_body(
     canonical-JSON sha therefore round-trips).  Honours ``max_chars``
     (``body_truncated``) and emission-time ``redact`` like every other body.
     """
-    resolved = _resolve_tool_use(event, stream)
     out: dict[str, Any] = {"id": event.id, "type": event.type}
-    if resolved is None:
+    if tool is None:
         if tool_result:
             return {"error": "result_not_found", "id": event.id}
         # Couldn't recover the raw call (unreadable session / drifted stream):
@@ -718,7 +639,6 @@ def _tool_call_body(
         out["text"] = event.text
         out = _redact_body_fields(out, redact)
         return _cap_body_fields(out, max_chars, ("text",))
-    tool, messages = resolved
     out["tool"] = tool.get("name", "") or None
     if tool_result:
         out.update(_linked_result(tool, messages))

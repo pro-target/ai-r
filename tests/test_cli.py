@@ -765,8 +765,13 @@ def test_cli_get_body_tool_call_input_json(
 
 
 def test_cli_get_body_batch_preserves_order_and_missing_items(
-    fake_zcode_db: Path, tmp_sessions_dir: Path
+    fake_zcode_db: Path, tmp_sessions_dir: Path, monkeypatch
 ) -> None:
+    from unittest.mock import Mock
+    from ai_r.parsers import zcode
+
+    probe = Mock(wraps=zcode.session_exists)
+    monkeypatch.setattr(zcode, "session_exists", probe)
     rc, out, err = _run_inproc(
         ["get-body", "sess_test-zc-1:2", "sess_test-zc-1:99", "sess_test-zc-1:0", "--json"],
         env={"AI_R_HOME": str(tmp_sessions_dir)},
@@ -776,6 +781,24 @@ def test_cli_get_body_batch_preserves_order_and_missing_items(
     assert first["tool"] == "Read"
     assert missing == {"id": "sess_test-zc-1:99", "error": "not_found"}
     assert last["text"] == "Add zcode support"
+    probe.assert_called_once_with("sess_test-zc-1")
+
+
+def test_cli_get_body_interleaved_sessions_refreshes_between_batches(
+    fake_claude_session: Path, fake_zcode_db: Path, tmp_sessions_dir: Path
+) -> None:
+    ids = ["test-claude-1:0", "sess_test-zc-1:0", "test-claude-1:0"]
+    env = {"AI_R_HOME": str(tmp_sessions_dir)}
+    for expected in ["Hello, world", "Hello again, world"]:
+        rc, out, err = _run_inproc(["get-body", "--json", *ids], env=env)
+        assert rc == 0, err
+        rows = json.loads(out)
+        assert [row["id"] for row in rows] == ids
+        assert [row["text"] for row in rows] == [expected, "Add zcode support", expected]
+        if expected == "Hello, world":
+            fake_claude_session.write_text(
+                fake_claude_session.read_text().replace(expected, "Hello again, world")
+            )
 
 
 def test_cli_get_body_batch_out_of_range_feedback(

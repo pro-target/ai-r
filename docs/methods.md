@@ -175,6 +175,12 @@ with `tool_use_id` and `is_error`. The default returns the call input. Missing
 links return `result_not_found` and repeated IDs return `ambiguous_result`.
 Redaction runs before the character limit.
 
+Pass several IDs to `ai-r get-body ID1 ID2 --json` or use
+`ai_r.events.get_bodies(ids)` in Python. Each batch resolves a session once
+and preserves order, duplicates and per-ID errors. Use a separate batch with
+`--tool-result` for outputs. OpenCode uses the recorded error message when
+a failed call has no output.
+
 Antigravity session summaries expose `record_counts` with `messages`,
 `tool_results`, `system` and `other`. The legacy `message_count` counts all
 source records. The projected message list can fold results into their calls.

@@ -64,7 +64,7 @@ from ai_r.events.plan import (
     plan,
     plan_feedback,
 )
-from ai_r.events._body import get_body
+from ai_r.events._body import get_bodies, get_body
 from ai_r.events.aggregate import aggregate
 from ai_r.events.diff import diff
 from ai_r.events.detect import detect_current
@@ -141,6 +141,7 @@ __all__ = [
     "plan",
     "plan_feedback",
     "get_body",
+    "get_bodies",
     "aggregate",
     "diff",
     "detect_current",

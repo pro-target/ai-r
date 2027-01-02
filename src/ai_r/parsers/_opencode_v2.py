@@ -215,19 +215,20 @@ def v2_read_session(conn: sqlite3.Connection, db_path: str, uuid: str) -> Option
 
 
 def _tool_output_text(state: dict) -> Optional[str]:
-    if state.get("output") is not None:
-        return _stringify(state["output"])
-    content = state.get("content")
-    if content is not None:
-        if isinstance(content, list):
-            texts = [b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)]
+    value = state.get("output")
+    if value is None:
+        value = state.get("content")
+        if isinstance(value, list):
+            texts = [b["text"] for b in value if isinstance(b, dict) and isinstance(b.get("text"), str)]
             if texts:
-                return "\n".join(texts)
-        return _stringify(content)
+                value = "\n".join(texts)
     err = state.get("error")
-    if err is not None:
-        return err["message"] if isinstance(err, dict) and isinstance(err.get("message"), str) else _stringify(err)
-    return None
+    if err is not None and state.get("status") != "completed" and value in (None, "", []):
+        message = err.get("message") if isinstance(err, dict) else None
+        if isinstance(message, str) and message.strip():
+            return message
+        return _stringify(err)
+    return _stringify(value) if value is not None else None
 
 
 def _handle_tool_part(

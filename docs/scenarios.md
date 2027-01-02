@@ -332,6 +332,14 @@ Bodies are deliberately kept off the event stream; this verb fetches them on dem
 - **Expected:** `{type:"tool_call(edit)", tool:"Edit", body:{…}}` — `body` is the full edit input; its JSON-canonical sha256 == the `input_sha256` and its length == the `input_chars` `find_file_edits` emitted; `max_chars` caps an over-long body (`body_truncated`); secrets in `body` are masked by default.
 - **Pass criteria:** GO when the returned `body` round-trips the `find_file_edits` reference (sha256 + length match) and is the input dict, NOT the tool name. Returning only the tool name is NO-GO.
 
+#### Batch reads and OpenCode errors
+
+Request two calls, a missing event and a repeated ID from the same session
+with `ai-r get-body ID1 ID2 MISSING ID1 --tool-result --json`. Check the
+four results in order and the nonzero exit code. Compare each successful
+result with the single-ID query. For a failed OpenCode call with an empty
+output, compare the error text and tool ID against the session export.
+
 ### BODY-7 — linked tool result and source counts
 
 Read an Antigravity session containing a call, its result and a system record.

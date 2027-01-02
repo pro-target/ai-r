@@ -95,6 +95,7 @@ def _append_redaction_hints(
 def _scan_agent(
     agent_name: AgentName,
     sessions: Optional[Union[Sequence[Any], int]] = None,
+    scoped: bool = False,
 ) -> Tuple[dict[str, Any], Optional[datetime], Optional[datetime]]:
     """Return ``(entry, date_min, date_max)`` for one agent.
 
@@ -157,6 +158,8 @@ def _scan_agent(
         if not source_found:
             where = ", ".join(roots) if roots else "(no known location)"
             entry["hint"] = f"source not found: {where}"
+        elif scoped:
+            entry["hint"] = "source present; none of the requested sessions were found"
         else:
             entry["hint"] = "source present but contains no sessions"
     return entry, date_min, date_max
@@ -193,6 +196,7 @@ def empty_result_diagnostics(
     filters: Optional[dict[str, Any]] = None,
     scanned_sessions: Optional[Mapping[Any, Union[Sequence[Any], int]]] = None,
     redact_active: bool = False,
+    scoped: bool = False,
 ) -> dict[str, Any]:
     """Explain an empty scan result: what was scanned and why nothing matched.
 
@@ -218,6 +222,9 @@ def empty_result_diagnostics(
             string filter value contains a ``[REDACTED_*]`` placeholder or
             itself looks like a secret (see :func:`_append_redaction_hints`).
 
+        scoped: Resolve only the requested session IDs. Counts and dates
+            describe the requested scope, even if it contains no sessions.
+
     Returns:
         The ``diagnostics`` dict (see the module docstring).  JSON-safe.
     """
@@ -236,13 +243,25 @@ def empty_result_diagnostics(
         label = getattr(key, "value", key)
         provided[str(label).lower()] = sessions
 
+    wanted_uuids = _session_uuids((filters or {}).get("session"))
+    if scoped:
+        for target in targets:
+            found = []
+            parser = PARSERS[target]
+            for uid in sorted(set(wanted_uuids)):
+                try:
+                    found.append(parser.read_session(uid))
+                except (FileNotFoundError, ValueError, OSError):
+                    continue
+            provided[target.value.lower()] = found
+
     scanned: List[dict[str, Any]] = []
     corpus_min: Optional[datetime] = None
     corpus_max: Optional[datetime] = None
     for agent_name in targets:
         label = agent_name.value.lower()
         entry, dt_min, dt_max = _scan_agent(
-            agent_name, sessions=provided.get(label)
+            agent_name, sessions=provided.get(label), scoped=scoped
         )
         scanned.append(entry)
         if dt_min is not None and (corpus_min is None or dt_min < corpus_min):
@@ -262,7 +281,6 @@ def empty_result_diagnostics(
     # scanned corpus" (a typo / wrong agent → 0 for a reason unrelated to the
     # other filters).  Uses ONLY the sessions the caller already enumerated —
     # no extra corpus walk when a scan was provided.
-    wanted_uuids = _session_uuids((filters or {}).get("session"))
     if wanted_uuids:
         if provided:
             known_uuids = {
@@ -290,7 +308,9 @@ def empty_result_diagnostics(
                 f"corpus: {', '.join(missing)}"
             )
     if total == 0:
-        if agent:
+        if scoped:
+            hints.append("no sessions found within the requested scope")
+        elif agent:
             hints.append(
                 f"agent '{agent}': no sessions found — try omitting the "
                 "agent filter to scan all supported agents"

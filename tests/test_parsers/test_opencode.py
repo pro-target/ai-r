@@ -267,6 +267,28 @@ def test_read_messages_preserves_tool_calls(fake_opencode_db_with_tools: Path) -
     assert assistant.tool_result[1]["tool_use_id"] == "c2"
 
 
+@pytest.mark.parametrize(("state", "expected"), [
+    ({"error": "Tool execution aborted"}, "Tool execution aborted"),
+    ({"output": "", "error": {"message": "Task cancelled"}}, "Task cancelled"),
+    ({"error": {"message": "", "detail": "Task cancelled"}}, '{"message": "", "detail": "Task cancelled"}'),
+    ({"output": "command stderr", "error": "Task failed"}, "command stderr"),
+])
+def test_failed_tool_keeps_error_text(
+    fake_opencode_db_with_tools: Path, state: dict, expected: str,
+) -> None:
+    part = {"type": "tool", "tool": "write", "callID": "c2", "state": {"status": "error", **state}}
+    with sqlite3.connect(fake_opencode_db_with_tools) as conn:
+        conn.execute("UPDATE part SET data=? WHERE id='a1-p4'", (json.dumps(part),))
+    assistant = opencode.read_messages("oc-tools-1", override=str(fake_opencode_db_with_tools))[1]
+    assert assistant.tool_result[1] == {"content": expected, "is_error": True, "tool_use_id": "c2"}
+
+
+def test_completed_tool_ignores_stale_error() -> None:
+    from ai_r.parsers._opencode_v2 import _tool_output_text
+
+    assert _tool_output_text({"status": "completed", "error": "old failure"}) is None
+
+
 def test_tool_use_entries_carry_per_part_timestamp(
     fake_opencode_db_with_tools: Path,
 ) -> None:
