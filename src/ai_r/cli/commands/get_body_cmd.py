@@ -122,18 +122,15 @@ def _run_get_body(args: argparse.Namespace) -> int:
     ``get_body`` tool uses) and prints the body — the CLI bridge auditor
     subagents call through Bash when no MCP client is available.
     """
-    from ai_r.events import get_body as _core
+    from ai_r.events import get_bodies
 
     try:
         ids = [_validate_event_id(value) for value in args.id]
     except ValueError as exc:
         return _exit_with_error(str(exc), code=2)
 
-    bodies = [
-        _core(event_id, shallow=args.shallow, max_chars=args.max_chars,
-              redact=args.redact, agent=args.agent, tool_result=args.tool_result)
-        for event_id in ids
-    ]
+    bodies = get_bodies(ids, shallow=args.shallow, max_chars=args.max_chars,
+                        redact=args.redact, agent=args.agent, tool_result=args.tool_result)
     if len(bodies) == 1 and bodies[0].get("error"):
         body = bodies[0]
         return _exit_with_error(

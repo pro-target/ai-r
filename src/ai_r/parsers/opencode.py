@@ -108,6 +108,7 @@ from ._opencode_db import (
     session_fingerprints,
 )
 from ._opencode_v2 import (
+    _tool_output_text,
     has_table as _has_table,
     v2_extract_messages as _v2_extract_messages,
     v2_list_sessions as _v2_list_sessions,
@@ -786,9 +787,8 @@ def _build_message(
                       ``state.output`` OR that errored
                       (``{content, is_error, tool_use_id}``).  ``is_error``
                       is ``True`` when ``state.status == "error"``.  An
-                      errored tool with no ``output`` still yields a result
-                      (empty content, ``is_error=True``) so the failure is
-                      visible; only ``running`` tools remain omitted.
+                      errored tool with no output carries the message from
+                      ``state.error`` when present.
     * ``file``/``patch`` = metadata-only ``tool_use`` entries. Inline
                       data URLs / binary-looking payload fields are
                       redacted, so manifests and patch summaries remain
@@ -851,7 +851,7 @@ def _build_message(
             # itself is the load-bearing signal — surface it).
             if output is not None or is_error:
                 tr_entry: dict = {
-                    "content": _stringify(output) if output is not None else "",
+                    "content": _tool_output_text(state) or "",
                     "is_error": is_error,
                 }
                 if isinstance(call_id, str) and call_id:

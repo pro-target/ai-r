@@ -49,7 +49,7 @@ import difflib
 import re
 from typing import Any, List, Optional, Sequence, Tuple
 
-from ai_r.events.model import _normalize_rendered_text
+from ai_r.events.model import _normalize_rendered_text, _scoped_messages
 from ai_r.events.query import query as _query
 from ai_r.parsers import PARSERS, Message, target_agents
 from ai_r._quote_records import quote_response
@@ -109,6 +109,14 @@ def find_verbatim_quote(
     ns = _normalize_rendered_text(source_text or "")
     if len(nu) < min_chars or len(ns) < min_chars:
         return None
+    # Every run of at least 2*k-1 characters contains one complete block
+    # aligned to a multiple of k. Reject only provably disjoint pairs;
+    # SequenceMatcher still decides the longest run and resolves all ties.
+    block = (min_chars + 1) // 2
+    if block > 0:
+        short, long = (nu, ns) if len(nu) <= len(ns) else (ns, nu)
+        if not any(short[i:i + block] in long for i in range(0, len(short) - block + 1, block)):
+            return None
     matcher = difflib.SequenceMatcher(None, nu, ns, autojunk=False)
     match = matcher.find_longest_match(0, len(nu), 0, len(ns))
     if match.size < min_chars:
@@ -235,10 +243,10 @@ def quotes(
     else:
         asst_events = []
 
-    title_by_uuid: dict[str, Optional[str]] = {}
-    for sessions in scanned_sessions.values():
+    titles: dict[tuple[str, str], Optional[str]] = {}
+    for agent_label, sessions in scanned_sessions.items():
         for sess in sessions or ():
-            title_by_uuid[sess.uuid] = getattr(sess, "title", None)
+            titles[agent_label, sess.uuid] = getattr(sess, "title", None)
 
     parser_by_agent = {
         name.value.lower(): PARSERS[name] for name in target_agents(None)
@@ -246,36 +254,30 @@ def quotes(
 
     # Group both streams by session; assistant turns sorted by seq for the
     # "preceding" scan.
-    users_by_session: dict[str, List[dict]] = {}
-    agent_by_session: dict[str, str] = {}
+    users_by_session: dict[tuple[str, str], List[dict]] = {}
     for ev in user_events:
-        sid = ev.get("session_id") or ""
-        if sid:
-            users_by_session.setdefault(sid, []).append(ev)
-            agent_by_session[sid] = ev.get("agent") or ""
-    asst_by_session: dict[str, List[dict]] = {}
+        users_by_session.setdefault((ev["agent"], ev["session_id"]), []).append(ev)
+    asst_by_session: dict[tuple[str, str], List[dict]] = {}
     for ev in asst_events:
-        sid = ev.get("session_id") or ""
-        if sid:
-            asst_by_session.setdefault(sid, []).append(ev)
+        asst_by_session.setdefault((ev["agent"], ev["session_id"]), []).append(ev)
     for lst in asst_by_session.values():
         lst.sort(key=lambda e: _seq_of(e.get("id")))
 
     records: List[dict[str, Any]] = []
-    for sid, user_list in users_by_session.items():
-        parser = parser_by_agent.get(agent_by_session.get(sid, ""))
+    for (agent_label, sid), user_list in users_by_session.items():
+        parser = parser_by_agent.get(agent_label)
         if parser is None:  # pragma: no cover — agents come from the scan
             continue
         try:
-            messages: Sequence[Message] = parser.read_messages(sid)
+            if session is None:
+                messages: Sequence[Message] = parser.read_messages(sid)
+            else:
+                resolved = parser.read_session(sid)
+                titles[agent_label, sid] = resolved.title
+                messages = _scoped_messages(agent_label.upper(), parser, resolved)
         except (FileNotFoundError, ValueError, OSError):
             continue
-        if sid not in title_by_uuid:
-            try:
-                title_by_uuid[sid] = parser.read_session(sid).title
-            except (FileNotFoundError, ValueError, OSError):
-                title_by_uuid[sid] = None
-        sources = asst_by_session.get(sid, [])
+        sources = asst_by_session.get((agent_label, sid), [])
         for uev in user_list:
             u_seq = _seq_of(uev.get("id"))
             u_idx = uev.get("message_index", -1)
@@ -310,7 +312,7 @@ def quotes(
                             "id": uev.get("id"),
                             "agent": uev.get("agent"),
                             "session_id": sid,
-                            "session_title": title_by_uuid.get(sid),
+                            "session_title": titles.get((agent_label, sid)),
                             "ts": uev.get("ts"),
                             "message_index": u_idx,
                             "source_id": None,
@@ -355,7 +357,7 @@ def quotes(
                 "id": uev.get("id"),
                 "agent": uev.get("agent"),
                 "session_id": sid,
-                "session_title": title_by_uuid.get(sid),
+                "session_title": titles.get((agent_label, sid)),
                 "ts": uev.get("ts"),
                 "message_index": u_idx,
                 "source_id": aev.get("id"),
@@ -373,14 +375,6 @@ def quotes(
     response = quote_response(records, limit, redact)
     if not response["count"]:
         from ai_r.diagnostics import empty_result_diagnostics
-        from ai_r.parsers import cached_list_sessions
-
-        if session is not None:
-            for target in target_agents(agent):
-                try:
-                    scanned_sessions[target.value.lower()] = cached_list_sessions(target, PARSERS[target])
-                except (OSError, ValueError):
-                    continue
 
         response["diagnostics"] = empty_result_diagnostics(
             agent=agent,
@@ -394,5 +388,6 @@ def quotes(
             },
             scanned_sessions=scanned_sessions,
             redact_active=redact,
+            scoped=session is not None,
         )
     return response

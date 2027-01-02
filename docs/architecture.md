@@ -207,6 +207,13 @@ server cache. Direct Python calls without a budget remain in process.
 
 ### Session boundaries and tool results
 
+The CLI groups body requests by session. `events/_body.py` resolves each group
+against one snapshot of events and messages, indexed by event ID for the
+duration of that request. Both OpenCode storage formats share the extraction
+of tool output and error text. Scoped quote searches use the selected sessions
+for empty-result diagnostics. A block check rejects impossible matches before
+the exact longest-match comparison.
+
 The Codex parser skips inherited history only after matching the child and
 parent headers. Child events start at the child's settings marker. Only one
 opposite-format mirror of the same full user text is suppressed per pair.

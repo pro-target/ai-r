@@ -1040,15 +1040,15 @@ def _scoped_messages(agent: str, parser: Any, session: Any) -> List[Message]:
     )
 
 
-def _iter_wanted_session_events(
+def _wanted_session_snapshots(
     agent_name: Any,
     parser: Any,
     wanted_sessions: frozenset,
     *,
     noise: str,
     project_dir: Optional[str],
-) -> Iterable[Event]:
-    """Fast path for explicit ``session`` filters without ``list_sessions``."""
+) -> Iterable[tuple[Any, List[Message], List[Event]]]:
+    """Load each explicitly requested session and project that same message snapshot."""
     matches = project_matcher(project_dir) if project_dir is not None else None
     agent_lc = agent_name.value.lower()
     for uid in sorted(wanted_sessions):
@@ -1067,13 +1067,14 @@ def _iter_wanted_session_events(
             messages = _scoped_messages(agent_name.value, parser, sess)
         except (FileNotFoundError, ValueError, OSError):
             continue
-        yield from _messages_to_events(
+        events = _messages_to_events(
             messages,
             session_id=sess.uuid,
             agent=agent_lc,
             session_ts=to_utc_aware(sess.date),
             session_path=sess_path,
         )
+        yield sess, messages, events
 
 
 def iter_events(
@@ -1150,13 +1151,14 @@ def iter_events(
             and callable(getattr(parser, "session_exists", None))
             and callable(getattr(parser, "read_session", None))
         ):
-            yield from _iter_wanted_session_events(
+            for _, _, events in _wanted_session_snapshots(
                 agent_name,
                 parser,
                 wanted_sessions,
                 noise=noise,
                 project_dir=project_dir,
-            )
+            ):
+                yield from events
             continue
         index: SearchIndex | None = None
         if index_needle and agent_name.value == "CODEX":
