@@ -73,7 +73,8 @@ from ._common import (
     _parse_iso_timestamp as _parse_iso_timestamp,
     iter_jsonl_records,
 )
-from ._history import JsonlDiagnostics, mark_interrupted
+from ._history import JsonlDiagnostics, MetadataCache, file_stamp, mark_interrupted
+from ._jsonl_stream import expected_files
 from ._uuid_probe import brain_candidates
 from ._sqlite_metadata import read_sqlite_metadata
 from .models import AgentName, Message, Session
@@ -879,7 +880,7 @@ def _brain_rank(brain: Path, root_idx: int) -> Tuple[int, int, int, float]:
     total_candidates = len(_TRANSCRIPT_CANDIDATES)
     for idx, rel in enumerate(_TRANSCRIPT_CANDIDATES):
         tpath = brain / rel
-        if tpath.is_file():
+        if _has_transcript(tpath):
             transcript_tier = total_candidates - idx
             try:
                 mtime = tpath.stat().st_mtime
@@ -1013,6 +1014,15 @@ def _extract_title_from_markdown(brain: Path) -> str:
     return ""
 
 
+def _has_transcript(path: Path) -> bool:
+    present = path.is_file()
+    expected = expected_files.get()
+    if expected is not None and present != (path in expected):
+        # A temporary disappearance must not pin a lower-priority source.
+        mark_interrupted()
+    return present
+
+
 def _select_primary_transcript(
     brain: Path, diagnostics: Optional[JsonlDiagnostics] = None,
 ) -> Tuple[Optional[Path], List[dict]]:
@@ -1020,7 +1030,7 @@ def _select_primary_transcript(
     first_existing: Optional[Path] = None
     for rel in _TRANSCRIPT_CANDIDATES:
         tpath = brain / rel
-        if not tpath.is_file():
+        if not _has_transcript(tpath):
             continue
         if first_existing is None:
             first_existing = tpath
@@ -1039,20 +1049,31 @@ def _select_primary_transcript(
 # ---------------------------------------------------------------------------
 
 
-def _scan_brain(
-    brain: Path,
-    *,
-    subagent_index: Optional[Dict[str, _BrainMeta]] = None,
-    workflow_index: Optional[Dict[str, _BrainMeta]] = None,
-) -> Optional[Session]:
-    """Build a :class:`Session` from one brain directory + companion metadata."""
-    if not brain.is_dir():
-        return None
+@dataclass(frozen=True)
+class _TranscriptSummary:
+    title: str
+    date: datetime | None
+    count: int
+    models: tuple[str, ...]
+    extra: dict
+    diagnostics: JsonlDiagnostics
+    transcript: Path | None
 
+
+def _transcript_stamp(brain: Path) -> tuple:
+    entries = []
+    for name in _TRANSCRIPT_CANDIDATES:
+        try:
+            entries.append((name, file_stamp(brain / name)))
+        except FileNotFoundError:
+            continue
+    return tuple(entries)
+
+
+def _read_transcript_summary(brain: Path, stamp: tuple) -> _TranscriptSummary:
     diagnostics = JsonlDiagnostics()
     transcript, raw_records = _select_primary_transcript(brain, diagnostics)
     records = _sort_records_by_step_index(raw_records)
-    overview = transcript == brain / _OVERVIEW
 
     title = ""
     count = len(records)
@@ -1163,6 +1184,46 @@ def _scan_brain(
         else:
             stop_reason = "completed"
 
+    extra: Dict[str, Any] = {}
+    if records:
+        extra["record_counts"] = counts
+    if model_last is not None:
+        extra["model_last"] = model_last
+    if context_window_last is not None:
+        extra["context_window_last"] = context_window_last
+    if stop_reason is not None:
+        extra["stop_reason"] = stop_reason
+    return _TranscriptSummary(
+        _normalise_title(title) if title else "", latest_ts, count,
+        tuple(models), extra, diagnostics, transcript,
+    )
+
+
+_transcript_summary = MetadataCache(
+    _read_transcript_summary,
+    sources=lambda brain, stamp: {brain / name: version for name, version in stamp},
+)
+
+
+def _scan_brain(
+    brain: Path,
+    *,
+    subagent_index: Optional[Dict[str, _BrainMeta]] = None,
+    workflow_index: Optional[Dict[str, _BrainMeta]] = None,
+) -> Optional[Session]:
+    """Build a :class:`Session` from one brain directory + companion metadata."""
+    if not brain.is_dir():
+        return None
+
+    try:
+        stamp = _transcript_stamp(brain)
+    except OSError:
+        summary = _read_transcript_summary(brain, ())
+    else:
+        summary = _transcript_summary(brain, stamp)
+    title = summary.title
+    count = summary.count
+    transcript = summary.transcript
     if not title:
         title = _extract_title_from_markdown(brain)
 
@@ -1178,7 +1239,7 @@ def _scan_brain(
             return None
         title = "Untitled"
 
-    timestamp = latest_ts or meta.created_at
+    timestamp = summary.date or meta.created_at
     if timestamp is None:
         try:
             timestamp = datetime.fromtimestamp(
@@ -1196,19 +1257,15 @@ def _scan_brain(
     )
     kind = "subagent" if is_subagent else "agent"
 
+    fields = summary.extra.copy()
     extra: Dict[str, Any] = {}
-    if records:
-        extra["record_counts"] = counts
+    if "record_counts" in fields:
+        extra["record_counts"] = fields.pop("record_counts").copy()
     if meta.subagent_type:
         extra["subagent_type"] = meta.subagent_type
     if meta.spawn_depth is not None:
         extra["spawn_depth"] = meta.spawn_depth
-    if model_last is not None:
-        extra["model_last"] = model_last
-    if context_window_last is not None:
-        extra["context_window_last"] = context_window_last
-    if stop_reason is not None:
-        extra["stop_reason"] = stop_reason
+    extra.update(fields)
 
     return Session(
         uuid=uuid,
@@ -1218,14 +1275,14 @@ def _scan_brain(
         path=str(brain),
         message_count=count,
         completeness=(
-            diagnostics.completeness(count, overview=overview)
+            summary.diagnostics.completeness(count, overview=transcript == brain / _OVERVIEW)
             if transcript else {"status": "metadata_only", "issues": {}, "compactions": 0}
         ),
         parent_uuid=parent_uuid,
         kind=kind,
         project_dir=meta.project_dir,
         launch_surface=_launch_surface_for_brain(brain),
-        models=tuple(models),
+        models=summary.models,
         extra=extra,
     )
 
@@ -1254,6 +1311,7 @@ def candidate_sessions(needle: bytes | None, base_dir: Optional[str] = None) -> 
 
     sessions: List[Session] = []
     brains = [brain for group in candidates_by_uuid.values() for brain, _ in group]
+    _transcript_summary.retain(set(brains))
     matches = brain_candidates(brains, needle, _TRANSCRIPT_CANDIDATES) if needle else None
     for uid, candidates in candidates_by_uuid.items():
         if matches is not None and uid not in matches:
@@ -1733,7 +1791,7 @@ def _extract_messages_from_brain(brain: Path) -> List[Message]:
     """Read messages from the highest-priority non-empty transcript in a brain."""
     for candidate in _TRANSCRIPT_CANDIDATES:
         tpath = brain / candidate
-        if tpath.is_file():
+        if _has_transcript(tpath):
             messages = _extract_messages_from_transcript(tpath)
             if messages:
                 return messages

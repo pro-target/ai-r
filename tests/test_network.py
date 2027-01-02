@@ -638,7 +638,7 @@ def test_tool_date_filter_preserves_input_identity(tmp_sessions_dir: Path, monke
         _assistant([_web(tool, {"url": "https://" + host + ".invalid/"}, host)
                     for host in ("wrong", "right")], "2026-01-01T00:00:00Z", sid),
     ])
-    read = claude.read_messages
+    read = claude.read_resolved_messages
 
     def dated(*args, **kwargs):
         messages = read(*args, **kwargs)
@@ -647,7 +647,7 @@ def test_tool_date_filter_preserves_input_identity(tmp_sessions_dir: Path, monke
                 entry["timestamp"] = datetime(2026, i + 1, 1, tzinfo=timezone.utc)
         return messages
 
-    monkeypatch.setattr(claude, "read_messages", dated)
+    monkeypatch.setattr(claude, "read_resolved_messages", dated)
     result = network(agent="claude", session=sid, since="2026-01-31")
     assert [row["url"] for row in result["requests"]] == ["https://right.invalid/"]
 
@@ -659,13 +659,13 @@ def test_unknown_mcp_session_read_only_once(tmp_sessions_dir: Path, monkeypatch)
     _write_claude(tmp_sessions_dir, sid, [_assistant([
         _web("mcp__unknown__fetch", {"url": PLAIN_URL}, "unknown"),
     ], "2026-06-20T10:00:00Z", sid)])
-    read = claude.read_messages
+    read = claude.read_resolved_messages
     calls = []
 
     def counted(*args, **kwargs):
         calls.append(args)
         return read(*args, **kwargs)
 
-    monkeypatch.setattr(claude, "read_messages", counted)
+    monkeypatch.setattr(claude, "read_resolved_messages", counted)
     assert network(agent="claude", session=sid)["unclassified_mcp_calls"] == 1
     assert len(calls) == 1

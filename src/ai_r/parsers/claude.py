@@ -102,7 +102,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ..redact import truncate_title
-from ._history import JsonlDiagnostics
+from ._history import JsonlDiagnostics, MetadataCache, file_stamp
 from ._uuid_probe import claude_candidates
 from .models import AgentName, Message, Session
 from ..user_refs import make_user_ref
@@ -473,38 +473,20 @@ def _queued_notification(record: dict) -> Optional[str]:
     return prompt if isinstance(prompt, str) and prompt.strip() else None
 
 
-def _scan_file(
-    jsonl_path: Path, base_dir: Optional[Path] = None
-) -> Optional[Session]:
-    """Build a :class:`Session` from one Claude JSONL file.
+@dataclasses.dataclass(frozen=True)
+class _CliSummary:
+    title: str
+    date: datetime
+    count: int
+    sidechain: bool
+    session_id: str | None
+    cwd: str | None
+    models: tuple[str, ...]
+    spawn_ids: tuple[str, ...]
+    diagnostics: JsonlDiagnostics
 
-    ``base_dir`` (the scan root) is threaded through so subagent
-    flat/nested detection is structural, not tied to a directory literally
-    named ``projects`` (defect #7-B).  It is optional so existing
-    single-arg unit callers keep working.
 
-    Returns ``None`` if the file yields no usable title/timestamp.
-
-    Subagent detection covers both on-disk shapes:
-
-    * **directory form** — the file lives under a ``subagents/`` folder
-      (``.../<parent-uuid>/subagents/agent-*.jsonl``); the parent uuid is
-      taken from the folder wrapping ``subagents/``.
-    * **inline / flat form** — any record carries ``isSidechain: true``.
-
-    The presence of an ``isSidechain`` *key* is NOT a signal — only the
-    value ``True`` marks a sidechain (Claude writes ``isSidechain: false``
-    on every normal record).
-
-    The spawner-session uuid (``parent_uuid``) is derived from a *session*
-    signal, never a message signal.  Priority: the ``subagents/`` wrapper
-    folder name (directory form) → else the sidechain records' own
-    ``sessionId`` field (which equals that folder name when present, and is
-    the only spawner signal for the flat form).  Record-level
-    ``parentUuid`` is deliberately NOT used: it is a message uuid (the
-    chain root / previous message), not the spawner session, and using it
-    was the A2 defect (``parent_uuid`` = chain root instead of spawner).
-    """
+def _read_cli_summary(jsonl_path: Path, stamp: tuple) -> _CliSummary | None:
     custom_title: Optional[str] = None
     ai_title: Optional[str] = None
     first_user_text: Optional[str] = None
@@ -606,6 +588,57 @@ def _scan_file(
         except OSError:
             return None
 
+    return _CliSummary(
+        title, last_timestamp, message_count, is_sidechain, record_session_id,
+        record_cwd, tuple(models), tuple(spawn_tool_use_ids), diagnostics,
+    )
+
+
+_cli_summary = MetadataCache(_read_cli_summary)
+
+
+def _scan_file(
+    jsonl_path: Path, base_dir: Optional[Path] = None
+) -> Optional[Session]:
+    """Build a :class:`Session` from one Claude JSONL file.
+
+    ``base_dir`` (the scan root) is threaded through so subagent
+    flat/nested detection is structural, not tied to a directory literally
+    named ``projects`` (defect #7-B).  It is optional so existing
+    single-arg unit callers keep working.
+
+    Returns ``None`` if the file yields no usable title/timestamp.
+
+    Subagent detection covers both on-disk shapes:
+
+    * **directory form** — the file lives under a ``subagents/`` folder
+      (``.../<parent-uuid>/subagents/agent-*.jsonl``); the parent uuid is
+      taken from the folder wrapping ``subagents/``.
+    * **inline / flat form** — any record carries ``isSidechain: true``.
+
+    The presence of an ``isSidechain`` *key* is NOT a signal — only the
+    value ``True`` marks a sidechain (Claude writes ``isSidechain: false``
+    on every normal record).
+
+    The spawner-session uuid (``parent_uuid``) is derived from a *session*
+    signal, never a message signal.  Priority: the ``subagents/`` wrapper
+    folder name (directory form) → else the sidechain records' own
+    ``sessionId`` field (which equals that folder name when present, and is
+    the only spawner signal for the flat form).  Record-level
+    ``parentUuid`` is deliberately NOT used: it is a message uuid (the
+    chain root / previous message), not the spawner session, and using it
+    was the A2 defect (``parent_uuid`` = chain root instead of spawner).
+    """
+    try:
+        stamp = file_stamp(jsonl_path)
+    except OSError:
+        summary = _read_cli_summary(jsonl_path, ())
+    else:
+        summary = _cli_summary(jsonl_path, stamp)
+    if summary is None:
+        return None
+    record_session_id = summary.session_id
+
     # Resolve subagent classification + parent uuid from BOTH the directory
     # layout and any inline sidechain marker.  ``parent_uuid`` is the
     # *spawner session* uuid, derived only from session-level signals:
@@ -619,7 +652,7 @@ def _scan_file(
     own_uuid = jsonl_path.stem
     path_parent_uuid = _parent_uuid_from_subagent_path(jsonl_path, base_dir)
     in_subagents_dir = jsonl_path.parent.name == "subagents"
-    is_subagent = path_parent_uuid is not None or is_sidechain or in_subagents_dir
+    is_subagent = path_parent_uuid is not None or summary.sidechain or in_subagents_dir
     if path_parent_uuid is not None:
         parent_uuid = path_parent_uuid
     elif record_session_id is not None and record_session_id != own_uuid:
@@ -641,7 +674,7 @@ def _scan_file(
 
     # project_dir: the record-level cwd is authoritative; the storage-slug
     # decode is a filesystem-verified fallback (see _project_dir_from_slug).
-    project_dir = record_cwd or _project_dir_from_slug(project_slug)
+    project_dir = summary.cwd or _project_dir_from_slug(project_slug)
 
     extra: dict = {"project_slug": project_slug, "source_root": "cli"}
     # Spawn hierarchy signals (defect #7-A): the child's own spawning
@@ -662,22 +695,22 @@ def _scan_file(
             # background spawn (whose parent-side sidecar names no persona) is
             # still attributable.
             extra["subagent_type"] = subagent_type
-    if spawn_tool_use_ids:
-        extra["_emitted_spawn_ids"] = tuple(spawn_tool_use_ids)
+    if summary.spawn_ids:
+        extra["_emitted_spawn_ids"] = summary.spawn_ids
 
     return Session(
         uuid=jsonl_path.stem,
         agent=AgentName.CLAUDE,
-        title=title,
-        date=last_timestamp,
+        title=summary.title,
+        date=summary.date,
         path=str(jsonl_path),
-        message_count=message_count,
+        message_count=summary.count,
         parent_uuid=parent_uuid,
         kind="subagent" if is_subagent else "agent",
         project_dir=project_dir,
         launch_surface="claude-cli",
-        completeness=diagnostics.completeness(message_count),
-        models=tuple(models),
+        completeness=summary.diagnostics.completeness(summary.count),
+        models=summary.models,
         extra=extra,
     )
 
@@ -1224,8 +1257,9 @@ def candidate_sessions(
 ) -> List[Session]:
     root = _resolve_base_dir(base_dir)
     sessions: List[Session] = []
-    if root.is_dir():
-        files = list(dict.fromkeys(_iter_claude_session_files(root, _pool)))
+    files = list(dict.fromkeys(_iter_claude_session_files(root, _pool)))
+    _cli_summary.retain(set(files))
+    if files:
         if needle:
             files = claude_candidates(files, needle)
         if _pool is not None and len(files) >= 2 and _large_inventory(files):

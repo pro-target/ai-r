@@ -770,8 +770,8 @@ def test_cli_get_body_batch_preserves_order_and_missing_items(
     from unittest.mock import Mock
     from ai_r.parsers import zcode
 
-    probe = Mock(wraps=zcode.session_exists)
-    monkeypatch.setattr(zcode, "session_exists", probe)
+    probe = Mock(wraps=zcode.read_session)
+    monkeypatch.setattr(zcode, "read_session", probe)
     rc, out, err = _run_inproc(
         ["get-body", "sess_test-zc-1:2", "sess_test-zc-1:99", "sess_test-zc-1:0", "--json"],
         env={"AI_R_HOME": str(tmp_sessions_dir)},

@@ -11,7 +11,7 @@ Two contracts:
 
 1. **Single scan / single parse** — counting seams around the real Claude
    parser observe exactly ONE ``list_sessions`` corpus scan and ONE
-   ``read_messages`` full parse per cold ``audit_brief`` call.
+   ``read_resolved_messages`` full parse per cold ``audit_brief`` call.
 2. **Semantic equivalence** — the digest's sections equal what the BASE
    verbs (``query`` / ``plan`` / ``plan_feedback``) return on their own,
    and the injected-``_events`` plan projections equal their un-injected
@@ -162,7 +162,7 @@ def test_cold_audit_brief_scans_and_parses_once(
 
     calls = {"scan": 0, "parse": 0}
     real_ls = claude.list_sessions
-    real_rm = claude.read_messages
+    real_rm = claude.read_resolved_messages
 
     def counting_ls(*args, **kwargs):
         calls["scan"] += 1
@@ -173,7 +173,7 @@ def test_cold_audit_brief_scans_and_parses_once(
         return real_rm(*args, **kwargs)
 
     monkeypatch.setattr(claude, "list_sessions", counting_ls)
-    monkeypatch.setattr(claude, "read_messages", counting_rm)
+    monkeypatch.setattr(claude, "read_resolved_messages", counting_rm)
 
     brief = audit_brief(plan_session, agent="claude")
 

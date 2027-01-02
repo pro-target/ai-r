@@ -1035,9 +1035,7 @@ def _scoped_messages(agent: str, parser: Any, session: Any) -> List[Message]:
     messages = getattr(session, "messages", None)
     if messages:
         return list(messages)
-    return cached_read_messages(
-        agent, parser, session.uuid, session_path=getattr(session, "path", "") or ""
-    )
+    return cached_read_messages(agent, parser, session.uuid, resolved=session)
 
 
 def _wanted_session_snapshots(
@@ -1053,8 +1051,8 @@ def _wanted_session_snapshots(
     agent_lc = agent_name.value.lower()
     for uid in sorted(wanted_sessions):
         try:
-            if not parser.session_exists(uid):
-                continue
+            # A missing ID is already reported by read_session. Probing
+            # first would resolve the same database row or file twice.
             sess = parser.read_session(uid)
         except (FileNotFoundError, ValueError, OSError):
             continue

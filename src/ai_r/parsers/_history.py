@@ -11,9 +11,10 @@ from contextvars import ContextVar
 from copy import deepcopy
 from threading import Lock
 from pathlib import Path
-from typing import Callable, ParamSpec, Sequence, TypeVar
+from typing import Callable, Generic, ParamSpec, Sequence, TypeVar
 
 from .._local_index import Inventory as _Inventory, read_zcode_inventory, save_zcode_inventory
+from ._jsonl_stream import expected_files
 from ._opencode_db import _json_or_none
 from .models import Session
 
@@ -42,7 +43,69 @@ def mark_interrupted() -> None:
     _read_interrupted.set(True)
 
 
-def file_stamp(path: str | Path) -> tuple[int, int, int, int, int]:
+_Stamp = TypeVar("_Stamp", bound=tuple)
+
+
+@dataclasses.dataclass
+class _Slot(Generic[_Stamp, T]):
+    lock: Lock = dataclasses.field(default_factory=Lock)
+    result: tuple[_Stamp, T] | None = None
+
+
+class MetadataCache(Generic[_Stamp, T]):
+    """Retain one successful read per path in the current discovery scope."""
+
+    def __init__(
+        self, load: Callable[[Path, _Stamp], T],
+        sources: Callable[[Path, _Stamp], dict[Path, tuple]] | None = None,
+    ) -> None:
+        self._load = load
+        self._sources = sources
+        self._entries: dict[Path, _Slot[_Stamp, T]] = {}
+        self._paths: set[Path] | None = None
+        self._lock = Lock()
+
+    def retain(self, paths: set[Path]) -> None:
+        with self._lock:
+            self._paths = paths
+            for path in self._entries.keys() - paths:
+                del self._entries[path]
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def cached(self, path: Path, stamp: _Stamp) -> T | None:
+        with self._lock:
+            slot = self._entries.get(path)
+            entry = slot.result if slot is not None else None
+            return entry[1] if entry and entry[0] == stamp else None
+
+    def __call__(self, path: Path, stamp: _Stamp) -> T:
+        with self._lock:
+            slot = self._entries.get(path)
+            if slot is None:
+                slot = _Slot()
+                if self._paths is None or path in self._paths:
+                    self._entries[path] = slot
+        # Serialize only reads of the same path. A concurrent prune detaches
+        # this slot, so finishing a slow read cannot resurrect a deleted path.
+        with slot.lock:
+            if slot.result and slot.result[0] == stamp:
+                return slot.result[1]
+            slot.result = None
+            expected: dict[Path, tuple] = self._sources(path, stamp) if self._sources else {path: stamp}
+            token = expected_files.set(expected)
+            try:
+                value, interrupted = read_checked(self._load, path, stamp)
+            finally:
+                expected_files.reset(token)
+            if not interrupted and value is not None:
+                slot.result = stamp, value
+            return value
+
+
+def file_stamp(path: str | Path | int) -> tuple[int, int, int, int, int]:
     st = os.stat(path)
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 

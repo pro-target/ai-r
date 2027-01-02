@@ -29,7 +29,7 @@ from typing import Any, Callable, Iterator, List, Mapping, Optional, Tuple
 from ..redact import truncate_title
 from ._history import JsonlDiagnostics, mark_interrupted, read_checked, source_stamp
 from ._history import sessions_scan_signature as _sessions_scan_signature
-from ._jsonl_stream import decoded_sizes, jsonl_reader, report_archive_error
+from ._jsonl_stream import decoded_sizes, expected_files, jsonl_reader, report_archive_error
 from .models import Message, Session
 
 
@@ -678,56 +678,67 @@ def cached_read_messages(
     parser: Any,
     uuid: str,
     *,
-    session_path: Optional[str] = None,
     resolved: Optional[Session] = None,
 ) -> List[Message]:
     """Return ``parser.read_messages(uuid)``, reusing a fresh cached parse.
 
-    The session's ``Session`` entry is resolved from the (stat-validated)
-    inventory cache unless ``session_path`` is supplied directly (used by
-    the ``iter_events`` single-session fast path to avoid a corpus walk),
-    so the path/mtime/size key reflects the file as it is NOW: any change
-    to the transcript produces a different key and a fresh parse.  Callers
-    must treat the returned list (and its messages) as immutable — the SAME
-    objects are shared across calls.
-
-    Raises whatever ``parser.read_messages`` raises (a failed read is never
-    cached); an unread failure simply propagates, mirroring the uncached
-    behaviour.
+    A resolved session binds the cache key and the reader to the same
+    source. Without one, use the inventory and let the parser choose
+    between duplicates. Treat returned lists and messages as immutable.
+    An unreadable source is never cached.
     """
-    if resolved is not None:
-        if resolved.uuid != uuid or not _is_valid_uuid(uuid):
-            raise ValueError("Resolved session ID does not match the requested ID")
-        session_path = resolved.path
-    if session_path is None:
-        path = ""
-        for sess in _cached_agent_sessions(agent_key, parser):
-            if sess.uuid == uuid:
-                path = str(getattr(sess, "path", "") or "")
-                break
-    else:
-        path = str(session_path)
+    explicit = resolved is not None
+    if resolved is None:
+        matches = [s for s in _cached_agent_sessions(agent_key, parser) if s.uuid == uuid]
+        if not matches:
+            return parser.read_messages(uuid)
+        if len(matches) > 1:
+            choose = getattr(parser, "read_session", None)
+            if choose is None:
+                return parser.read_messages(uuid)
+            resolved = choose(uuid)
+        else:
+            resolved = matches[0]
+    if resolved is None or resolved.uuid != uuid or not _is_valid_uuid(uuid):
+        raise ValueError("Resolved session ID does not match the requested ID")
+    path = str(resolved.path or "")
+    reader = getattr(parser, "read_resolved_messages", None)
+
+    def read() -> List[Message]:
+        return reader(resolved) if reader else parser.read_messages(uuid)
+
+    # A failed stat must not switch a resolved session to another copy
+    # with the same UUID. Read the selected path without caching instead.
     if not path:
-        # Not in the inventory (a Desktop-only ghost, or a parser whose
-        # roots the walk could not sign): read directly, never guess a key.
-        return parser.read_messages(uuid)
+        if explicit and not reader:
+            raise FileNotFoundError("Resolved session has no readable path")
+        return read()
     try:
         stamp = source_stamp(path)
     except OSError:
-        # Unstattable source: fail open to a direct read (never pin stale).
-        return parser.read_messages(uuid)
+        if explicit and not reader:
+            raise
+        return read()
     key = (agent_key, uuid, path, stamp)
     with _msg_cache_lock:
         cached = _msg_cache.get(key)
         if cached is not None:
             _msg_cache.move_to_end(key)
             return cached[0]
-    reader = getattr(parser, "read_resolved_messages", None)
     with decoded_sizes(path) as sizes:
-        if resolved is not None and reader:
-            messages, interrupted = read_checked(reader, resolved)
+        if reader:
+            # Directory signatures include the complete transcript tree.
+            if stamp[1] and isinstance(stamp[1][0], tuple):
+                expected = {Path(name): version for name, version in stamp[1] if isinstance(version, tuple)}
+            else:
+                expected = {Path(path): stamp[0]}
+            token = expected_files.set(expected)
+            try:
+                messages, interrupted = read_checked(read)
+            finally:
+                expected_files.reset(token)
         else:
-            messages, interrupted = read_checked(parser.read_messages, uuid)
+            messages, interrupted = read_checked(read)
     if interrupted:
         return messages
     global _msg_cache_bytes

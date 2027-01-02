@@ -36,7 +36,6 @@ import json
 import os
 import re
 from datetime import datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Tuple
 
@@ -57,7 +56,7 @@ from ._common import (
     iter_jsonl_records,
 )
 from ..redact import truncate_title
-from ._history import JsonlDiagnostics, file_stamp, mark_interrupted
+from ._history import JsonlDiagnostics, MetadataCache, file_stamp, mark_interrupted
 from .models import AgentName, Message, Session
 
 
@@ -286,8 +285,11 @@ def _scan_file(jsonl_path: Path) -> Optional[Session]:
 _FileSignature = Tuple[int, int, int, int, int]
 
 
-@lru_cache(maxsize=4096)
+@MetadataCache
 def _cached_header(path: Path, signature: _FileSignature) -> str:
+    summary = _cacheable_summary.cached(path, signature)
+    if summary is not None:
+        return summary.uuid
     return _header_uuid(path, signature)
 
 
@@ -309,7 +311,7 @@ class _IncompleteSummary(Exception):
         self.session = session
 
 
-@lru_cache(maxsize=4096)
+@MetadataCache
 def _cacheable_summary(
     path: Path, signature: _FileSignature,
 ) -> Session:
@@ -352,9 +354,19 @@ def _project_candidate(path: Path, stamp: _FileSignature, sid: str, stage: Stage
         return summaries[0], current
     return _inventory_summary(path, current), current
 
+
+def _rollouts(roots: list[Path]) -> list[Path]:
+    paths = discover_files(roots)
+    live = set(paths)
+    _cached_header.retain(live)
+    _cacheable_summary.retain(live)
+    return paths
+
+
 def candidate_sessions(skip: RolloutFilter | None, base_dir: Optional[str] = None) -> List[Session]:
+    roots = _resolve_base_dir(base_dir)
     return _codex_files.select_rollouts(
-        _resolve_base_dir(base_dir), skip, _header_uuid, _inventory_summary, _project_candidate,
+        lambda: _rollouts(roots), skip, _header_uuid, _inventory_summary, _project_candidate,
         lambda uid: read_session(uid, base_dir),
     )
 
@@ -366,12 +378,15 @@ def _find_session_file(
         raise ValueError(f"Invalid Codex session uuid: {uuid!r}")
     roots = _resolve_base_dir(base_dir)
     best: Session | None = None
-    for path in discover_files(roots):
+    for path in _rollouts(roots):
         try:
             signature = file_stamp(path)
             if _cached_header(path, signature) != uuid:
                 continue
             session = _inventory_summary(path, signature)
+            if session.uuid != uuid:
+                mark_interrupted()
+                continue
         except OSError:
             continue
         if prefer(session, best):
