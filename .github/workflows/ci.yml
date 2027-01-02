@@ -71,6 +71,10 @@ jobs:
       - name: Ruff lint
         run: |
           ruff check src/ tests/
+      - name: Check wheel rebuild after source changes
+        run: |
+          python -m pip install "setuptools>=68" wheel
+          python scripts/test_wheel_rebuild.py
       - name: Mypy type-check
         run: |
           mypy src/
